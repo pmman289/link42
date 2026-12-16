@@ -28,7 +28,7 @@ from .gre import (
     openwrt_gre_supported,
     start_gre_from_config,
 )
-from .link_monitor import probe_latency
+from .link_monitor import probe_latency, sanitize_error
 from .middleware import mimic_official_release_codename_supported
 from .plugins import node_plugin_capabilities
 from .system import (
@@ -456,7 +456,7 @@ def failed_link_monitor_result(monitor: dict[str, Any], exc: BaseException) -> d
         "checked_at": datetime.utcnow().isoformat(),
         "success": False,
         "latency_ms": None,
-        "error": link_monitor.sanitize_error(exc),
+        "error": sanitize_error(exc),
     }
 
 
@@ -487,7 +487,7 @@ def run_once(
     snapshot: AgentSnapshot | None = None,
     log_state: AgentLogState | None = None,
 ) -> None:
-    """执行一次心跳、拉取任务和处理任务的循环。"""
+    """轮询时刷新在线状态，长任务期间由后台线程补发心跳。"""
 
     if isinstance(config, str):
         config = AgentConfig(server_url="", node_id=0, token="", wireguard_dir=config)
@@ -500,11 +500,14 @@ def run_once(
         heartbeat_interval_seconds(config),
     )
     try:
-        send_heartbeat(client, snapshot)
         if hasattr(client, "retry_task_reports"):
             client.retry_task_reports()
-        # 待确认结果未清空时暂停领取新任务，避免结果接口故障期间积压无界内存。
-        tasks = [] if getattr(client, "pending_task_reports", None) else poll_tasks(client, snapshot)
+        # 主控在任务轮询时刷新心跳。结果积压时暂停领取，单独维持在线状态。
+        if getattr(client, "pending_task_reports", None):
+            send_heartbeat(client, snapshot)
+            tasks = []
+        else:
+            tasks = poll_tasks(client, snapshot)
         if tasks:
             logger.info("拉取到 %d 个待执行任务 tasks=%s", len(tasks), [summarize_task(task) for task in tasks])
         else:
@@ -596,13 +599,19 @@ def main() -> None:
     # connection failure and could cause the same local task to be executed
     # again once it expires on the controller.
     client: AgentClient | None = None
+    registered: tuple[str, tuple[str, ...]] | None = None
     consecutive_failures = 0
     while True:
         try:
             if client is None:
                 client = AgentClient(config)
             snapshot = cached_agent_snapshot()
-            client.register(get_hostname(), snapshot.capabilities, snapshot.platform)
+            # 两种轮询都携带完整平台信息，只有注册额外上报主机名。
+            hostname = get_hostname()
+            identity = (hostname, tuple(snapshot.capabilities))
+            if registered != identity or consecutive_failures:
+                client.register(hostname, snapshot.capabilities, snapshot.platform)
+                registered = identity
             log_snapshot_if_changed(snapshot, log_state)
             run_once(client, config, snapshot, log_state)
             consecutive_failures = 0

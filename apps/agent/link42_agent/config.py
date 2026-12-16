@@ -8,7 +8,7 @@ from urllib.parse import urlsplit
 
 
 _LOG_LEVELS = {"CRITICAL", "ERROR", "WARNING", "INFO", "DEBUG", "NOTSET"}
-# A complete poll performs heartbeat, task and link-monitor requests. Values
+# A complete poll performs task and link-monitor requests. Values
 # below five seconds create a busy loop on otherwise idle nodes, especially
 # when a controller or reverse proxy answers quickly with empty responses.
 MIN_POLL_INTERVAL_SECONDS = 5

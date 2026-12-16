@@ -1,11 +1,15 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
+from http import client as http
 import json
 import logging
+import select
 import socket
 import ssl
+import threading
 import time
-from typing import Any, Optional
+from typing import Any, Iterator, Optional
 from urllib import error, request
 from urllib.parse import urlsplit
 
@@ -102,6 +106,13 @@ class AgentClient:
         validate_server_url(config.server_url)
         config.server_url = config.server_url.rstrip("/")
         self.config = config
+        self._origin = urlsplit(config.server_url)
+        self._ssl_context = ssl.create_default_context() if self._origin.scheme == "https" else None
+        self._use_proxy = bool(request.getproxies().get(self._origin.scheme)) and not request.proxy_bypass(
+            self._origin.netloc
+        )
+        self._idle_connection: http.HTTPConnection | None = None
+        self._connection_lock = threading.Lock()
         # 暂时断网时保留未确认结果；后续循环只重传结果，不重复执行本机任务。
         self.pending_task_reports: dict[int, dict[str, Any]] = {}
 
@@ -184,6 +195,59 @@ class AgentClient:
 
         self._post_json("/api/agent/link-monitors/result", {**self.auth_payload(), "results": results})
 
+    def close(self) -> None:
+        """释放缓存的空闲连接。"""
+        with self._connection_lock:
+            conn, self._idle_connection = self._idle_connection, None
+        if conn is not None:
+            conn.close()
+
+    @contextmanager
+    def _open(self, req: request.Request, timeout: float) -> Iterator[http.HTTPResponse]:
+        """直连时复用一个空闲连接，后台心跳与主线程不会同时使用同一连接。"""
+        if self._use_proxy:
+            # 保留 urllib 的系统代理、认证和 CONNECT 行为。
+            try:
+                response = request.urlopen(req, timeout=timeout, context=self._ssl_context)
+            except error.HTTPError as exc:
+                response = exc
+            with response:
+                yield response
+            return
+
+        with self._connection_lock:
+            conn, self._idle_connection = self._idle_connection, None
+        try:
+            # 空闲连接不应有未读数据。发送 POST 前排除已关闭的连接，发送后
+            # 即使没收到响应也不能盲目重放，任务可能已经被主控标记为 running。
+            if conn is not None:
+                sock = conn.sock
+                if sock is None or select.select([sock], [], [], 0)[0]:
+                    conn.close()
+                    conn = None
+                else:
+                    conn.timeout = timeout
+                    sock.settimeout(timeout)
+            if conn is None:
+                if self._ssl_context is not None:
+                    conn = http.HTTPSConnection(self._origin.netloc, timeout=timeout, context=self._ssl_context)
+                else:
+                    conn = http.HTTPConnection(self._origin.netloc, timeout=timeout)
+            conn.request(req.get_method(), req.selector, req.data, dict(req.header_items()))
+            with conn.getresponse() as response:
+                yield response
+                # 分块调用 read(size) 时，提前 EOF 不一定引发 IncompleteRead。
+                if response.length:
+                    raise http.IncompleteRead(b"", response.length)
+                if response.will_close or not response.isclosed() or conn.sock is None:
+                    return
+            with self._connection_lock:
+                if self._idle_connection is None:
+                    self._idle_connection, conn = conn, None
+        finally:
+            if conn is not None:
+                conn.close()
+
     def _post_json(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
         """向中心 API 发送 JSON 请求并解析 JSON 响应。"""
 
@@ -201,7 +265,10 @@ class AgentClient:
         )
         try:
             timeout = self.config.heartbeat_timeout if path in HEARTBEAT_PATHS else self.config.http_timeout
-            with request.urlopen(http_request, timeout=timeout) as response:
+            with self._open(http_request, timeout=timeout) as response:
+                if not 200 <= response.getcode() < 300:
+                    body = self._read_response_body(response, path, errors="replace")
+                    raise AgentHttpError(response.getcode(), path, body)
                 body = self._read_response_body(response, path)
                 if path not in QUIET_SUCCESS_PATHS:
                     logger.debug(
@@ -210,24 +277,15 @@ class AgentClient:
                         response.getcode(),
                         time.monotonic() - started_at,
                     )
-        except error.HTTPError as exc:
-            body = self._read_response_body(exc, path, errors="replace")
-            logger.debug(
-                "Agent API 返回错误 path=%s status=%s duration=%.2fs body=%s",
-                path,
-                exc.code,
-                time.monotonic() - started_at,
-                body[:500],
-            )
-            raise AgentHttpError(exc.code, path, body) from exc
-        except error.URLError as exc:
+        except (OSError, http.HTTPException) as exc:
             logger.debug(
                 "Agent API 连接失败 path=%s duration=%.2fs error=%s",
                 path,
                 time.monotonic() - started_at,
                 exc,
             )
-            raise AgentConnectionError(self.config.server_url, path, describe_url_error(exc)) from exc
+            url_error = exc if isinstance(exc, error.URLError) else error.URLError(exc)
+            raise AgentConnectionError(self.config.server_url, path, describe_url_error(url_error)) from exc
         if not body:
             return {}
         return json.loads(body)

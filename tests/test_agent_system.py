@@ -124,7 +124,7 @@ def test_agent_client_uses_short_heartbeat_timeout(monkeypatch) -> None:
         seen.append(timeout)
         return FakeResponse()
 
-    monkeypatch.setattr(agent_client.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(AgentClient, "_open", staticmethod(fake_urlopen))
     client = AgentClient(AgentConfig("https://controller.example", 1, "token", http_timeout=11, heartbeat_timeout=3))
     client.heartbeat()
     client.poll_tasks()
@@ -2368,7 +2368,7 @@ def test_agent_client_reports_dns_failure_in_chinese(monkeypatch) -> None:
         assert request_obj.get_header("Accept") == "application/json"
         raise error.URLError(socket.gaierror(-5, "No address associated with hostname"))
 
-    monkeypatch.setattr(agent_client.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(AgentClient, "_open", staticmethod(fake_urlopen))
     client = AgentClient(AgentConfig("https://wrong.example", 1, "token"))
 
     with pytest.raises(AgentConnectionError) as caught:
@@ -2533,7 +2533,7 @@ def test_agent_client_normalizes_controller_trailing_slash(monkeypatch) -> None:
         seen.append(request_obj.full_url)
         return FakeResponse()
 
-    monkeypatch.setattr(agent_client.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(AgentClient, "_open", staticmethod(fake_urlopen))
     client = AgentClient(AgentConfig("https://controller.example/", 1, "token"))
     client.heartbeat()
     assert seen == ["https://controller.example/api/agent/heartbeat"]
@@ -2555,7 +2555,7 @@ def test_agent_client_rejects_oversized_response(monkeypatch) -> None:
         def getcode(self):
             return 200
 
-    monkeypatch.setattr(agent_client.request, "urlopen", lambda *args, **kwargs: FakeResponse())
+    monkeypatch.setattr(AgentClient, "_open", staticmethod(lambda *args, **kwargs: FakeResponse()))
     client = AgentClient(AgentConfig("https://controller.example", 1, "token"))
 
     with pytest.raises(AgentConnectionError, match="主控响应过大"):
@@ -2589,7 +2589,7 @@ def test_agent_client_accepts_full_poll_batch_response(monkeypatch) -> None:
         def getcode(self):
             return 200
 
-    monkeypatch.setattr(agent_client.request, "urlopen", lambda *args, **kwargs: FakeResponse())
+    monkeypatch.setattr(AgentClient, "_open", staticmethod(lambda *args, **kwargs: FakeResponse()))
     client = AgentClient(AgentConfig("https://controller.example", 1, "token"))
 
     assert len(client.poll_tasks()) == 5
@@ -4200,6 +4200,17 @@ def test_run_once_warns_when_link_monitor_fails(monkeypatch, tmp_path: Path) -> 
     main.run_once(FakeClient(), AgentConfig("https://controller", 1, "token"), main.AgentSnapshot([], {}))
 
     assert warning_messages == ["链路监测结果已上报 count=1 failed=1 monitor_ids=[8]"]
+
+
+def test_probe_error_is_reported_without_breaking_poll(monkeypatch) -> None:
+    def fail_probe(target, timeout):
+        raise OSError("probe\nfailed")
+
+    monkeypatch.setattr(main, "probe_latency", fail_probe)
+    result, = main.probe_link_monitors([{"id": 42, "target_host": "example.invalid"}])
+    assert result["monitor_id"] == 42
+    assert result["success"] is False
+    assert result["error"] == "probe failed"
 
 
 def test_probe_link_monitors_runs_in_parallel(monkeypatch) -> None:
