@@ -96,29 +96,32 @@ case "$url" in *.sha256) cp "$CHECKSUM" "$output" ;; *) cp "$PAYLOAD" "$output" 
 
 @pytest.mark.parametrize("checksum_ok", [False, True])
 def test_udp2raw_checks_before_replacing_running_binary(tmp_path, checksum_ok):
-    target = tmp_path / "udp2raw"
+    # 多调用工具按程序名选择子命令，sleep 和 true 还可能指向同一文件。
+    target = tmp_path / "sleep"
     shutil.copyfile(shutil.which("sleep"), target)
     target.chmod(0o700)
     old_bytes = target.read_bytes()
     payload = tmp_path / "payload"
-    payload.write_bytes(Path(shutil.which("true")).read_bytes())
+    payload.write_bytes(Path(sys.executable).read_bytes())
+    assert payload.read_bytes() != old_bytes
     checksum = tmp_path / "checksum"
     checksum.write_text((hashlib.sha256(payload.read_bytes()).hexdigest() if checksum_ok else "0" * 64) + "  binary\n")
     commands = tmp_path / "commands"
     fake_command(commands, "curl", CURL_STUB)
-    process = subprocess.Popen([str(target), "30"])
+    process = subprocess.Popen([str(target), "30"], stderr=subprocess.PIPE, text=True)
     try:
         result = run(UDP + '\nINSTALL_BIN="$TARGET"\ninstall_udp2raw_bin', tmp_path,
                      PATH=f"{commands}:{os.environ['PATH']}", UDP2RAW_BIN="udp2raw_amd64",
                      TARGET=target, PAYLOAD=payload, CHECKSUM=checksum, TMPDIR=tmp_path)
         assert result.returncode == (0 if checksum_ok else 1), result.stderr
         assert target.read_bytes() == (payload.read_bytes() if checksum_ok else old_bytes)
-        assert process.poll() is None
+        assert process.poll() is None, process.stderr.read()
         assert not list(tmp_path.glob("tmp.*"))
         assert not list(tmp_path.glob(".udp2raw.*"))
     finally:
         process.terminate()
         process.wait(timeout=5)
+        process.stderr.close()
 
 
 @pytest.mark.parametrize("side", ["server", "client"])
