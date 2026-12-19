@@ -20,6 +20,8 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends wireguard-tools \
     && rm -rf /var/lib/apt/lists/*
 
+RUN python -m pip install --no-cache-dir --timeout 120 --retries 10 --upgrade pip
+
 COPY pyproject.toml README.md ./
 COPY apps/api ./apps/api
 COPY apps/agent ./apps/agent

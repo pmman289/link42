@@ -4349,12 +4349,12 @@ def test_agent_platform_reports_musl_libc(monkeypatch) -> None:
     assert platform["glibc"] is None
 
 
-def test_self_upgrade_rejects_foreign_download_url() -> None:
+def test_self_upgrade_rejects_foreign_download_url(monkeypatch) -> None:
     """验证 Agent 自升级只能从当前主控下载资产。"""
 
     config = type("Config", (), {"server_url": "http://controller:8000", "token": "token"})()
-
-    try:
+    monkeypatch.setattr(upgrade, "get_service_manager_name", lambda: "systemd")
+    with pytest.raises(ValueError, match="configured controller"):
         upgrade.self_upgrade(
             {
                 "download_url": "https://evil.example/agent",
@@ -4364,10 +4364,6 @@ def test_self_upgrade_rejects_foreign_download_url() -> None:
             config,
             dry_run=True,
         )
-    except ValueError as exc:
-        assert "configured controller" in str(exc)
-    else:
-        raise AssertionError("foreign download url was accepted")
 
 
 @pytest.mark.parametrize("url", ["http:///api/agent", "http://controller@evil.example/api/agent", "file://controller/agent"])
