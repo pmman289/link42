@@ -45,7 +45,25 @@ jobs:
       - name: 审计后端依赖
         run: pip-audit
       - name: 后端测试
-        run: python -m pytest -q
+        id: pytest
+        run: python -m pytest -q --junitxml="$RUNNER_TEMP/pytest.xml" -o junit_family=xunit1
+      - name: 标注失败的后端用例
+        if: failure() && steps.pytest.outcome == 'failure'
+        shell: python
+        run: |
+          import os
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+
+          report = Path(os.environ["RUNNER_TEMP"]) / "pytest.xml"
+          if report.exists():
+              for case in ET.parse(report).iter("testcase"):
+                  if case.find("failure") is None and case.find("error") is None:
+                      continue
+                  # 仅公开用例位置和名称，参数与错误详情留在运行日志中。
+                  name = case.get("name", "").partition("[")[0]
+                  line = int(case.get("line", 0)) + 1
+                  print(f"::error file={case.get('file', '')},line={line}::{name}")
       - name: 前端测试与构建
         run: |
           npm ci --prefix apps/web
