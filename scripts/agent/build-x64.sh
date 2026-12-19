@@ -21,20 +21,6 @@ esac
 
 cd "$ROOT_DIR"
 
-# 读取当前 Agent 版本号。
-agent_version() {
-  "$PYTHON_BIN" - <<'PY'
-from pathlib import Path
-import re
-
-text = Path("packages/link42_common/version.py").read_text(encoding="utf-8")
-match = re.search(r'AGENT_VERSION\s*=\s*"([^"]+)"', text)
-if not match:
-    raise SystemExit("AGENT_VERSION not found")
-print(match.group(1))
-PY
-}
-
 # 写入 Agent 二进制的版本化产物和发布清单。
 write_release_files() {
   local version="$1"
@@ -57,35 +43,33 @@ if required and max(required)>target:
   chmod +x "$versioned" "$platform_versioned"
   link42_write_sha256 "$binary"
   link42_write_sha256 "$versioned"
-  link42_write_sha256 "$platform_versioned"
-  local size
-  size="$(stat -c '%s' "$platform_versioned")"
-  local sha
-  sha="$(sha256sum "$platform_versioned" | awk '{print $1}')"
-  cat > "$OUT_DIR/manifest.json" <<EOF
-{
-  "latest": "$version",
-  "minimum_supported": "0.1.0",
-  "releases": {
-    "$version": {
-      "protocol_version": 1,
-      "notes": "Link42 Agent $version",
-      "assets": {
-        "$PLATFORM_KEY": {
-          "path": "$(basename "$platform_versioned")",
-          "sha256": "$sha",
-          "size": $size
-        },
-        "linux-x64": {
-          "path": "$(basename "$versioned")",
-          "sha256": "$(sha256sum "$versioned" | awk '{print $1}')",
-          "size": $(stat -c '%s' "$versioned")
-        }
-      }
-    }
-  }
+  if [[ "$platform_versioned" != "$versioned" ]]; then
+    link42_write_sha256 "$platform_versioned"
+  fi
+  local protocol_version
+  protocol_version="$(link42_version_constant AGENT_PROTOCOL_VERSION)"
+  # 以字典生成清单，显式选择 linux-x64 时只保留一个同名条目。
+  "$PYTHON_BIN" - "$version" "$protocol_version" "$PLATFORM_KEY" "$platform_versioned" "$versioned" <<'PY'
+import json
+from pathlib import Path
+import sys
+
+version, protocol, platform, specific, generic = sys.argv[1:]
+assets = {}
+for key, filename in ((platform, specific), ("linux-x64", generic)):
+    path = Path(filename)
+    checksum = path.with_name(path.name + ".sha256").read_text(encoding="utf-8").split()[0]
+    assets[key] = {"path": path.name, "sha256": checksum, "size": path.stat().st_size}
+
+manifest = {
+    "latest": version,
+    "minimum_supported": "0.1.0",
+    "releases": {
+        version: {"protocol_version": int(protocol), "notes": f"Link42 Agent {version}", "assets": assets},
+    },
 }
-EOF
+Path(generic).with_name("manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+PY
 }
 
 if [[ "$(uname -m)" != "x86_64" ]]; then
@@ -120,7 +104,7 @@ if [[ "$BUILD_MODE" == "docker" ]]; then
       python -m PyInstaller --clean --noconfirm --onefile --name '$NAME' --distpath /src/dist/agent --workpath /src/build/pyinstaller --specpath /src/build/pyinstaller --paths /src/apps/agent --paths /src/packages /src/apps/agent/agent_entry.py
     "
   chmod +x "$OUT_DIR/$NAME"
-  VERSION="$(agent_version)"
+  VERSION="$(link42_agent_version)"
   write_release_files "$VERSION"
   echo "$OUT_DIR/$NAME"
   exit 0
@@ -152,6 +136,6 @@ mkdir -p "$OUT_DIR"
   "$ROOT_DIR/apps/agent/agent_entry.py"
 
 chmod +x "$OUT_DIR/$NAME"
-VERSION="$(agent_version)"
+VERSION="$(link42_agent_version)"
 write_release_files "$VERSION"
 echo "$OUT_DIR/$NAME"

@@ -3,8 +3,9 @@ from __future__ import annotations
 import re
 import shutil
 import unicodedata
-from datetime import datetime
 from typing import Any
+
+from link42_common.time import utc_now
 
 from .system import run_command
 
@@ -58,7 +59,7 @@ def result(success: bool, latency_ms: float | None, error: str | None) -> dict[s
     """组装 Agent 上报链路监测结果时使用的统一结构。"""
 
     return {
-        "checked_at": datetime.utcnow().isoformat(),
+        "checked_at": utc_now().isoformat(),
         "success": success,
         "latency_ms": latency_ms,
         "error": error,

@@ -29,15 +29,16 @@ from link42_common.version import AGENT_VERSION
 from link42_agent import client as agent_client
 from link42_agent import gre, link_monitor, looking_glass, main, middleware, service_manager, system, upgrade
 from link42_agent.client import AgentClient, AgentConnectionError, AgentHttpError
+from link42_agent.commands import CommandResult
 from link42_agent.config import AgentConfig, load_config_from_env
 from link42_agent.plugins import bird
 from link42_agent.plugins import port_inventory
 from link42_agent.task_handlers import TASK_HANDLERS, execute_registered_task
 
 
-def command_result(command: list[str], returncode: int = 0, stdout: str = "") -> dict[str, Any]:
+def command_result(command: list[str], returncode: int = 0, stdout: str = "", stderr: str = "") -> dict[str, Any]:
     """构造测试用的命令执行结果。"""
-    return {"command": command, "returncode": returncode, "stdout": stdout, "stderr": ""}
+    return {"command": command, "returncode": returncode, "stdout": stdout, "stderr": stderr}
 
 
 @pytest.mark.parametrize("value", ["0", "-1", "3601", "invalid"])
@@ -245,13 +246,13 @@ def test_run_command_passes_timeout_to_subprocess(monkeypatch) -> None:
     seen: dict[str, Any] = {}
 
     def fake_run(command: list[str], **kwargs: Any):
-        """模拟 subprocess.run 的返回或异常。"""
+        """模拟有界命令执行器 的返回或异常。"""
         seen["command"] = command
         seen["timeout"] = kwargs.get("timeout")
-        return subprocess.CompletedProcess(command, 0, stdout="ok\n", stderr="")
+        return CommandResult(0, stdout="ok\n", stderr="")
 
     monkeypatch.setenv("LINK42_COMMAND_TIMEOUT", "7")
-    monkeypatch.setattr(system.subprocess, "run", fake_run)
+    monkeypatch.setattr(system, "run_bounded_command", fake_run)
 
     result = system.run_command(["systemctl", "status", "link42-agent"], allow_failure=False)
 
@@ -263,10 +264,10 @@ def test_run_command_masks_sensitive_arguments(monkeypatch) -> None:
     """验证命令结果和异常中的私钥参数会被遮罩，避免日志泄露。"""
 
     def fake_run(command: list[str], **kwargs: Any):
-        """模拟 subprocess.run 返回失败命令。"""
-        return subprocess.CompletedProcess(command, 1, stdout="", stderr="bad key")
+        """模拟有界命令执行器 返回失败命令。"""
+        return CommandResult(1, stdout="", stderr="bad key")
 
-    monkeypatch.setattr(system.subprocess, "run", fake_run)
+    monkeypatch.setattr(system, "run_bounded_command", fake_run)
 
     result = system.run_command(["uci", "set", "network.wg0.private_key=secret-key"], allow_failure=True)
 
@@ -283,9 +284,9 @@ def test_run_command_can_suppress_expected_failure_warning(monkeypatch, caplog) 
     def fake_run(command: list[str], **kwargs: Any):
         """模拟通过非零退出码输出帮助信息的系统命令。"""
 
-        return subprocess.CompletedProcess(command, 255, stdout="", stderr="Usage: ip tunnel ... mode gre")
+        return CommandResult(255, stdout="", stderr="Usage: ip tunnel ... mode gre")
 
-    monkeypatch.setattr(system.subprocess, "run", fake_run)
+    monkeypatch.setattr(system, "run_bounded_command", fake_run)
 
     with caplog.at_level("WARNING", logger="link42.agent.system"):
         result = system.run_command(["ip", "tunnel", "help"], allow_failure=True, log_failure=False)
@@ -690,11 +691,11 @@ def test_run_command_timeout_returns_result_or_raises(monkeypatch) -> None:
     """验证命令超时不会卡死任务，允许失败时返回结果，不允许失败时抛错。"""
 
     def fake_run(command: list[str], **kwargs: Any):
-        """模拟 subprocess.run 的返回或异常。"""
+        """模拟有界命令执行器 的返回或异常。"""
         raise subprocess.TimeoutExpired(command, kwargs["timeout"], output="partial")
 
     monkeypatch.setenv("LINK42_COMMAND_TIMEOUT", "3")
-    monkeypatch.setattr(system.subprocess, "run", fake_run)
+    monkeypatch.setattr(system, "run_bounded_command", fake_run)
 
     result = system.run_command(["systemctl", "restart", "wg-quick@wg0.service"], allow_failure=True)
 
@@ -728,13 +729,13 @@ def test_run_command_strips_pyinstaller_library_path(monkeypatch) -> None:
     seen: dict[str, Any] = {}
 
     def fake_run(command: list[str], **kwargs: Any):
-        """模拟 subprocess.run 的返回或异常。"""
+        """模拟有界命令执行器 的返回或异常。"""
         seen["env"] = kwargs.get("env")
-        return subprocess.CompletedProcess(command, 0, stdout="ok\n", stderr="")
+        return CommandResult(0, stdout="ok\n", stderr="")
 
     monkeypatch.setenv("LD_LIBRARY_PATH", "/tmp/_MEIabc123")
     monkeypatch.delenv("LD_LIBRARY_PATH_ORIG", raising=False)
-    monkeypatch.setattr(system.subprocess, "run", fake_run)
+    monkeypatch.setattr(system, "run_bounded_command", fake_run)
 
     system.run_command(["dpkg-deb", "--version"], allow_failure=False)
 
@@ -747,13 +748,13 @@ def test_run_command_restores_original_library_path(monkeypatch) -> None:
     seen: dict[str, Any] = {}
 
     def fake_run(command: list[str], **kwargs: Any):
-        """模拟 subprocess.run 的返回或异常。"""
+        """模拟有界命令执行器 的返回或异常。"""
         seen["env"] = kwargs.get("env")
-        return subprocess.CompletedProcess(command, 0, stdout="ok\n", stderr="")
+        return CommandResult(0, stdout="ok\n", stderr="")
 
     monkeypatch.setenv("LD_LIBRARY_PATH", "/tmp/_MEIabc123")
     monkeypatch.setenv("LD_LIBRARY_PATH_ORIG", "/usr/local/lib")
-    monkeypatch.setattr(system.subprocess, "run", fake_run)
+    monkeypatch.setattr(system, "run_bounded_command", fake_run)
 
     system.run_command(["dpkg-deb", "--version"], allow_failure=False)
 
@@ -1031,14 +1032,14 @@ def test_looking_glass_bird_route_lookup_uses_fixed_argv(monkeypatch) -> None:
 
     commands: list[list[str]] = []
 
-    def fake_run(command, text, capture_output, timeout, check):
-        """记录 subprocess 参数并返回模拟 birdc 输出。"""
+    def fake_run(command, *, timeout, output_limit):
+        """记录命令参数并返回模拟 birdc 输出。"""
 
         commands.append(command)
-        return subprocess.CompletedProcess(command, 0, stdout="raw output", stderr="")
+        return CommandResult(0, stdout="raw output", stderr="")
 
     monkeypatch.setattr(looking_glass.shutil, "which", lambda binary: "/usr/sbin/birdc" if binary == "birdc" else None)
-    monkeypatch.setattr(looking_glass.subprocess, "run", fake_run)
+    monkeypatch.setattr(looking_glass, "run_bounded_command", fake_run)
 
     result = looking_glass.execute_bird_route_lookup(
         {"ip": "2001:db8::1", "command_timeout_seconds": 3, "output_limit_bytes": 20}
@@ -1055,14 +1056,14 @@ def test_looking_glass_bird_routes_by_origin_as_uses_fixed_argv(monkeypatch) -> 
 
     commands: list[list[str]] = []
 
-    def fake_run(command, text, capture_output, timeout, check):
-        """记录 subprocess 参数并返回模拟 birdc 输出。"""
+    def fake_run(command, *, timeout, output_limit):
+        """记录命令参数并返回模拟 birdc 输出。"""
 
         commands.append(command)
-        return subprocess.CompletedProcess(command, 0, stdout="asn routes", stderr="")
+        return CommandResult(0, stdout="asn routes", stderr="")
 
     monkeypatch.setattr(looking_glass.shutil, "which", lambda binary: "/usr/sbin/birdc" if binary == "birdc" else None)
-    monkeypatch.setattr(looking_glass.subprocess, "run", fake_run)
+    monkeypatch.setattr(looking_glass, "run_bounded_command", fake_run)
 
     result = looking_glass.execute_bird_routes_by_origin_as({"asn": "64512"})
 
@@ -1076,14 +1077,14 @@ def test_looking_glass_bird_protocol_queries_use_fixed_argv(monkeypatch) -> None
 
     commands: list[list[str]] = []
 
-    def fake_run(command, text, capture_output, timeout, check):
-        """记录 subprocess 参数并返回模拟 birdc 输出。"""
+    def fake_run(command, *, timeout, output_limit):
+        """记录命令参数并返回模拟 birdc 输出。"""
 
         commands.append(command)
-        return subprocess.CompletedProcess(command, 0, stdout="protocol output", stderr="")
+        return CommandResult(0, stdout="protocol output", stderr="")
 
     monkeypatch.setattr(looking_glass.shutil, "which", lambda binary: "/usr/sbin/birdc" if binary == "birdc" else None)
-    monkeypatch.setattr(looking_glass.subprocess, "run", fake_run)
+    monkeypatch.setattr(looking_glass, "run_bounded_command", fake_run)
 
     list_result = looking_glass.execute_bird_protocols({"command_timeout_seconds": 3, "output_limit_bytes": 20})
     detail_result = looking_glass.execute_bird_protocol_detail({"protocol_name": "bgp_peer-1"})
@@ -1101,18 +1102,18 @@ def test_looking_glass_ping_and_traceroute_use_fixed_argv(monkeypatch) -> None:
 
     commands: list[list[str]] = []
 
-    def fake_run(command, text, capture_output, timeout, check):
-        """记录 subprocess 参数并返回模拟诊断输出。"""
+    def fake_run(command, *, timeout, output_limit):
+        """记录命令参数并返回模拟诊断输出。"""
 
         commands.append(command)
-        return subprocess.CompletedProcess(command, 0, stdout="diagnostic output", stderr="")
+        return CommandResult(0, stdout="diagnostic output", stderr="")
 
     monkeypatch.setattr(
         looking_glass.shutil,
         "which",
         lambda binary: f"/usr/bin/{binary}" if binary in {"ping", "traceroute"} else None,
     )
-    monkeypatch.setattr(looking_glass.subprocess, "run", fake_run)
+    monkeypatch.setattr(looking_glass, "run_bounded_command", fake_run)
 
     ping_result = looking_glass.execute_ping({"target": "Example.COM", "count": 2, "per_probe_timeout_seconds": 1})
     traceroute_result = looking_glass.execute_traceroute({"target": "2001:db8::1", "max_hops": 8, "wait_seconds": 2, "queries": 1})
@@ -1134,9 +1135,9 @@ def test_looking_glass_rejects_non_finite_command_timeout(monkeypatch) -> None:
 
     def fake_run(command, **kwargs):
         seen.append(kwargs)
-        return subprocess.CompletedProcess(command, 0, "ok", "")
+        return CommandResult(0, "ok", "")
 
-    monkeypatch.setattr(looking_glass.subprocess, "run", fake_run)
+    monkeypatch.setattr(looking_glass, "run_bounded_command", fake_run)
     result = looking_glass.execute_bird_protocols({"command_timeout_seconds": "inf"})
 
     assert result["exit_code"] == 0
@@ -1144,14 +1145,15 @@ def test_looking_glass_rejects_non_finite_command_timeout(monkeypatch) -> None:
 
 
 def test_looking_glass_output_limit_is_capped(monkeypatch) -> None:
-    """任务携带异常大的输出上限时，兼容 subprocess 路径也必须限流。"""
+    """任务携带异常大的输出上限时，只向命令执行器传递受限的字节数。"""
 
     monkeypatch.setattr(looking_glass.shutil, "which", lambda binary: "/usr/sbin/birdc" if binary == "birdc" else None)
 
     def fake_run(command, **kwargs):
-        return subprocess.CompletedProcess(command, 0, "x" * (looking_glass.DEFAULT_OUTPUT_LIMIT_BYTES + 1), "")
+        assert kwargs["output_limit"] == looking_glass.DEFAULT_OUTPUT_LIMIT_BYTES
+        return CommandResult(0, "x" * kwargs["output_limit"], "", truncated=True)
 
-    monkeypatch.setattr(looking_glass.subprocess, "run", fake_run)
+    monkeypatch.setattr(looking_glass, "run_bounded_command", fake_run)
     result = looking_glass.execute_bird_protocols({"output_limit_bytes": 10**12})
 
     assert len(result["stdout"].encode("utf-8")) == looking_glass.DEFAULT_OUTPUT_LIMIT_BYTES
@@ -3054,6 +3056,7 @@ def test_udp2raw_capabilities_include_icmp(monkeypatch) -> None:
     assert "middleware.udp2raw.icmp" in main.build_capabilities()
 
 
+@pytest.mark.runs_artifact
 def test_udp2raw_wrapper_uses_configured_paths_atomically(tmp_path, monkeypatch) -> None:
     config_dir = tmp_path / "custom config's"
     config_dir.mkdir()
@@ -3663,7 +3666,7 @@ def test_apply_config_cleans_previous_interface_name(tmp_path: Path, monkeypatch
         nonlocal wg_old_running
         commands.append(command)
         if command == ["wg", "show", "wg-old"]:
-            return command_result(command) if wg_old_running else command_result(command, returncode=1)
+            return command_result(command) if wg_old_running else command_result(command, returncode=1, stderr="No such device")
         if command[:2] == ["wg-quick", "down"]:
             if command[2] == "wg-old":
                 wg_old_running = False
@@ -3738,7 +3741,7 @@ def test_stop_interface_uses_systemd_for_managed_service(monkeypatch) -> None:
         nonlocal running
         commands.append(command)
         if command == ["wg", "show", "wg0"]:
-            return command_result(command) if running else command_result(command, returncode=1)
+            return command_result(command) if running else command_result(command, returncode=1, stderr="No such device")
         if command == ["systemctl", "is-active", "wg-quick@wg0.service"]:
             return command_result(command, stdout="active\n")
         if command == ["systemctl", "is-enabled", "wg-quick@wg0.service"]:
@@ -3771,7 +3774,7 @@ def test_stop_interface_waits_for_openwrt_netifd(monkeypatch) -> None:
         commands.append(command)
         if command == ["wg", "show", "wg0"]:
             status_checks += 1
-            return command_result(command) if status_checks <= 4 else command_result(command, returncode=1)
+            return command_result(command) if status_checks <= 4 else command_result(command, returncode=1, stderr="No such device")
         if command == ["uci", "-q", "show", "network.wg0.proto"]:
             return command_result(command, stdout="network.wg0.proto='wireguard'\n")
         if command == ["ifdown", "wg0"]:
@@ -3802,7 +3805,7 @@ def test_delete_wireguard_config_disables_systemd_service(tmp_path: Path, monkey
 
         commands.append(command)
         if command == ["wg", "show", "wg0"]:
-            return command_result(command, returncode=1)
+            return command_result(command, returncode=1, stderr="No such device")
         if command == ["systemctl", "is-active", "wg-quick@wg0.service"]:
             return command_result(command, returncode=3, stdout="inactive\n")
         if command == ["systemctl", "is-enabled", "wg-quick@wg0.service"]:
@@ -3981,7 +3984,7 @@ def test_stop_interface_uses_openrc_for_managed_service(monkeypatch) -> None:
         if command == ["rc-service", "--exists", "wg-quick@wg0"]:
             return command_result(command)
         if command == ["wg", "show", "wg0"]:
-            return command_result(command) if running else command_result(command, returncode=1)
+            return command_result(command) if running else command_result(command, returncode=1, stderr="No such device")
         if command == ["rc-service", "wg-quick@wg0", "status"]:
             return command_result(command)
         if command == ["rc-update", "show", "default"]:
@@ -4010,7 +4013,10 @@ def test_apply_config_uses_openwrt_uci_backend(tmp_path: Path, monkeypatch) -> N
         """模拟 Agent 系统命令执行器。"""
         commands.append(command)
         if command == ["uci", "-q", "show", "network"]:
-            return command_result(command, stdout="network.@wireguard_wg0[0]=wireguard_wg0\n")
+            return command_result(command, stdout=(
+                "network.wg0=interface\nnetwork.wg0.proto='wireguard'\n"
+                "network.@wireguard_wg0[0]=wireguard_wg0\n"
+            ))
         if command == ["uci", "add", "network", "wireguard_wg0"]:
             return command_result(command, stdout="cfg123\n")
         return command_result(command)

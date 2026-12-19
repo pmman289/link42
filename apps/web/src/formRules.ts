@@ -1,4 +1,5 @@
 import { normalizeControllerUrl } from "./agentInstall";
+import { splitList, submittedEndpoints } from "./formValues";
 import type { FormFieldRule, FormRule, FormValidationIssue, FormValues } from "./formValidation";
 
 type FieldValidator = NonNullable<FormFieldRule["validate"]>;
@@ -77,14 +78,13 @@ function httpUrlRule(label: string): FieldValidator {
 /** 校验 IPv4 字面量。 */
 function isIpv4Address(value: string): boolean {
   const octets = value.split(".");
-  return octets.length === 4 && octets.every((item) => /^\d+$/.test(item) && Number(item) >= 0 && Number(item) <= 255);
+  return octets.length === 4 && octets.every((item) => /^(?:0|[1-9]\d{0,2})$/.test(item) && Number(item) <= 255);
 }
 
 /** 校验 IPv6 字面量。 */
 function isIpv6Address(value: string): boolean {
-  if (!value.includes(":")) return false;
-  const [address, zone, ...rest] = value.split("%");
-  if (rest.length || (zone !== undefined && !/^[A-Za-z0-9_.-]{1,15}$/.test(zone))) return false;
+  if (!value.includes(":") || !/^[\da-f:.]+(?:%[a-z0-9_.-]{1,15})?$/i.test(value)) return false;
+  const [address] = value.split("%");
   try {
     new URL(`http://[${address}]/`);
     return true;
@@ -95,8 +95,7 @@ function isIpv6Address(value: string): boolean {
 
 /** 判断文本是否为 IP 字面量。 */
 export function isIpAddress(value: string): boolean {
-  const text = value.trim();
-  return isIpv4Address(text) || isIpv6Address(text);
+  return ipVersion(value) !== 0;
 }
 
 /** 返回 IP 地址版本，非法地址返回 0。 */
@@ -108,10 +107,9 @@ export function ipVersion(value: string): 0 | 4 | 6 {
 
 /** 校验 CIDR 列表文本。 */
 export function isCidrList(value: string): boolean {
-  const items = value.split(/[,\n]+/).map((item) => item.trim()).filter(Boolean);
-  return items.every((item) => {
+  return splitList(value).every((item) => {
     const [address, prefix, ...rest] = item.split("/");
-    if (!address || !prefix || rest.length || address.includes("%") || !/^\d+$/.test(prefix)) return false;
+    if (!address || !prefix || rest.length || /[\s%]/.test(address) || !/^\d+$/.test(prefix)) return false;
     const version = ipVersion(address);
     const number = Number(prefix);
     return version === 4 ? number <= 32 : version === 6 ? number <= 128 : false;
@@ -144,9 +142,9 @@ function wireGuardKeyRule(label: string): FieldValidator {
 
 /** 校验 Linux WireGuard 接口名。 */
 function linuxInterfaceRule(label: string): FieldValidator {
-  return (value) => /^[\p{L}\p{N}_.-]{1,15}$/u.test(stringValue(value))
+  return (value) => /^(?!\.{1,2}$)[A-Za-z0-9_.-]{1,15}$/.test(stringValue(value))
     ? null
-    : `${label}最多 15 个字符，只能包含字母、数字、下划线、点和短横线`;
+    : `${label}最多 15 个字符，只能包含英文字母、数字、下划线、点和短横线`;
 }
 
 /** 校验上传 Logo 的类型和大小。 */
@@ -181,6 +179,15 @@ function field<Context = unknown>(rule: FormFieldRule<Context>): FormFieldRule<C
   return rule;
 }
 
+/** 比较已校验的字面量，IPv6 压缩和展开写法应视为同一地址。 */
+function sameIp(left: string, right: string): boolean {
+  if (left === right) return true;
+  if (!left.includes(":") || !right.includes(":")) return false;
+  const [leftIp, leftZone] = left.split("%");
+  const [rightIp, rightZone] = right.split("%");
+  return leftZone === rightZone && new URL(`http://[${leftIp}]/`).hostname === new URL(`http://[${rightIp}]/`).hostname;
+}
+
 /** 校验 GRE 外层地址和高级映射地址之间的关系。 */
 function validateGreOuterAddresses(values: FormValues, managed: boolean): FormValidationIssue[] {
   const localName = managed ? "local_outer_ip" : "outer_local_ip";
@@ -191,12 +198,20 @@ function validateGreOuterAddresses(values: FormValues, managed: boolean): FormVa
   if (!version || ipVersion(peer) !== version) {
     return [{ field: peerName, message: "GRE 双方外层地址必须是同一版本的 IPv4 或 IPv6 地址" }];
   }
-  if (local === peer) return [{ field: peerName, message: "GRE 双方外层地址不能相同" }];
+  if (sameIp(local, peer)) return [{ field: peerName, message: "GRE 双方外层地址不能相同" }];
   if (managed) {
     for (const name of ["local_bind_ip", "local_remote_ip", "peer_bind_ip", "peer_remote_ip"]) {
       const value = fieldString(values, name);
       if (value && ipVersion(value) !== version) {
         return [{ field: name, message: "GRE 高级外层映射地址必须与主外层地址使用相同 IP 版本" }];
+      }
+    }
+    for (const side of ["local", "peer"]) {
+      const bind = fieldString(values, side + "_bind_ip") || (side === "local" ? local : peer);
+      const remote = fieldString(values, side + "_remote_ip") || (side === "local" ? peer : local);
+      if (sameIp(bind, remote)) {
+        const field = fieldString(values, side + "_remote_ip") ? side + "_remote_ip" : side + "_bind_ip";
+        return [{ field, message: "同一端的 GRE 绑定 IP 和连接对端 IP 不能相同" }];
       }
     }
   }
@@ -266,18 +281,44 @@ export const linkMonitorFormRule: FormRule = {
   ],
 };
 
+function validateNodeEndpoints(values: FormValues, context: NodeFormContext): FormValidationIssue[] {
+  const entries = submittedEndpoints(context.endpointIps, fieldString(values, "endpoint_ip_draft"));
+  if (!entries.length) return [{ field: "endpoint_ip_draft", message: "请至少填写一个节点入口地址" }];
+  if (entries.length > 32) return [{ field: "endpoint_ip_draft", message: "入口地址最多填写 32 个" }];
+  if (entries.some((item) => item.length > 255 || !/^[A-Za-z0-9_.:%\-\[\]]+$/.test(item))) {
+    return [{ message: "请检查入口地址，填写 IP 或域名，单个地址最长 255 个字符" }];
+  }
+  return [];
+}
+
 export const nodeCreateFormRule: FormRule<NodeFormContext> = {
   fields: [
     field({ name: "name", label: "节点名称", required: true }),
     field({ name: "controller_url", label: "主控地址", required: true, validate: httpUrlRule("主控地址") }),
   ],
-  validate: (_values, context) => context.endpointIps.length > 0 ? [] : [{ message: "请至少添加一个节点入口地址" }],
+  validate: validateNodeEndpoints,
 };
 
 export const nodeEditFormRule: FormRule<NodeFormContext> = {
   fields: [field({ name: "name", label: "节点名称", required: true })],
-  validate: (_values, context) => context.endpointIps.length > 0 ? [] : [{ message: "请至少保留一个节点入口地址" }],
+  validate: validateNodeEndpoints,
 };
+
+function validatePeerEndpoint(values: FormValues, prefix = ""): FormValidationIssue[] {
+  const host = fieldString(values, prefix + "endpoint_host");
+  const port = fieldString(values, prefix + "endpoint_port");
+  if (host && !port) return [{ field: prefix + "endpoint_port", message: "填写对端入口地址时必须同时填写入口端口" }];
+  if (!host && port) return [{ field: prefix + "endpoint_host", message: "填写对端入口端口时必须同时填写入口地址" }];
+  return [];
+}
+
+function wireGuardOptionsRule(value: FormDataEntryValue | FormDataEntryValue[] | undefined): string | null {
+  const text = stringValue(value);
+  if (text.includes("\0") || /^\s*(?:\[|(?:privatekey|publickey|presharedkey)\s*=)/im.test(text)) {
+    return "高级配置只接受当前段的选项和注释，请通过专用字段填写密钥";
+  }
+  return null;
+}
 
 export const wireGuardConfigFormRule: FormRule = {
   fields: [
@@ -287,6 +328,8 @@ export const wireGuardConfigFormRule: FormRule = {
     field({ name: "mtu", label: "MTU", validate: mtuRule }),
     field({ name: "public_key", label: "本端公钥", validate: wireGuardKeyRule("本端公钥") }),
     field({ name: "private_key", label: "本端私钥", validate: wireGuardKeyRule("本端私钥") }),
+    field({ name: "interface_custom_config", label: "接口高级配置", validate: wireGuardOptionsRule }),
+    field({ name: "peer_custom_config", label: "对端高级配置", validate: wireGuardOptionsRule }),
     field({ name: "peer_public_key", label: "对端公钥", validate: wireGuardKeyRule("对端公钥") }),
     field({ name: "peer_preshared_key", label: "预共享密钥", validate: wireGuardKeyRule("预共享密钥") }),
     field({ name: "peer_allowed_ips", label: "经对端路由", validate: cidrListRule("经对端路由") }),
@@ -295,6 +338,7 @@ export const wireGuardConfigFormRule: FormRule = {
   ],
   validate: (values) => {
     const issues = validateWireGuardMtu(values, ["tunnel_ips"]);
+    issues.push(...validatePeerEndpoint(values, "peer_"));
     const peerFields = [
       "peer_name",
       "peer_preshared_key",
@@ -313,23 +357,20 @@ export const wireGuardConfigFormRule: FormRule = {
 
 export const wireGuardPeerFormRule: FormRule = {
   fields: [
+    field({ name: "peer_custom_config", label: "对端高级配置", validate: wireGuardOptionsRule }),
     field({ name: "public_key", label: "对端公钥", required: true, validate: wireGuardKeyRule("对端公钥") }),
     field({ name: "preshared_key", label: "预共享密钥", validate: wireGuardKeyRule("预共享密钥") }),
     field({ name: "allowed_ips", label: "经对端路由", validate: cidrListRule("经对端路由") }),
     field({ name: "endpoint_port", label: "对端入口端口", validate: portRule("对端入口端口") }),
     field({ name: "persistent_keepalive", label: "保活间隔", validate: integerRule("保活间隔", 0, 65535) }),
   ],
-  validate: (values) => {
-    const host = fieldString(values, "endpoint_host");
-    const port = fieldString(values, "endpoint_port");
-    if (host && !port) return [{ field: "endpoint_port", message: "填写对端入口地址时必须同时填写入口端口" }];
-    if (!host && port) return [{ field: "endpoint_host", message: "填写对端入口端口时必须同时填写入口地址" }];
-    return [];
-  },
+  validate: (values) => validatePeerEndpoint(values),
 };
 
 export const managedWireGuardFormRule: FormRule<ManagedWireGuardFormContext> = {
   fields: [
+    ...["local_interface", "local_peer", "peer_interface", "peer_peer"].map((section) =>
+      field({ name: section + "_custom_config", label: "高级配置", validate: wireGuardOptionsRule })),
     field<ManagedWireGuardFormContext>({ name: "peer_node_id", label: "对端节点", required: (_values, context) => context.requirePeerNode }),
     field({ name: "local_interface_name", label: "本端接口名称", required: true, validate: linuxInterfaceRule("本端接口名称") }),
     field({ name: "peer_interface_name", label: "对端接口名称", required: true, validate: linuxInterfaceRule("对端接口名称") }),
@@ -373,7 +414,8 @@ export const managedWireGuardFormRule: FormRule<ManagedWireGuardFormContext> = {
   ],
   validate: (values, context) => {
     const issues = validateWireGuardMtu(values, ["local_tunnel_ips", "peer_tunnel_ips"]);
-    if (!fieldString(values, "local_endpoint_host") && !fieldString(values, "peer_endpoint_host")) {
+    const udp2rawHost = context.middlewareType === "udp2raw" && fieldString(values, "udp2raw_server_connect_host");
+    if (!udp2rawHost && !fieldString(values, "local_endpoint_host") && !fieldString(values, "peer_endpoint_host")) {
       issues.push({ field: "local_endpoint_host", message: "本端或对端至少需要填写一个入口地址" });
     }
     if (context.middlewareType === "udp2raw") issues.push(...validateUdp2Raw(values));

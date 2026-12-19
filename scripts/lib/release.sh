@@ -11,6 +11,27 @@ link42_python() {
   fi
 }
 
+# 三个构建入口使用同一份 Agent 版本。只读取常量，不导入运行时代码。
+link42_version_constant() {
+  "$PYTHON_BIN" - "$ROOT_DIR/packages/link42_common/version.py" "$1" <<'PY'
+import ast
+from pathlib import Path
+import sys
+
+module = ast.parse(Path(sys.argv[1]).read_text(encoding="utf-8"))
+for line in module.body:
+    if isinstance(line, ast.Assign) and any(isinstance(name, ast.Name) and name.id == sys.argv[2] for name in line.targets):
+        print(ast.literal_eval(line.value))
+        break
+else:
+    raise SystemExit(f"{sys.argv[2]} not found")
+PY
+}
+
+link42_agent_version() {
+  link42_version_constant AGENT_VERSION
+}
+
 # 输出带时间戳的发布日志。
 link42_log() {
   printf '\n[%s] %s\n' "$(date '+%H:%M:%S')" "$*"
@@ -42,29 +63,43 @@ link42_load_release_env() {
     OUTPUT
   )
 
-  local tmp var quoted_value
-  tmp="$(mktemp)"
-  (
+  # 只在子 shell 加载受信任的配置文件。用 NUL 分隔赋值，原样保留空格、
+  # 引号、等号和换行。读到末尾的空记录后再一次性合并，加载失败不改变调用者。
+  local var assignment complete=0
+  local -a assignments=()
+  while IFS= read -r -d '' assignment; do
+    if [[ -z "$assignment" ]]; then
+      complete=1
+      break
+    fi
+    assignments+=("$assignment")
+  done < <(
+    set -e
     set +u
     set -a
     # shellcheck disable=SC1090
-    . "$env_file"
+    . "$env_file" >&2
+    config_status=$?
+    (( config_status == 0 )) || exit "$config_status"
     set +a
     for var in "${vars[@]}"; do
       if [[ -v $var ]]; then
-        printf '%s=%q\n' "$var" "${!var}"
+        printf '%s=%s\0' "$var" "${!var}"
       fi
     done
-  ) > "$tmp"
+    printf '\0'
+  )
 
-  while IFS='=' read -r var quoted_value; do
-    [[ -n "$var" ]] || continue
+  if (( ! complete )); then
+    printf 'failed to load release configuration %s\n' "$env_file" >&2
+    return 1
+  fi
+  for assignment in "${assignments[@]}"; do
+    var="${assignment%%=*}"
     if [[ ! -v $var ]]; then
-      eval "$var=$quoted_value"
-      export "$var"
+      export "$var=${assignment#*=}"
     fi
-  done < "$tmp"
-  rm -f "$tmp"
+  done
 }
 
 # 检查发布流程所需文件是否存在。

@@ -1,30 +1,34 @@
 # Link42
 
-Link42 是一个用来管理多节点 WireGuard 点对点链路的 Web 面板。
+Link42 是管理 Linux 和 OpenWrt 节点间 WireGuard、GRE 点对点链路的 Web 控制台。
 
-它适合 DN42、家庭网络、实验室网络、小型多机房内网这类场景：你有几台 Linux/OpenWrt 节点，希望少手写配置，能看清链路关系，并且可以安全地导入、接管和下发 WireGuard 配置。
+在 DN42、家庭网络、实验室或小型多机房内网中，你可以集中查看节点和链路状态，生成并下发双端配置，也可以先导入已有 WireGuard 配置做观察，再决定是否接管。
 
 ## 界面预览
 
-![Link42 主控首页](docs/assets/readme/link42-dashboard.png)
+以下截图使用演示数据。网络概览汇总在线节点和受管链路，点击「需关注」可以查看有波动或不可达的链路。桌面端可直接搜索左侧节点，手机上从顶部「节点列表」进入。
 
-![Link42 全屏拓扑](docs/assets/readme/link42-topology.png)
+![网络概览与受管链路](docs/assets/readme/link42-dashboard.png)
 
-受管 WireGuard 连接可以启用 udp2raw，并选择 ICMP/ICMPv6 作为外层传输模式：
+拖动节点可以保存布局。点击拓扑中的连线可打开配置，在「链路监测」中选择探测方向可查看延迟趋势和丢包情况。
+
+![夜间模式下的全屏拓扑](docs/assets/readme/link42-topology.png)
+
+在受管 WireGuard 连接的「中间层」中启用 udp2raw，可选择 ICMP/ICMPv6 作为外层传输模式。
 
 ![udp2raw ICMP 配置](docs/assets/readme/link42-icmp-link.png)
 
-节点插件中的端口台账可以记录端口范围、扫描结果和实际用途：
+节点插件中的端口台账支持扫描占用、按端口或用途搜索，以及直接编辑用途。
 
 ![端口台账](docs/assets/readme/link42-port-inventory.png)
 
 ## 主要功能
 
 - 多节点管理：查看节点在线状态、Agent 版本、系统能力和地域分组。
-- 受管连接：自动生成双方 WireGuard 密钥、Peer、Endpoint 和配置，下发到两端节点。
+- 受管连接支持 WireGuard 和 GRE。Link42 可生成双方 WireGuard 密钥、Peer 和 Endpoint 配置，并向两端下发。
 - 现有配置导入：扫描节点上的 `wg-quick` 配置，先作为观察记录导入，再决定是否接管。
 - 拓扑视图：按受管连接生成拓扑图，支持拖拽保存位置和全屏查看编辑。
-- 链路监测：对配置添加连通性监测，查看延迟和近期状态。
+- 链路监测支持按协议、状态和节点筛选受管链路，分方向查看延迟、抖动和丢包。单端连接可在节点详情中查看。
 - 中间层支持：受管连接可启用 `udp2raw` 或 `mimic`。
 - OpenWrt 支持：OpenWrt 节点通过 UCI/procd 管理 WireGuard。
 - 数据保护：删除默认只删面板记录，不会直接删除节点上的 WireGuard 配置；版本升级时会保留上一个数据库备份。
@@ -74,10 +78,10 @@ http://192.168.1.10:8000
 
 ## 接入第一台节点
 
-1. 在面板里添加节点，填写名称、地域和入口地址。
-2. 打开节点设置，复制 Agent 安装命令。
+1. 在面板里添加节点，填写名称、地域和入口地址，确认主控地址可从节点访问。
+2. 在“节点已创建”窗口选择 Linux 或 OpenWrt，复制 Agent 安装命令。窗口关闭后无法再查看原令牌，丢失时可在节点设置中轮换令牌，并更新节点上的凭据。
 3. 到节点机器上执行安装命令。
-4. 等节点变为 online 后，就可以创建或导入 WireGuard 配置。
+4. 等节点显示「在线」后，就可以创建或导入 WireGuard 配置。
 
 安装命令大致长这样，将两处主控地址替换为自己的地址，实际请以面板生成的为准。安装脚本与 Agent 资源均由自己的主控提供：
 
@@ -103,9 +107,9 @@ Alpine/musl 系统会自动使用源码包方式安装 Agent，避免 glibc 二�
 
 ### 创建两台受管节点之间的连接
 
-1. 两台节点都安装 Agent，并处于 online。
-2. 在其中一台节点下点击“创建受管连接”。
-3. 选择对端节点，填写双方接口名、隧道地址、入口地址和 AllowedIPs。
+1. 确认两台节点都已安装 Agent 并在线。
+2. 打开其中一台节点，点击「创建受管连接」，选择 WireGuard 或 GRE。
+3. 选择对端节点，填写双方接口名、隧道地址和入口地址。如果使用 WireGuard，还需核对双方的「经对端路由」（AllowedIPs）。
 4. 保存后 Link42 会生成双方配置，并下发启动任务。
 
 受管连接适合 Link42 完整管理两端配置的场景。创建、修改、启动、停止、删除都会按双端整体处理。
@@ -141,7 +145,9 @@ Alpine/musl 系统会自动使用源码包方式安装 Agent，避免 glibc 二�
 /opt/link42/config
 ```
 
-升级前建议备份 `/opt/link42`。主控启动时也会为数据库保留上一版本备份，但只保留一个备份，避免长期运行后占用过多空间。
+升级前请先停止主控写入，保存 `/opt/link42/data` 的一致副本和站点配置，并单独保管原主密钥。使用 `LINK42_MASTER_KEY` 或 `LINK42_MASTER_KEY_FILE` 时，需要备份实际生效的密钥。
+
+主控在升级或首次迁移敏感字段时仅保留一份自动 SQLite 备份。自动备份也会使用新的字段存储格式。若需回退旧版，请配合旧版镜像恢复升级前自行保存的数据、配置和密钥。详见[审查记录和升级说明](docs/review-and-refactoring.md#升级与回退)。
 
 ## 升级
 
@@ -237,20 +243,24 @@ LINK42_AGENT_VERSION=latest
 
 ## 开发
 
-安装依赖：
+首次开发时创建虚拟环境并按锁文件安装前端依赖。
 
 ```bash
-python3 -m pip install -e ".[dev]"
-npm install --prefix apps/web
+python3 -m venv .venv
+.venv/bin/python -m pip install -e ".[dev]"
+npm ci --prefix apps/web
 ```
 
 常用检查：
 
 ```bash
-.venv/bin/python -m pytest -q
+.venv/bin/python -m pytest -q -m "not runs_artifact"
+npm test --prefix apps/web
 npm run build --prefix apps/web
 git diff --check
 ```
+
+以上检查覆盖 Python 单元测试、进程内工作流、前端测试和生产构建。浏览器与主控的联测需另行运行，见[浏览器测试步骤](docs/testing-guide.md#用浏览器验证页面与主控接口)。默认 pytest 还包含标记为 `runs_artifact` 的用例，会执行安装器、脚本或二进制。请在符合工作区隔离要求的环境中运行这部分用例，详见[测试指南](docs/testing-guide.md#按执行环境选择用例)。
 
 构建主控镜像：
 

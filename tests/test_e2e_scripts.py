@@ -49,6 +49,50 @@ def shell(script, code, tmp_path, **overrides):
     )
 
 
+@pytest.mark.runs_artifact
+def test_release_env_merges_literal_exported_values(tmp_path):
+    """命令行优先，保留空值和特殊字符，过滤发布参数之外的变量。"""
+
+    config = tmp_path / "release settings.env"
+    output = '  folder/$(literal) = "quoted"\nnext=  '
+    config.write_text(
+        "IMAGE_REPO='from-file'\nIMAGE_TAG=''\n"
+        f"OUTPUT='{output}'\nOTHER='private'\nprintf 'loading\\n'\n"
+    )
+    result = shell(
+        "scripts/lib/release.sh",
+        r"""
+        set -euo pipefail
+        unset IMAGE_TAG OUTPUT OTHER
+        link42_load_release_env "$CONFIG"
+        bash -c 'printf "%s\0" "$IMAGE_REPO" "${IMAGE_TAG-absent}" "$OUTPUT" "${OTHER-absent}"'
+        """,
+        tmp_path,
+        CONFIG=config,
+        IMAGE_REPO="command-line",
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.split("\0") == ["command-line", "", output, "absent", ""]
+
+
+@pytest.mark.runs_artifact
+def test_release_env_failure_preserves_caller(tmp_path):
+    config = tmp_path / "release.env"
+    config.write_text("IMAGE_TAG=partial\nreturn 9\n")
+    result = shell(
+        "scripts/lib/release.sh",
+        """
+        set -euo pipefail
+        unset IMAGE_TAG
+        if link42_load_release_env "$CONFIG"; then exit 10; fi
+        [[ ! -v IMAGE_TAG ]]
+        """,
+        tmp_path,
+        CONFIG=config,
+    )
+    assert result.returncode == 0, result.stderr
+
+
 def marked_run(tmp_path):
     path = tmp_path / "real-run"
     path.mkdir(mode=0o700)
@@ -56,6 +100,7 @@ def marked_run(tmp_path):
     return path
 
 
+@pytest.mark.runs_artifact
 def test_remote_agent_script_preserves_shell_metacharacters(tmp_path):
     agent_dir = tmp_path / "remote 'quoted' directory"
     agent_dir.mkdir()
@@ -91,6 +136,7 @@ def test_remote_agent_script_preserves_shell_metacharacters(tmp_path):
     assert not executed.exists()
 
 
+@pytest.mark.runs_artifact
 def test_e2e_state_round_trips_quoted_values_with_private_permissions(tmp_path):
     run_dir = marked_run(tmp_path)
     result = shell(
@@ -105,6 +151,7 @@ def test_e2e_state_round_trips_quoted_values_with_private_permissions(tmp_path):
 
 
 @pytest.mark.parametrize("pid", ["0", "1", "-1", "-123", "123 456", "abc"])
+@pytest.mark.runs_artifact
 def test_cleanup_rejects_process_groups_and_invalid_pids(tmp_path, pid):
     marked_run(tmp_path)
     result = shell(
@@ -118,6 +165,7 @@ def test_cleanup_rejects_process_groups_and_invalid_pids(tmp_path, pid):
 
 
 @pytest.mark.parametrize("iface", ["*", "../../bad", "-bad", ".", "..", "wg0@other"])
+@pytest.mark.runs_artifact
 def test_cleanup_rejects_invalid_interface_lists_before_host_commands(tmp_path, iface):
     marked_run(tmp_path)
     result = shell(
@@ -130,6 +178,7 @@ def test_cleanup_rejects_invalid_interface_lists_before_host_commands(tmp_path, 
     assert "unexpected cleanup" not in result.stdout
 
 
+@pytest.mark.runs_artifact
 def test_cleanup_expands_only_the_requested_interface_backup_glob(tmp_path):
     marked_run(tmp_path)
     result = shell(
@@ -147,6 +196,7 @@ cleanup_local_iface l42audit
 
 
 @pytest.mark.parametrize("script", ["scripts/real-e2e/up.sh", "scripts/smoke-real-local.sh"])
+@pytest.mark.runs_artifact
 def test_e2e_bootstrap_uses_isolated_password_file_and_valid_default_database(tmp_path, script):
     fake_uvicorn = tmp_path / "uvicorn"
     captured = tmp_path / "controller-env.json"
@@ -193,6 +243,7 @@ main
 
 
 @pytest.mark.parametrize("iface", ["eth0", "wg0", "../../bad", "l42smoke-too-long", "-invalid"])
+@pytest.mark.runs_artifact
 def test_smoke_rejects_interfaces_outside_its_dedicated_prefix(tmp_path, iface):
     result = shell("scripts/smoke-real-local.sh", 'validate_iface_name "$TEST_IFACE"',
                    tmp_path, TEST_IFACE=iface)
@@ -221,6 +272,7 @@ def test_agent_bootstrap_caps_release_and_checksum_downloads():
 
 
 @pytest.mark.parametrize("script", ["scripts/real-e2e/up.sh", "scripts/smoke-real-local.sh"])
+@pytest.mark.runs_artifact
 def test_test_controller_payloads_escape_json_values(tmp_path, script):
     value = 'quotes" backslash\\ newline\n}; $(echo ignored)'
     result = shell(script, 'login_json "$TEST_VALUE"\nnode_json "$TEST_VALUE" "$TEST_VALUE"', tmp_path, TEST_VALUE=value)

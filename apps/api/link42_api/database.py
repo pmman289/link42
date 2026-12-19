@@ -1,17 +1,18 @@
 from __future__ import annotations
 
 from collections.abc import Generator
+from contextlib import closing, contextmanager
 import logging
-import json
+import os
 from pathlib import Path
-import shutil
 import sqlite3
+import tempfile
 
 from sqlalchemy import create_engine, event, text
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
 from .config import settings
-from .secret_store import ENCRYPTED_PREFIX, encrypt_text, protect_json_value
+from .storage_migration import protect_sqlite_sensitive_values
 
 
 logger = logging.getLogger("link42.api.database")
@@ -32,15 +33,6 @@ SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False)
 
 # 升级前数据库备份文件名；固定一个文件，避免长期运行后堆积备份。
 UPGRADE_BACKUP_SUFFIX = ".previous-version.db"
-SENSITIVE_TEXT_COLUMNS = {
-    "wg_interfaces": ["private_key_value", "deployed_config"],
-    "wg_peers": ["preshared_key_value"],
-}
-SENSITIVE_JSON_COLUMNS = {
-    "import_candidates": ["parsed"],
-    "change_plans": ["diff", "payload"],
-    "agent_tasks": ["payload", "result"],
-}
 
 
 class Base(DeclarativeBase):
@@ -102,6 +94,27 @@ def get_db() -> Generator[Session, None, None]:
         db.close()
 
 
+def ensure_sqlite_transaction(db: Session, *, immediate: bool = False) -> None:
+    """让 SQLite 在跨表校验或保存点之前开启真实事务，已有事务沿用原锁。"""
+
+    connection = db.connection()
+    if connection.dialect.name == "sqlite" and not connection.connection.driver_connection.in_transaction:
+        connection.exec_driver_sql("BEGIN IMMEDIATE" if immediate else "BEGIN")
+
+
+@contextmanager
+def transaction_savepoint(db: Session) -> Generator[None, None, None]:
+    """确保 SQLite 的首个 SAVEPOINT 也属于调用方事务。
+
+    sqlite3 旧事务模式不会在 SELECT 或 SAVEPOINT 前自动 BEGIN。
+    若任务是首次写入，直接释放最外层保存点会提前提交它，后续回滚无效。
+    """
+
+    ensure_sqlite_transaction(db)
+    with db.begin_nested():
+        yield
+
+
 def init_db() -> None:
     """初始化数据库表结构。"""
     # An empty bind mount hides directories created in the image. SQLite can
@@ -143,85 +156,22 @@ def backup_sqlite_database_for_upgrade() -> Path | None:
     if source is None or not source.exists():
         return None
     backup_path = source.with_name(f"{source.stem}{UPGRADE_BACKUP_SUFFIX}")
-    temporary_path = backup_path.with_suffix(f"{backup_path.suffix}.tmp")
-    backup_path.parent.mkdir(parents=True, exist_ok=True)
-    if temporary_path.exists():
-        temporary_path.unlink()
-    with sqlite3.connect(source) as source_connection:
-        with sqlite3.connect(temporary_path) as backup_connection:
-            source_connection.backup(backup_connection)
-    shutil.copystat(source, temporary_path)
-    temporary_path.replace(backup_path)
-    return backup_path
-
-
-def protect_sqlite_sensitive_values(path: Path) -> int:
-    """加密指定 SQLite 文件中的旧敏感明文，并清除可恢复 Agent Token。"""
-
-    changed = 0
-    with sqlite3.connect(path) as connection:
-        tables = {
-            row[0]
-            for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
-        }
-        if "nodes" in tables:
-            node_columns = {
-                row[1] for row in connection.execute("PRAGMA table_info(nodes)").fetchall()
-            }
-        else:
-            node_columns = set()
-        if "agent_token_value" in node_columns:
-            changed += connection.execute(
-                "UPDATE nodes SET agent_token_value = NULL WHERE agent_token_value IS NOT NULL"
-            ).rowcount
-        for table, columns in SENSITIVE_TEXT_COLUMNS.items():
-            if table not in tables:
-                continue
-            existing_columns = {
-                row[1] for row in connection.execute(f"PRAGMA table_info({table})").fetchall()
-            }
-            for column in columns:
-                if column not in existing_columns:
-                    continue
-                rows = connection.execute(
-                    f"SELECT id, {column} FROM {table} WHERE {column} IS NOT NULL"
-                ).fetchall()
-                for row_id, value in rows:
-                    text_value = str(value)
-                    if text_value.startswith(ENCRYPTED_PREFIX):
-                        continue
-                    connection.execute(
-                        f"UPDATE {table} SET {column} = ? WHERE id = ?",
-                        (encrypt_text(text_value), row_id),
-                    )
-                    changed += 1
-        for table, columns in SENSITIVE_JSON_COLUMNS.items():
-            if table not in tables:
-                continue
-            existing_columns = {
-                row[1] for row in connection.execute(f"PRAGMA table_info({table})").fetchall()
-            }
-            for column in columns:
-                if column not in existing_columns:
-                    continue
-                rows = connection.execute(
-                    f"SELECT id, {column} FROM {table} WHERE {column} IS NOT NULL"
-                ).fetchall()
-                for row_id, value in rows:
-                    try:
-                        parsed = json.loads(str(value))
-                    except json.JSONDecodeError:
-                        parsed = str(value)
-                    protected = protect_json_value(parsed)
-                    if protected == parsed:
-                        continue
-                    connection.execute(
-                        f"UPDATE {table} SET {column} = ? WHERE id = ?",
-                        (json.dumps(protected, ensure_ascii=False, separators=(",", ":")), row_id),
-                    )
-                    changed += 1
-        connection.commit()
-    return changed
+    # 临时文件保持 0600。迁移、关闭连接后再原子替换，失败时保留上次可用备份。
+    descriptor, temporary_name = tempfile.mkstemp(
+        prefix=f".{backup_path.name}-", dir=backup_path.parent
+    )
+    os.close(descriptor)
+    temporary_path = Path(temporary_name)
+    try:
+        with closing(sqlite3.connect(source)) as src, closing(sqlite3.connect(temporary_path)) as dst:
+            src.backup(dst)
+            dst.execute("PRAGMA journal_mode=DELETE")
+        protected_count = protect_sqlite_sensitive_values(temporary_path)
+        temporary_path.replace(backup_path)
+        logger.info("升级备份已完成敏感字段迁移 count=%s", protected_count)
+        return backup_path
+    finally:
+        temporary_path.unlink(missing_ok=True)
 
 
 def protect_sensitive_database_values(backup_path: Path | None = None) -> int:
@@ -400,6 +350,7 @@ def ensure_sqlite_point_to_point_constraints() -> None:
 
         sample_columns = table_columns("link_monitor_samples")
         if sample_columns:
+            add_column("link_monitor_samples", sample_columns, "monitor_id", "INTEGER")
             # checked_at 是 Agent 的观测时间，不是样本主键：同一时刻可能有
             # 多次探测（或来自不同线程的批量结果）。旧版本曾创建唯一索引，
             # 既会丢失历史样本，也会让合法的批量写入失败。移除旧索引；
@@ -412,6 +363,8 @@ def ensure_sqlite_point_to_point_constraints() -> None:
                 ("interface_id", "uq_link_monitor_interface_id"),
                 ("connection_endpoint_id", "uq_link_monitor_connection_endpoint_id"),
             ]:
+                # 最早的监测表仅关联 WireGuard。先补齐列，再查询重复项及建索引。
+                add_column("link_monitors", monitor_columns, column, "INTEGER")
                 duplicate_rows = connection.execute(
                     text(
                         f"SELECT {column}, MIN(id) FROM link_monitors "
@@ -546,6 +499,10 @@ def ensure_sqlite_point_to_point_constraints() -> None:
             add_column("agent_tasks", task_columns, "dedup_key", "VARCHAR(200)")
             add_column("agent_tasks", task_columns, "created_at", "DATETIME")
             add_column("agent_tasks", task_columns, "updated_at", "DATETIME")
+            if "node_id" in task_columns:
+                connection.execute(text(
+                    "CREATE INDEX IF NOT EXISTS ix_agent_tasks_node_status ON agent_tasks(node_id, status)"
+                ))
             # 旧库没有由 create_all 创建的部分唯一索引；NULL 历史任务不会冲突。
             connection.execute(
                 text(
@@ -737,14 +694,22 @@ def ensure_sqlite_point_to_point_constraints() -> None:
                 text(
                     """
                     DELETE FROM import_candidates
-                    WHERE imported = 0
-                      AND EXISTS (
-                          SELECT 1
-                          FROM import_candidates AS already_imported
-                          WHERE already_imported.node_id = import_candidates.node_id
-                            AND already_imported.path = import_candidates.path
-                            AND already_imported.imported = 1
-                      )
+                    WHERE id IN (
+                        SELECT id FROM (
+                            SELECT id, row_number() OVER (
+                                PARTITION BY node_id, path ORDER BY imported DESC, id DESC
+                            ) AS position
+                            FROM import_candidates
+                        ) WHERE position > 1
+                    )
+                    """
+                )
+            )
+            connection.execute(
+                text(
+                    """
+                    CREATE UNIQUE INDEX IF NOT EXISTS uq_import_candidate_path
+                    ON import_candidates(node_id, path)
                     """
                 )
             )
@@ -940,6 +905,9 @@ def ensure_sqlite_point_to_point_constraints() -> None:
         add_column("link_monitors", link_monitor_columns, "created_at", "DATETIME")
         add_column("link_monitors", link_monitor_columns, "updated_at", "DATETIME")
         connection.execute(text("CREATE INDEX IF NOT EXISTS ix_link_monitors_node_id ON link_monitors(node_id)"))
+        connection.execute(text(
+            "CREATE INDEX IF NOT EXISTS ix_link_monitors_due ON link_monitors(node_id, enabled, next_due_at)"
+        ))
         connection.execute(text("CREATE INDEX IF NOT EXISTS ix_link_monitors_interface_id ON link_monitors(interface_id)"))
         connection.execute(text("CREATE INDEX IF NOT EXISTS ix_link_monitors_connection_endpoint_id ON link_monitors(connection_endpoint_id)"))
         connection.execute(
@@ -964,6 +932,10 @@ def ensure_sqlite_point_to_point_constraints() -> None:
         add_column("link_monitor_samples", link_sample_columns, "error", "TEXT")
         connection.execute(text("CREATE INDEX IF NOT EXISTS ix_link_monitor_samples_monitor_id ON link_monitor_samples(monitor_id)"))
         connection.execute(text("CREATE INDEX IF NOT EXISTS ix_link_monitor_samples_checked_at ON link_monitor_samples(checked_at)"))
+        connection.execute(text(
+            "CREATE INDEX IF NOT EXISTS ix_link_monitor_samples_monitor_checked "
+            "ON link_monitor_samples(monitor_id, checked_at, id)"
+        ))
         if node_columns:
             fallback_columns = [name for name in ["public_ip", "management_ip", "hostname"] if name in node_columns]
             if fallback_columns:

@@ -24,6 +24,7 @@ from sqlalchemy.pool import StaticPool
 
 from link42_api import main, models, schemas
 from link42_api.database import Base
+from link42_common.time import utc_now
 from link42_api.wireguard_service import split_endpoint
 from link42_agent import middleware
 from link42_agent.validation import MAX_EXISTING_FILE_BYTES, atomic_write_text, read_existing_bytes
@@ -319,7 +320,7 @@ def test_legacy_task_and_looking_glass_results_are_safe_for_responses(legacy_val
         node_ref="node-1",
         operation="ping",
         request=legacy_value,
-        created_at=datetime.utcnow(),
+        created_at=utc_now(),
         result=legacy_value,
     )
 
@@ -391,7 +392,7 @@ def test_gre_edit_does_not_reuse_running_apply_snapshot(session):
 
     node = models.Node(
         name="gre-running", agent_token_hash="hash", status="online",
-        agent_version="0.6.0", agent_capabilities=["gre"], last_seen_at=datetime.utcnow(),
+        agent_version="0.6.0", agent_capabilities=["gre"], last_seen_at=utc_now(),
     )
     session.add(node)
     session.commit()
@@ -405,7 +406,7 @@ def test_gre_edit_does_not_reuse_running_apply_snapshot(session):
     )
     tasks = list(session.scalars(select(models.AgentTask).order_by(models.AgentTask.id)))
     tasks[0].status = "running"
-    tasks[0].started_at = datetime.utcnow()
+    tasks[0].started_at = utc_now()
     session.commit()
 
     main.update_manual_connection(
@@ -435,7 +436,7 @@ def test_gre_stop_cancels_stale_deployments_and_waits_for_running_apply(session,
 
     node = models.Node(
         name="gre-stop", agent_token_hash="hash", status="online",
-        agent_version="0.6.0", agent_capabilities=["gre"], last_seen_at=datetime.utcnow(),
+        agent_version="0.6.0", agent_capabilities=["gre"], last_seen_at=utc_now(),
     )
     connection = models.Connection(
         protocol_type=main.CONNECTION_TYPE_GRE, name="gre0", source="created", managed=True, status="starting",
@@ -449,7 +450,7 @@ def test_gre_stop_cancels_stale_deployments_and_waits_for_running_apply(session,
     session.flush()
     running_apply = models.AgentTask(
         node_id=node.id, type=main.GRE_TASKS.apply_config, status="running",
-        started_at=datetime.utcnow(), payload={"connection_endpoint_id": endpoint.id},
+        started_at=utc_now(), payload={"connection_endpoint_id": endpoint.id},
     )
     pending_start = models.AgentTask(
         node_id=node.id, type=main.GRE_TASKS.start, status="pending",
@@ -526,7 +527,7 @@ def test_wireguard_stop_cancels_pending_apply_and_start(session, monkeypatch, ru
     """WireGuard 停止也必须取消旧部署链，并等待已领取部署完成后执行。"""
 
     node = models.Node(
-        name="wg-stop", agent_token_hash="hash", status="online", last_seen_at=datetime.utcnow(),
+        name="wg-stop", agent_token_hash="hash", status="online", last_seen_at=utc_now(),
         agent_version="0.6.0", agent_capabilities=["wireguard"],
     )
     interface = models.WireGuardInterface(node=node, name="wg0", source="created", managed=True, runtime_status="starting")
@@ -534,7 +535,7 @@ def test_wireguard_stop_cancels_pending_apply_and_start(session, monkeypatch, ru
     session.flush()
     running_apply = models.AgentTask(
         node_id=node.id, type=main.WIREGUARD_TASKS.apply_config, status="running",
-        started_at=datetime.utcnow(), payload={"interface_id": interface.id, "interface_name": "wg0"},
+        started_at=utc_now(), payload={"interface_id": interface.id, "interface_name": "wg0"},
     )
     stale_tasks = [models.AgentTask(
         node_id=node.id, type=task_type, payload={"interface_id": interface.id, "interface_name": "wg0"},
@@ -583,7 +584,7 @@ def test_invalid_platform_http_response_does_not_echo_secrets_or_nan():
 
 @pytest.mark.parametrize("online", [True, False])
 def test_node_pagination_scans_past_nonmatching_batches(session, online):
-    now = datetime.utcnow()
+    now = utc_now()
     for index in range(105):
         matches = index >= 101
         session.add(models.Node(
@@ -778,7 +779,7 @@ def test_expiring_running_task_marks_change_plan_failed(session):
         type="wireguard.apply_config",
         status="running",
         payload={"node_id": node.id},
-        started_at=datetime.utcnow() - timedelta(hours=3),
+        started_at=utc_now() - timedelta(hours=3),
     )
     session.add(task)
     session.commit()
@@ -809,7 +810,7 @@ def test_dependency_failure_marks_change_plan_failed_without_agent_result(sessio
     session.add(dependent)
     session.commit()
 
-    assert main.is_task_ready_for_poll(session, dependent, datetime.utcnow()) is False
+    assert main.is_task_ready_for_poll(session, dependent, utc_now()) is False
     session.commit()
     session.refresh(plan)
     assert dependent.status == "failed"
@@ -1064,7 +1065,7 @@ def test_monitor_result_clamps_future_timestamp(session, monkeypatch):
         session,
     )
     sample = session.scalar(select(models.LinkMonitorSample))
-    assert sample.checked_at <= datetime.utcnow()
+    assert sample.checked_at <= utc_now()
 
 
 def test_monitor_result_replay_is_idempotent(session, monkeypatch):
@@ -1075,7 +1076,7 @@ def test_monitor_result_replay_is_idempotent(session, monkeypatch):
     monitor = models.LinkMonitor(node_id=node.id, name="m", target_host="192.0.2.1", retention_days=7)
     session.add(monitor)
     session.commit()
-    checked_at = datetime.utcnow()
+    checked_at = utc_now()
     request = schemas.AgentLinkMonitorResultRequest(
         node_id=node.id,
         token="token",
@@ -1097,7 +1098,7 @@ def test_monitor_result_duplicate_timestamp_within_batch_is_idempotent(session, 
     monitor = models.LinkMonitor(node_id=node.id, name="m", target_host="192.0.2.1", retention_days=7)
     session.add(monitor)
     session.commit()
-    checked_at = datetime.utcnow()
+    checked_at = utc_now()
     main.agent_link_monitor_result(
         schemas.AgentLinkMonitorResultRequest(
             node_id=node.id,
@@ -1292,7 +1293,7 @@ def test_confirm_change_plan_rejects_missing_or_reassigned_interface(session, mo
     """草稿计划不能在目标已删除、改名或转移后重建旧配置。"""
 
     node = models.Node(name="stale-plan-node", agent_token_hash="hash", status="online",
-                       last_seen_at=datetime.utcnow())
+                       last_seen_at=utc_now())
     other_node = models.Node(name="other-plan-node", agent_token_hash="hash")
     session.add_all([node, other_node])
     session.flush()
@@ -1325,7 +1326,7 @@ def test_confirm_change_plan_rejects_missing_or_reassigned_interface(session, mo
 @pytest.mark.parametrize("imported", [False, True])
 def test_deleted_interface_draft_cannot_apply_to_reused_id(session, monkeypatch, imported):
     node = models.Node(name="reused-plan-node", agent_token_hash="hash", status="online",
-                       last_seen_at=datetime.utcnow())
+                       last_seen_at=utc_now())
     session.add(node)
     session.flush()
     interface = models.WireGuardInterface(node_id=node.id, name="wg0", managed=not imported,
@@ -1378,7 +1379,7 @@ def test_deep_malformed_import_candidate_is_rejected(session, bad_fields):
 def make_query_node_and_key(db):
     node = models.Node(
         name="query-node", agent_token_hash="hash", status="online",
-        last_seen_at=datetime.utcnow(), agent_version="0.6.16", agent_capabilities=["looking_glass.ping"],
+        last_seen_at=utc_now(), agent_version="0.6.16", agent_capabilities=["looking_glass.ping"],
     )
     key = models.IntegrationApiKey(
         name="lg", token_prefix="l42lg_test", token_hash="hash", token_hint="hint",
@@ -1426,8 +1427,8 @@ def test_stale_active_query_releases_unique_key_and_creates_new_query(session):
     node_id, key_id = make_query_node_and_key(session)
     first = submit_ping(session, node_id, key_id)
     query = session.scalar(select(models.LookingGlassQuery))
-    query.created_at = datetime.utcnow() - timedelta(hours=1)
-    query.deadline_at = datetime.utcnow() - timedelta(minutes=1)
+    query.created_at = utc_now() - timedelta(hours=1)
+    query.deadline_at = utc_now() - timedelta(minutes=1)
     query.agent_task.deadline_at = query.deadline_at
     session.commit()
     second = submit_ping(session, node_id, key_id)
@@ -1439,7 +1440,7 @@ def test_concurrent_plan_confirm_creates_tasks_only_once(tmp_path, monkeypatch):
     engine = create_engine(f"sqlite:///{tmp_path / 'confirm.db'}", connect_args={"timeout": 10})
     Base.metadata.create_all(engine)
     with Session(engine) as db:
-        node = models.Node(name="plan-node", agent_token_hash="hash", status="online", last_seen_at=datetime.utcnow())
+        node = models.Node(name="plan-node", agent_token_hash="hash", status="online", last_seen_at=utc_now())
         db.add(node)
         db.flush()
         plan = models.ChangePlan(title="deploy", summary="deploy", diff="changed", payload={
@@ -1638,7 +1639,7 @@ def test_agent_poll_rejects_oversized_legacy_payload(session):
 def test_agent_poll_refreshes_node_heartbeat(session):
     """没有任务和链路监测时，tasks/poll 也必须维持节点在线。"""
 
-    old_seen = datetime.utcnow() - timedelta(seconds=120)
+    old_seen = utc_now() - timedelta(seconds=120)
     node = models.Node(
         name="poll-heartbeat-node",
         agent_token_hash="hash",

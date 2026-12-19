@@ -9,6 +9,16 @@ build
 dist
 !dist/controller-agent-releases
 !dist/controller-agent-releases/**
-link42.db
+.env
+.env.*
+**/.env
+**/.env.*
+scripts/release.env
+**/*.db
+**/*.db-*
+**/*.sqlite
+**/*.sqlite3
+**/master.key
+**/initial-admin-password
 *.pyc
 __pycache__

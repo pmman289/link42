@@ -7,7 +7,7 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 from sqlalchemy.types import JSON
 
 from .database import Base
-from .secret_store import EncryptedJSON, EncryptedText
+from .secret_store import EncryptedDocument, EncryptedJSON, EncryptedText
 
 
 class NodeIPv4Address(Base):
@@ -107,17 +107,17 @@ class WireGuardInterface(TimestampMixin, Base):
     fwmark: Mapped[str | None] = mapped_column(String(64), nullable=True)
     table_name: Mapped[str | None] = mapped_column(String(64), nullable=True)
     dns: Mapped[list[str]] = mapped_column(JSON, default=list)
-    pre_up: Mapped[list[str]] = mapped_column(JSON, default=list)
-    post_up: Mapped[list[str]] = mapped_column(JSON, default=list)
-    pre_down: Mapped[list[str]] = mapped_column(JSON, default=list)
-    post_down: Mapped[list[str]] = mapped_column(JSON, default=list)
+    pre_up: Mapped[list[str]] = mapped_column(EncryptedDocument(), default=list)
+    post_up: Mapped[list[str]] = mapped_column(EncryptedDocument(), default=list)
+    pre_down: Mapped[list[str]] = mapped_column(EncryptedDocument(), default=list)
+    post_down: Mapped[list[str]] = mapped_column(EncryptedDocument(), default=list)
     source: Mapped[str] = mapped_column(String(32), default="created")
     managed: Mapped[bool] = mapped_column(Boolean, default=True)
     enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     deployed_config: Mapped[str | None] = mapped_column(EncryptedText(), nullable=True)
     runtime_status: Mapped[str] = mapped_column(String(32), default="stopped")
     import_path: Mapped[str | None] = mapped_column(String(512), nullable=True)
-    extras: Mapped[dict] = mapped_column(JSON, default=dict)
+    extras: Mapped[dict] = mapped_column(EncryptedDocument(), default=dict)
     warnings: Mapped[list[str]] = mapped_column(JSON, default=list)
 
     node: Mapped[Node] = relationship(back_populates="interfaces")
@@ -196,7 +196,7 @@ class WireGuardPeer(TimestampMixin, Base):
     persistent_keepalive: Mapped[int | None] = mapped_column(Integer, nullable=True)
     source: Mapped[str] = mapped_column(String(32), default="created")
     enabled: Mapped[bool] = mapped_column(Boolean, default=True)
-    extras: Mapped[dict] = mapped_column(JSON, default=dict)
+    extras: Mapped[dict] = mapped_column(EncryptedDocument(), default=dict)
     warnings: Mapped[list[str]] = mapped_column(JSON, default=list)
 
     interface: Mapped[WireGuardInterface] = relationship(
@@ -274,6 +274,7 @@ class ImportCandidate(TimestampMixin, Base):
     """Agent 扫描后返回的、已解析但尚未导入的 wg-quick 配置。"""
 
     __tablename__ = "import_candidates"
+    __table_args__ = (Index("uq_import_candidate_path", "node_id", "path", unique=True),)
 
     id: Mapped[int] = mapped_column(primary_key=True)
     node_id: Mapped[int] = mapped_column(ForeignKey("nodes.id"), index=True)
@@ -390,6 +391,7 @@ class AgentTask(TimestampMixin, Base):
     dedup_key: Mapped[str | None] = mapped_column(String(200), nullable=True, index=True)
 
     __table_args__ = (
+        Index("ix_agent_tasks_node_status", "node_id", "status"),
         Index(
             "uq_agent_tasks_pending_dedup_key",
             "dedup_key",
@@ -488,6 +490,7 @@ class LinkMonitor(TimestampMixin, Base):
     last_checked_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
     __table_args__ = (
+        Index("ix_link_monitors_due", "node_id", "enabled", "next_due_at"),
         Index(
             "uq_link_monitor_interface_id",
             "interface_id",
@@ -516,6 +519,7 @@ class LinkMonitorSample(Base):
     """单次链路探测结果。"""
 
     __tablename__ = "link_monitor_samples"
+    __table_args__ = (Index("ix_link_monitor_samples_monitor_checked", "monitor_id", "checked_at", "id"),)
 
     id: Mapped[int] = mapped_column(primary_key=True)
     monitor_id: Mapped[int] = mapped_column(ForeignKey("link_monitors.id"), index=True)

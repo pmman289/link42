@@ -265,7 +265,14 @@ async def scenario():
     assert b"".join(message.get("body", b"") for message in messages) == b"<html>ready</html>"
 asyncio.run(scenario())
 '''
-    result = subprocess.run([sys.executable, "-c", source, str(path)], capture_output=True, text=True, timeout=10)
+    # pytest 配置中的源码路径只作用于当前进程，子进程也应测试本次检出的代码。
+    result = subprocess.run(
+        [sys.executable, "-c", source, str(path)],
+        env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)},
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
     assert result.returncode == 0, result.stderr
 
 

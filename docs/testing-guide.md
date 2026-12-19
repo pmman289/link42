@@ -9,7 +9,7 @@ Link42 当前测试分为五层：
 ```text
 Python 后端规则测试
 Python Agent 本机执行测试
-前端 TypeScript/Vite 构建测试
+前端 Vitest 单元测试和 TypeScript/Vite 构建测试
 Docker 镜像构建测试
 实机/容器运行验证
 ```
@@ -18,17 +18,29 @@ Docker 镜像构建测试
 
 1. 任何代码改动都至少跑相关单测和 `git diff --check`。
 2. 后端或 Agent 改动必须跑 Python 测试。
-3. 前端改动必须跑 `npm run build --prefix apps/web`。
+3. 前端改动运行 `npm test --prefix apps/web` 和 `npm run build --prefix apps/web`。
 4. Dockerfile、构建脚本、依赖、静态资源路径改动必须构建镜像。
 5. 会写 `/etc/wireguard` 或操作 service 的改动，实机测试必须谨慎。
 
-## 全量本地验证
+## 按执行环境选择用例
 
-在仓库根目录执行：
+会执行安装器、生成脚本或被测二进制的用例使用 `@pytest.mark.runs_artifact` 标记。同一模块全部属于此类时可使用 `pytestmark = pytest.mark.runs_artifact`。新增用例时也应按实际执行内容标记。标记用于筛选，pytest 默认仍收集并执行所有用例。
+
+以下命令分别运行单元与进程内集成测试、仅列出需要隔离执行的用例。
+
+```bash
+.venv/bin/python -m pytest -q -m "not runs_artifact"
+.venv/bin/python -m pytest --collect-only -q -m runs_artifact
+```
+
+## 全量验证
+
+全量 pytest 包含执行脚本、安装器和二进制的用例。先遵守工作区对被测程序的隔离要求，再在允许执行这些用例的环境中从仓库根目录运行以下检查。隔离环境不可用时，可以单独运行下文的进程内测试，并记录遗漏范围。
 
 ```bash
 .venv/bin/python -m pytest -q
 .venv/bin/python -m compileall apps/api apps/agent packages tests
+npm test --prefix apps/web
 npm run build --prefix apps/web
 git diff --check
 ```
@@ -37,15 +49,24 @@ git diff --check
 
 - `pytest` 全部通过。
 - `compileall` 无语法错误。
+- `npm test` 的前端单元测试通过。
 - `npm run build` 完成 TypeScript 检查和 Vite 构建。
 - `git diff --check` 无空白错误。
 
-当前常见 warning：
+## 进程内回归
 
-- FastAPI `on_event` deprecation warning。
-- `datetime.utcnow()` deprecation warning。
+`tests/test_api_workflows.py` 通过 FastAPI 测试客户端串起主控初始化、登录、CSRF、节点注册、任务领取和结果上报。使用临时 SQLite 数据库和模拟的 Agent 请求。任务并发与依赖、手动部署、受管连接及存储迁移可以用下列组合复查。
 
-这些 warning 当前不阻断发布，但不要新增无关 warning。
+```bash
+.venv/bin/python -m pytest -q tests/test_api_workflows.py tests/test_task_lifecycle.py \
+  tests/test_wireguard_lifecycle.py tests/test_managed_link_lifecycle.py \
+  tests/test_web_sessions.py tests/test_storage_migration.py
+.venv/bin/python -m pytest -q tests/test_monitoring.py tests/test_port_inventory.py \
+  tests/test_import_scans.py tests/test_agent_reporting.py tests/test_agent_file_safety.py \
+  tests/test_bird_changes.py tests/test_openwrt_network.py tests/test_middleware_instances.py
+```
+
+各模块的风险、对应回归文件、查询计数口径和未覆盖场景见[项目审查记录](review-and-refactoring.md)。
 
 ## 按范围选择测试
 
@@ -104,15 +125,17 @@ deploy/sh/link42-agent.sh
 至少运行：
 
 ```bash
-.venv/bin/python -m pytest tests/test_agent_system.py -q
+.venv/bin/python -m pytest tests/test_agent_system.py -q -m "not runs_artifact"
 .venv/bin/python -m compileall apps/agent packages tests
 git diff --check
 ```
 
-建议补测试的位置：
+要复查 OpenWrt 源码安装所用的 Python 3.9 兼容性，可在只装有 pytest 8 的独立 Python 3.9 环境中从源码运行以下组合。主控包需要 Python 3.11 及以上版本，单独验证。
 
-```text
-tests/test_agent_system.py
+```bash
+python3.9 -m pytest -q -m "not runs_artifact" tests/test_agent_system.py \
+  tests/test_agent_file_safety.py tests/test_openwrt_network.py \
+  tests/test_wireguard_parser.py tests/test_upgrade_rollback.py
 ```
 
 适合覆盖：
@@ -129,8 +152,7 @@ tests/test_agent_system.py
 涉及这些文件时：
 
 ```text
-apps/web/src/main.tsx
-apps/web/src/styles.css
+apps/web/src/
 apps/web/package.json
 apps/web/package-lock.json
 ```
@@ -138,11 +160,37 @@ apps/web/package-lock.json
 至少运行：
 
 ```bash
+npm test --prefix apps/web
 npm run build --prefix apps/web
 git diff --check
 ```
 
-复杂 UI bug 修复后应做浏览器 E2E 或人工路径验证。仓库提供了一个持久化 Playwright 运行环境，避免每次测试都在 `/tmp` 重新安装 npm 包和下载 Chromium。
+#### 用浏览器验证页面与主控接口
+
+构建前端后，显式运行 [browser_workflows.py](../tests/browser_workflows.py)。这组用例使用 Playwright 的 Python 包，独立于默认的 pytest 收集范围。默认浏览器为 Chromium。已有可用的 Chromium 时可设置 `LINK42_TEST_CHROMIUM` 指向浏览器文件，跳过浏览器安装步骤。
+
+```bash
+.venv/bin/python -m pip install playwright
+.venv/bin/python -m playwright install chromium
+npm run build --prefix apps/web
+.venv/bin/python -m pytest -q tests/browser_workflows.py
+```
+
+如需复测 Firefox 和 WebKit，先准备相应的系统依赖，再安装浏览器并通过 `LINK42_TEST_BROWSER` 选择引擎。
+
+```bash
+.venv/bin/python -m playwright install firefox webkit
+LINK42_TEST_BROWSER=firefox .venv/bin/python -m pytest -q tests/browser_workflows.py
+LINK42_TEST_BROWSER=webkit .venv/bin/python -m pytest -q tests/browser_workflows.py
+```
+
+每项用例独立创建浏览器上下文，复用 [http_fixtures.py](../tests/http_fixtures.py) 的临时 SQLite、测试账号和模拟节点。主控在测试进程内临时监听 `127.0.0.1` 的随机端口，返回构建好的页面、静态资源和 API 数据。浏览器自行处理 Cookie，前端负责发送 CSRF 头。WireGuard 密钥生成使用测试替身，部署只检查任务创建，不运行 Agent。
+
+覆盖首次接入、设置回读、令牌轮换、WireGuard 和 GRE 双端创建、分方向监测、手动接口及 Peer 保存、部署预览与确认、端口台账和退出登录。
+
+#### 其他浏览器场景
+
+复杂 UI 问题也可使用仓库的 Playwright 脚本环境验证。该环境复用 npm 包和 Chromium 缓存。
 
 首次在本机准备 Playwright：
 
@@ -190,6 +238,18 @@ Playwright 脚本建议覆盖：
 - udp2raw 开启后，上方被接管的 Endpoint 参数是否不可编辑。
 - 监听端口为空时前端和后端是否都允许。
 - 链路监测摘要是否可点击，弹窗是否回显目标 IP，图表是否渲染，窗口切换是否可用。
+
+改动布局、异步请求或表单时，再检查以下场景。
+
+| 场景 | 复核方法 |
+| --- | --- |
+| 网络概览 | 分别用空列表、离线节点、长名称、IPv6 和多条并行链路。切换 320、390、850、851、1366、1920 像素宽度和明暗主题，检查页面横向滚动、拓扑控制条、节点及标签遮挡。 |
+| 拓扑布局 | 连续拖动同一节点，推迟第一次保存响应，再还原布局。确认最后一次修改生效，切换全屏和普通模式后位置一致。 |
+| 监测读数 | 使用含丢包、尖峰和中断的 20,000 个样本。用方向键查看原始读数。延迟返回较早时间窗口的请求，确认曲线和摘要仍对应最新选择。 |
+| 降级与重试 | 分别让首页、设置、连接详情首次返回 503。确认出现重试入口，未加载的数据无法被默认值覆盖，关闭弹窗后到达的响应不会打开旧表单。 |
+| 连接配置 | 关闭含未填必填项的中间层，确认能保存直连配置。重新启用时检查草稿，切换模式后核对手填 MTU 和值为 0 的保活间隔。 |
+| 并发编辑 | 保存期间继续修改手动接口、端口用途或 BIRD 文件。校验后输入的内容仍在，第一轮保存完成时不会误报全部已保存。 |
+| 键盘导航 | 只用键盘搜索节点、打开配置、进入嵌套对话框并逐级关闭。确认焦点回到触发控件，在端口用途输入框中按 Esc 只撤销当前编辑。 |
 
 测试结束后清理临时进程、数据库和脚本输出，不要清理持久 Playwright 缓存：
 

@@ -13,6 +13,8 @@ from typing import Any, Iterator, Optional
 from urllib import error, request
 from urllib.parse import urlsplit
 
+from link42_common.agent_protocol import AGENT_BODY_LIMIT, validate_agent_result_json
+from link42_common.diagnostics import scrub_text_for_log
 from link42_common.version import AGENT_PROTOCOL_VERSION, AGENT_VERSION
 
 from .config import AgentConfig
@@ -29,6 +31,10 @@ QUIET_SUCCESS_PATHS = {
     "/api/agent/link-monitors/poll",
 }
 HEARTBEAT_PATHS = {"/api/agent/register", "/api/agent/heartbeat"}
+
+
+class _InvalidRequest(ValueError):
+    """本机待上报的数据无法编码或超过主控限制。"""
 
 
 class AgentHttpError(RuntimeError):
@@ -159,21 +165,51 @@ class AgentClient:
     def report_task(self, task_id: int, status: str, result: dict[str, Any]) -> None:
         """上报任务执行结果。"""
 
-        payload = {**self.auth_payload(), "status": status, "result": result}
+        if not isinstance(result, dict):
+            payload = self._report_error(task_id, status, "任务结果不是对象")
+        else:
+            try:
+                validate_agent_result_json(result)
+            except ValueError:
+                payload = self._report_error(task_id, status, "任务结果超出主控允许的数据范围")
+            else:
+                payload = {**self.auth_payload(), "status": status, "result": result}
         self.pending_task_reports[task_id] = payload
         self._send_task_report(task_id, payload)
 
-    def _send_task_report(self, task_id: int, payload: dict[str, Any]) -> None:
-        """发送待确认结果；终态冲突或任务已删除时停止重传。"""
+    def _report_error(self, task_id: int, status: str, reason: str) -> dict[str, Any]:
+        """结果无法被主控接收时只回报原因，保留原执行状态并避免重做本机操作。"""
 
-        try:
-            self._post_json(f"/api/agent/tasks/{task_id}/result", payload)
-        except AgentHttpError as exc:
-            if 400 <= exc.status_code < 500 and exc.status_code not in {401, 403, 408, 429}:
-                self.pending_task_reports.pop(task_id, None)
-            raise
-        else:
+        logger.warning("任务结果无法提交 task_id=%s execution_status=%s reason=%s", task_id, status, reason)
+        return {
+            **self.auth_payload(),
+            "status": "failed",
+            "result": {
+                "error": f"{reason}，本机执行状态为 {status}，请核对节点实际状态",
+                "execution_status": status,
+                "report_error": True,
+            },
+        }
+
+    def _send_task_report(self, task_id: int, payload: dict[str, Any]) -> None:
+        """瞬时错误重试原结果。请求体被拒绝时只尝试一次精简回报。"""
+
+        path = f"/api/agent/tasks/{task_id}/result"
+        while True:
+            try:
+                self._post_json(path, payload)
+            except (AgentHttpError, _InvalidRequest) as exc:
+                code = exc.status_code if isinstance(exc, AgentHttpError) else None
+                if code in {None, 413, 422} and payload["result"].get("report_error") is not True:
+                    reason = f"主控拒绝任务结果 (HTTP {code})" if code else str(exc)
+                    payload = self._report_error(task_id, payload["status"], reason)
+                    self.pending_task_reports[task_id] = payload
+                    continue
+                if code is None or (400 <= code < 500 and code not in {401, 403, 408, 429}):
+                    self.pending_task_reports.pop(task_id, None)
+                raise
             self.pending_task_reports.pop(task_id, None)
+            return
 
     def retry_task_reports(self) -> None:
         """在每轮恢复通信后重传未确认任务结果，保持原始执行状态。"""
@@ -181,8 +217,8 @@ class AgentClient:
         for task_id, payload in list(self.pending_task_reports.items()):
             try:
                 self._send_task_report(task_id, payload)
-            except (AgentConnectionError, AgentHttpError) as exc:
-                logger.warning("任务结果重传失败 task_id=%s error=%s", task_id, exc)
+            except (AgentConnectionError, AgentHttpError, _InvalidRequest) as exc:
+                logger.warning("任务结果重传失败 task_id=%s error=%s", task_id, scrub_text_for_log(exc))
 
     def poll_link_monitors(self, capabilities: Optional[list[str]] = None, platform: Optional[dict[str, Any]] = None) -> list[dict[str, Any]]:
         """拉取到期的链路监测目标。"""
@@ -251,7 +287,12 @@ class AgentClient:
     def _post_json(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
         """向中心 API 发送 JSON 请求并解析 JSON 响应。"""
 
-        data = json.dumps(payload).encode("utf-8")
+        try:
+            data = json.dumps(payload, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
+        except (ValueError, TypeError, RecursionError) as exc:
+            raise _InvalidRequest("请求无法编码为 UTF-8 JSON") from exc
+        if len(data) > AGENT_BODY_LIMIT:
+            raise _InvalidRequest("请求体超过主控大小限制")
         started_at = time.monotonic()
         http_request = request.Request(
             f"{self.config.server_url}{path}",
@@ -288,7 +329,13 @@ class AgentClient:
             raise AgentConnectionError(self.config.server_url, path, describe_url_error(url_error)) from exc
         if not body:
             return {}
-        return json.loads(body)
+        try:
+            parsed = json.loads(body)
+        except (ValueError, RecursionError) as exc:
+            raise AgentConnectionError(self.config.server_url, path, "主控未返回有效 JSON") from exc
+        if not isinstance(parsed, dict):
+            raise AgentConnectionError(self.config.server_url, path, "主控响应格式错误")
+        return parsed
 
     def _read_response_body(self, response: Any, path: str, *, errors: str = "strict") -> str:
         """有界读取主控响应，避免异常代理响应耗尽 Agent 内存。"""
@@ -311,4 +358,7 @@ class AgentClient:
             chunks.append(chunk)
             if single_read:
                 break
-        return b"".join(chunks).decode("utf-8", errors=errors)
+        try:
+            return b"".join(chunks).decode("utf-8", errors=errors)
+        except UnicodeDecodeError as exc:
+            raise AgentConnectionError(self.config.server_url, path, "主控未返回有效 UTF-8") from exc

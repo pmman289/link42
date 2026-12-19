@@ -109,8 +109,9 @@ export function validateForm<Context = undefined>(
     if (!control) continue;
     control.setCustomValidity(issue.message);
     control.setAttribute("aria-invalid", "true");
-    registerValidationClear(control);
   }
+  form.addEventListener("input", clearAfterChange);
+  form.addEventListener("change", clearAfterChange);
   const firstField = issues.find((issue) => issue.field)?.field;
   const firstControl = firstField ? namedFormControl(form, firstField) : null;
   firstControl?.focus();
@@ -135,12 +136,11 @@ function isValidatableControl(value: unknown): value is HTMLInputElement | HTMLS
   return value instanceof HTMLInputElement || value instanceof HTMLSelectElement || value instanceof HTMLTextAreaElement;
 }
 
-/** 用户修改错误字段后立即清除旧提示，下一次提交会重新执行完整规则。 */
-function registerValidationClear(control: HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement): void {
-  const clear = () => {
-    control.setCustomValidity("");
-    control.removeAttribute("aria-invalid");
-  };
-  control.addEventListener("input", clear, { once: true });
-  control.addEventListener("change", clear, { once: true });
+/** 跨字段规则的错误也可能由修改另一项解决，不能让旧提示拦截下一次提交。 */
+function clearAfterChange(event: Event): void {
+  const form = event.currentTarget;
+  if (!(form instanceof HTMLFormElement)) return;
+  form.removeEventListener("input", clearAfterChange);
+  form.removeEventListener("change", clearAfterChange);
+  clearFormValidation(form);
 }

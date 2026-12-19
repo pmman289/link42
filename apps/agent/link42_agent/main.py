@@ -2,13 +2,11 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
-from datetime import datetime
 import inspect
 import json
 import logging
 import os
 import random
-import re
 import sys
 import threading
 import time
@@ -16,6 +14,13 @@ import traceback
 import shutil
 from typing import Any, Union
 
+from link42_common.diagnostics import (
+    redact_diagnostics,
+    scrub_text_for_log,
+    summarize_task_payload,
+    summarize_task_result,
+)
+from link42_common.time import utc_now
 from link42_common.version import AGENT_VERSION
 
 from .client import AgentClient, AgentConnectionError, AgentHttpError
@@ -214,14 +219,24 @@ def log_idle_cycle(log_state: AgentLogState | None) -> None:
 def truncate_task_error(value: object, max_bytes: int = 64 * 1024) -> str:
     """截断异常文本，确保失败结果仍能通过主控的 JSON 大小限制。"""
 
-    text_value = str(value)
-    encoded = text_value.encode("utf-8", errors="replace")
+    if max_bytes <= 0:
+        return ""
+    # 截取至多 max_bytes + 1 个字符再做清洗，避免超长 stderr 反复编码。
+    text = redact_diagnostics(value, max_bytes + 1)
+    encoded = text.encode("utf-8", errors="replace")
     if len(encoded) <= max_bytes:
-        return text_value
-    marker = "\n...[truncated by agent]"
-    marker_bytes = marker.encode("utf-8")
-    head = encoded[: max_bytes - len(marker_bytes)].decode("utf-8", errors="ignore")
-    return head + marker
+        return encoded.decode("utf-8")
+    marker = b"\n...[truncated by agent]"[:max_bytes]
+    head = encoded[:max_bytes - len(marker)].decode("utf-8", errors="ignore")
+    return head + marker.decode("ascii")
+
+
+def task_traceback(exc: Exception) -> str:
+    """只返回堆栈位置和异常类型，错误正文单独脱敏，不附带源代码或局部变量。"""
+
+    frames = traceback.extract_tb(exc.__traceback__, limit=-32)
+    lines = [f"{frame.filename}:{frame.lineno} in {frame.name}" for frame in frames]
+    return truncate_task_error("\n".join([*lines, type(exc).__name__]))
 
 
 def configure_logging(level_name: str) -> None:
@@ -263,55 +278,11 @@ def run_gre_service_command(argv: list[str]) -> bool:
 def summarize_task(task: dict[str, Any]) -> dict[str, Any]:
     """生成不包含配置正文和密钥的任务日志摘要。"""
 
-    payload = task.get("payload")
-    if not isinstance(payload, dict):
-        payload = {}
-    safe_payload_keys = [
-        "node_id",
-        "interface_id",
-        "interface_name",
-        "plugin",
-        "mode",
-        "instance",
-        "depends_on_task_id",
-        "ip",
-        "target",
-        "count",
-        "max_hops",
-        "command_timeout_seconds",
-        "output_limit_bytes",
-    ]
     return {
         "id": task.get("id"),
         "type": task.get("type"),
-        "payload": {key: payload.get(key) for key in safe_payload_keys if key in payload},
+        "payload": summarize_task_payload(task.get("payload")),
     }
-
-
-def scrub_text_for_log(value: object, limit: int = 500) -> str:
-    """清洗日志文本，避免常见密钥字段直接出现在日志中。"""
-
-    text = str(value)
-    for key in ["private_key", "preshared_key", "password", "token", "agent_token"]:
-        text = re.sub(rf"({key}[\"']?\s*[=:]\s*[\"']?)[^,\s\"']+", r"\1***", text, flags=re.IGNORECASE)
-    return text[:limit]
-
-
-def summarize_task_result(result: dict[str, Any]) -> dict[str, Any]:
-    """生成任务结果日志摘要，避免输出完整配置内容。"""
-
-    summary: dict[str, Any] = {"keys": sorted(result.keys())}
-    if "error" in result:
-        summary["error"] = scrub_text_for_log(result.get("error"))
-    if "runtime_status" in result:
-        summary["runtime_status"] = result.get("runtime_status")
-    if "changed" in result:
-        summary["changed"] = result.get("changed")
-    if "applied" in result:
-        summary["applied"] = result.get("applied")
-    if "valid" in result:
-        summary["valid"] = result.get("valid")
-    return summary
 
 
 def mimic_installable(platform_info: dict[str, Any]) -> bool:
@@ -407,7 +378,7 @@ def start_background_heartbeat(
                 send_heartbeat(client, snapshot)
             except Exception as exc:  # noqa: BLE001
                 # 心跳失败不应中断正在执行的任务，下一轮继续尝试。
-                logger.warning("长任务后台心跳失败 error=%s", exc)
+                logger.warning("长任务后台心跳失败 error=%s", scrub_text_for_log(exc))
 
     thread = threading.Thread(target=loop, name="link42-agent-heartbeat", daemon=True)
     thread.start()
@@ -453,7 +424,7 @@ def failed_link_monitor_result(monitor: dict[str, Any], exc: BaseException) -> d
 
     return {
         "monitor_id": monitor["id"],
-        "checked_at": datetime.utcnow().isoformat(),
+        "checked_at": utc_now().isoformat(),
         "success": False,
         "latency_ms": None,
         "error": sanitize_error(exc),
@@ -481,6 +452,65 @@ def probe_link_monitors(monitors: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return [item for item in results if item is not None]
 
 
+def execute_and_report_task(client: AgentClient, config: AgentConfig, task: dict[str, Any]) -> None:
+    """一次只执行一个已领取任务，分开处理执行错误与回报错误。"""
+
+    task_id = task["id"]
+    task_type = task["type"]
+    started_at = time.monotonic()
+    logger.info("开始执行任务 task_id=%s task_type=%s summary=%s", task_id, task_type, summarize_task(task))
+    try:
+        result = execute_task(task, config)
+        status = "succeeded"
+        if task_type in {"agent.self_upgrade", "middleware.install"}:
+            reset_snapshot_cache()
+        logger.info(
+            "任务执行成功 task_id=%s task_type=%s duration=%.2fs result=%s",
+            task_id,
+            task_type,
+            time.monotonic() - started_at,
+            summarize_task_result(result),
+        )
+    except Exception as exc:  # noqa: BLE001
+        # Agent 不能因为单个任务失败而退出；失败信息上报后继续处理后续任务。
+        logger.error(
+            "任务执行失败 task_id=%s task_type=%s duration=%.2fs error=%s",
+            task_id,
+            task_type,
+            time.monotonic() - started_at,
+            scrub_text_for_log(exc),
+        )
+        status = "failed"
+        result = {
+            "error": truncate_task_error(exc),
+            "traceback": task_traceback(exc),
+        }
+    try:
+        # 网络上报失败与本机执行失败是不同事件，不能把已执行成功的
+        # 网络操作改报为失败，也不能因此丢弃同一批已领取的后续任务。
+        client.report_task(task_id, status, result)
+        logger.debug("任务结果已上报 task_id=%s task_type=%s status=%s", task_id, task_type, status)
+    except Exception as report_error:  # noqa: BLE001
+        logger.warning("任务结果上报失败 task_id=%s status=%s error=%s", task_id, status, scrub_text_for_log(report_error))
+
+
+def run_monitors(client: AgentClient, monitors: list[dict[str, Any]]) -> None:
+    """探测并上报当前批次的监测结果。"""
+
+    logger.debug("开始执行链路监测 count=%d monitor_ids=%s", len(monitors), [item.get("id") for item in monitors])
+    monitor_results = probe_link_monitors(monitors)
+    if monitor_results:
+        client.report_link_monitor_results(monitor_results)
+        failed_count = sum(1 for item in monitor_results if not item.get("success"))
+        log_method = logger.warning if failed_count else logger.debug
+        log_method(
+            "链路监测结果已上报 count=%d failed=%d monitor_ids=%s",
+            len(monitor_results),
+            failed_count,
+            [item.get("monitor_id") for item in monitor_results],
+        )
+
+
 def run_once(
     client: AgentClient,
     config: Union[AgentConfig, str],
@@ -494,80 +524,40 @@ def run_once(
     # 主循环负责 TTL 缓存；直接调用 run_once（例如单轮任务和测试）应
     # 重新采集，避免复用进程内其他调用留下的平台快照。
     snapshot = snapshot or collect_agent_snapshot()
-    heartbeat_stop, heartbeat_thread = start_background_heartbeat(
-        client,
-        snapshot,
-        heartbeat_interval_seconds(config),
-    )
+    # 空闲轮询由主控直接刷新心跳。只有重试积压、执行任务或探测时需要额外线程。
+    heartbeat = None
+
+    def keep_online() -> None:
+        nonlocal heartbeat
+        if heartbeat is None:
+            heartbeat = start_background_heartbeat(client, snapshot, heartbeat_interval_seconds(config))
+
     try:
-        if hasattr(client, "retry_task_reports"):
+        if getattr(client, "pending_task_reports", None):
+            keep_online()
             client.retry_task_reports()
-        # 主控在任务轮询时刷新心跳。结果积压时暂停领取，单独维持在线状态。
         if getattr(client, "pending_task_reports", None):
             send_heartbeat(client, snapshot)
             tasks = []
         else:
             tasks = poll_tasks(client, snapshot)
         if tasks:
+            keep_online()
             logger.info("拉取到 %d 个待执行任务 tasks=%s", len(tasks), [summarize_task(task) for task in tasks])
+            for task in tasks:
+                execute_and_report_task(client, config, task)
         else:
             log_idle_cycle(log_state)
-        for task in tasks:
-            task_id = task["id"]
-            task_type = task["type"]
-            started_at = time.monotonic()
-            logger.info("开始执行任务 task_id=%s task_type=%s summary=%s", task_id, task_type, summarize_task(task))
-            try:
-                result = execute_task(task, config)
-                status = "succeeded"
-                if task_type == "agent.self_upgrade":
-                    reset_snapshot_cache()
-                logger.info(
-                    "任务执行成功 task_id=%s task_type=%s duration=%.2fs result=%s",
-                    task_id,
-                    task_type,
-                    time.monotonic() - started_at,
-                    summarize_task_result(result),
-                )
-            except Exception as exc:  # noqa: BLE001
-                # Agent 不能因为单个任务失败而退出；失败信息上报后继续处理后续任务。
-                logger.exception(
-                    "任务执行失败 task_id=%s task_type=%s duration=%.2fs error=%s",
-                    task_id,
-                    task_type,
-                    time.monotonic() - started_at,
-                    scrub_text_for_log(exc),
-                )
-                status = "failed"
-                result = {
-                    "error": truncate_task_error(exc),
-                    "traceback": truncate_task_error(traceback.format_exc()),
-                }
-            try:
-                # 网络上报失败与本机执行失败是不同事件，不能把已执行成功的
-                # 网络操作改报为失败，也不能因此丢弃同一批已领取的后续任务。
-                client.report_task(task_id, status, result)
-                logger.debug("任务结果已上报 task_id=%s task_type=%s status=%s", task_id, task_type, status)
-            except Exception as report_error:  # noqa: BLE001
-                logger.warning("任务结果上报失败 task_id=%s status=%s error=%s", task_id, status, scrub_text_for_log(report_error))
         if hasattr(client, "poll_link_monitors") and hasattr(client, "report_link_monitor_results"):
             monitors = client.poll_link_monitors(snapshot.capabilities, snapshot.platform)
             if monitors:
-                logger.debug("开始执行链路监测 count=%d monitor_ids=%s", len(monitors), [item.get("id") for item in monitors])
-            monitor_results = probe_link_monitors(monitors)
-            if monitor_results:
-                client.report_link_monitor_results(monitor_results)
-                failed_count = sum(1 for item in monitor_results if not item.get("success"))
-                log_method = logger.warning if failed_count else logger.debug
-                log_method(
-                    "链路监测结果已上报 count=%d failed=%d monitor_ids=%s",
-                    len(monitor_results),
-                    failed_count,
-                    [item.get("monitor_id") for item in monitor_results],
-                )
+                keep_online()
+                run_monitors(client, monitors)
     finally:
-        heartbeat_stop.set()
-        heartbeat_thread.join(timeout=1)
+        if heartbeat is not None:
+            stop_event, thread = heartbeat
+            stop_event.set()
+            thread.join(timeout=1)
 
 
 def main() -> None:
@@ -619,7 +609,7 @@ def main() -> None:
             consecutive_failures += 1
             logger.error(
                 "%s；请检查 LINK42_SERVER_URL、DNS 和网络连接，Agent 将在 %s 秒后重试",
-                exc,
+                scrub_text_for_log(exc),
                 backoff_seconds(config.poll_interval, consecutive_failures),
             )
         except AgentHttpError as exc:
@@ -634,14 +624,14 @@ def main() -> None:
                     "主控或前置 CDN/WAF 拒绝了 Agent 请求（HTTP 403）；"
                     "请检查是否对 /api/agent/* 启用了浏览器质询或访问限制 path=%s response=%s",
                     exc.path,
-                    exc.body[:200],
+                    scrub_text_for_log(exc.body, limit=200),
                 )
             else:
-                logger.warning("Agent API 请求失败 status=%s path=%s body=%s", exc.status_code, exc.path, exc.body[:500])
-        except Exception:  # noqa: BLE001
+                logger.warning("Agent API 请求失败 status=%s path=%s body=%s", exc.status_code, exc.path, scrub_text_for_log(exc.body))
+        except Exception as exc:  # noqa: BLE001
             consecutive_failures += 1
             # 中心 API 重启或网络短暂中断时，Agent 保持运行并在下一轮重试。
-            logger.exception("Agent 主循环异常，等待下一轮重试")
+            logger.error("Agent 主循环异常，等待下一轮重试 error=%s stack=%s", scrub_text_for_log(exc), task_traceback(exc))
         sleep_with_jitter(
             backoff_seconds(config.poll_interval, consecutive_failures),
             config.poll_jitter,

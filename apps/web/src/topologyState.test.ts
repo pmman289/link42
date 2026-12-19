@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
+  formatLatency,
+  formatLoss,
   topologyEdgeSummary,
   topologyEdgeTone,
   topologyOperationalLinks,
@@ -177,4 +179,12 @@ describe("拓扑链路状态", () => {
 
     expect(topologySingleEdgeTone(running)).toBe("unknown");
   });
+});
+
+it("小于 1% 的丢包和亚毫秒延迟不会显示为零", () => {
+  expect(formatLatency(0.2)).toBe("<1ms");
+  expect(formatLoss(0)).toBe("0%");
+  expect(formatLoss(0.0033)).toBe("0.33%");
+  expect(formatLoss(0.00001)).toBe("<0.01%");
+  expect(formatLoss(0.9998)).toBe(">99.9%");
 });

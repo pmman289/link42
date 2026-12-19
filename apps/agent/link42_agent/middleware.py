@@ -13,6 +13,7 @@ from typing import Any, Optional
 from urllib import request
 from urllib.parse import urlsplit
 
+from .commands import service_unit_is_absent
 from .config import AgentConfig
 from .service_manager import OpenWrtUciManager, detect_service_manager
 from .system import kernel_newer_than, mimic_runtime_health, read_os_release, run_command
@@ -456,127 +457,41 @@ def verify_sha256_file(package_path: Path, sha_path: Path) -> None:
 
 
 def apply_mimic(payload: dict[str, Any], dry_run: bool = False) -> dict[str, Any]:
-    """写入 mimic 单连接 filter 片段并重启对应网卡服务。"""
+    """安装或替换指定连接的过滤规则。"""
 
     if mimic_service_backend() != "systemd":
         raise RuntimeError("mimic middleware requires a systemd Linux node")
-    instance = validate_instance_name(str(payload["instance"]))
-    bind_interface = validate_mimic_interface(str(payload["bind_interface"]))
-    snippet = build_mimic_snippet(payload)
-    config_path = mimic_system_config_path(bind_interface)
-    if dry_run:
-        rendered = render_mimic_config(bind_interface, instance, snippet)
-        return {
-            "changed": False,
-            "dry_run": True,
-            "instance": instance,
-            "bind_interface": bind_interface,
-            "config_path": str(config_path),
-            "config": rendered,
-        }
-    if not shutil.which("mimic"):
+    if not dry_run and not shutil.which("mimic"):
         raise RuntimeError("mimic is not installed on this node")
-    ensure_mimic_layout()
-    instance_path = mimic_instance_path(bind_interface, instance)
-    ensure_managed_directory(instance_path.parent)
-    old_instance = read_managed_middleware_text(instance_path) if instance_path.exists() else None
-    old_system = read_managed_middleware_text(config_path) if config_path.exists() else None
-    commands: list[dict[str, Any]] = []
-    try:
-        atomic_write_text(instance_path, snippet, mode=0o644)
-        write_mimic_system_config(config_path, render_mimic_config(bind_interface))
-        commands = [
-            run_command(["systemctl", "daemon-reload"], False),
-            run_command(["systemctl", "enable", mimic_unit_name(bind_interface)], False),
-            run_command(["systemctl", "restart", mimic_unit_name(bind_interface)], False),
-        ]
-    except Exception:
-        # 服务启动失败时恢复两个受管文件，并尽力让旧配置重新生效。
-        if old_instance is None:
-            instance_path.unlink(missing_ok=True)
-        else:
-            atomic_write_text(instance_path, old_instance, mode=0o644)
-        if old_system is None:
-            config_path.unlink(missing_ok=True)
-        else:
-            write_mimic_system_config(config_path, old_system)
-        try:
-            run_command(["systemctl", "daemon-reload"], True)
-            run_command(["systemctl", "restart" if old_system else "stop", mimic_unit_name(bind_interface)], True)
-        except Exception:
-            pass
-        raise
-    return {
-        "changed": True,
-        "instance": instance,
-        "bind_interface": bind_interface,
-        "config_path": str(config_path),
-        "commands": commands,
-    }
+    return mimic_service_action(payload, "apply", dry_run=dry_run)
 
 
 def start_mimic(payload: dict[str, Any], dry_run: bool = False) -> dict[str, Any]:
-    """启动指定 mimic 绑定网卡的 systemd 服务。"""
+    """恢复本连接的暂停片段，不连带开启其他暂停的连接。"""
 
     return mimic_service_action(payload, "start", dry_run=dry_run)
 
 
 def stop_mimic(payload: dict[str, Any], dry_run: bool = False) -> dict[str, Any]:
-    """停止指定 mimic 绑定网卡的 systemd 服务。"""
+    """暂停本连接的过滤规则，保留同网卡其他连接和手工配置。"""
 
     return mimic_service_action(payload, "stop", dry_run=dry_run)
 
 
 def delete_mimic(payload: dict[str, Any], dry_run: bool = False) -> dict[str, Any]:
-    """删除 Link42 管理的 mimic 实例片段，并按剩余配置决定重启或停用服务。"""
+    """清除活动或暂停的规则，仅在网卡上已无配置时停用服务。"""
 
-    instance = validate_instance_name(str(payload["instance"]))
-    bind_interface = validate_mimic_interface(str(payload["bind_interface"]))
-    config_path = mimic_system_config_path(bind_interface)
-    if dry_run:
-        return {"changed": False, "dry_run": True, "instance": instance, "bind_interface": bind_interface}
-    instance_path = mimic_instance_path(bind_interface, instance)
-    old_instance = read_managed_middleware_text(instance_path) if instance_path.exists() else None
-    old_system = read_managed_middleware_text(config_path) if config_path.exists() else None
-    commands: list[dict[str, Any]] = []
-    try:
-        instance_path.unlink(missing_ok=True)
-        rendered = render_mimic_config(bind_interface)
-        if rendered.strip():
-            write_mimic_system_config(config_path, rendered)
-            result = run_command(["systemctl", "restart", mimic_unit_name(bind_interface)], True)
-        else:
-            config_path.unlink(missing_ok=True)
-            result = run_command(["systemctl", "disable", "--now", mimic_unit_name(bind_interface)], True)
-        commands.append(result)
-        if int(result.get("returncode", 1)) != 0:
-            raise RuntimeError(command_failure_message(result))
-    except Exception:
-        # 删除后的服务动作失败时恢复两个受管文件，避免服务仍运行但配置已丢失。
-        if old_instance is None:
-            instance_path.unlink(missing_ok=True)
-        else:
-            atomic_write_text(instance_path, old_instance, mode=0o644)
-        if old_system is None:
-            config_path.unlink(missing_ok=True)
-        else:
-            write_mimic_system_config(config_path, old_system)
-        try:
-            run_command(["systemctl", "daemon-reload"], True)
-            run_command(
-                ["systemctl", "restart" if old_system else "stop", mimic_unit_name(bind_interface)],
-                True,
-            )
-        except Exception:
-            pass
-        raise
-    return {"changed": True, "instance": instance, "bind_interface": bind_interface, "commands": commands}
+    return mimic_service_action(payload, "delete", dry_run=dry_run)
 
 
 def status_mimic(payload: dict[str, Any]) -> dict[str, Any]:
     """查询指定 mimic 绑定网卡服务是否处于 active 状态。"""
 
     bind_interface = validate_mimic_interface(str(payload["bind_interface"]))
+    if payload.get("instance"):
+        instance = validate_instance_name(payload["instance"])
+        if managed_child_path(MIMIC_CONFIG_DIR, bind_interface, f"{instance}.paused").exists():
+            return {"returncode": 3, "stdout": "inactive", "stderr": "", "paused": True}
     return run_command(["systemctl", "is-active", mimic_unit_name(bind_interface)], True)
 
 
@@ -588,7 +503,8 @@ def apply_udp2raw(payload: dict[str, Any], dry_run: bool = False) -> dict[str, A
     instance = validate_instance_name(str(payload["instance"]))
     config_file = config_file_for_mode(mode)
     if dry_run:
-        return {"changed": False, "dry_run": True, "args": args, "config_file": str(config_file)}
+        preview = build_udp2raw_args({**payload, "password": "***"})
+        return {"changed": False, "dry_run": True, "args": preview, "config_file": str(config_file)}
     ensure_udp2raw_layout()
     old_config = read_managed_middleware_text(config_file) if config_file.exists() else None
     upsert_instance(config_file, instance, args)
@@ -1021,10 +937,24 @@ def apply_service(mode: str, instance: str, payload: dict[str, Any]) -> list[dic
     ]
 
 
+def _no_init_or_instance(mode: str, instance: str) -> bool:
+    """部署前已取消的 OpenWrt 实例没有 init 脚本，也没有本地配置。"""
+
+    return not init_path(mode, instance).exists() and not instance_exists(config_file_for_mode(mode), instance)
+
+
+def _absent_service(result: dict[str, Any], mode: str, instance: str) -> bool:
+    """缺少服务单元但仍有配置时不能按清理完成处理。"""
+
+    return service_unit_is_absent(result) and not instance_exists(config_file_for_mode(mode), instance)
+
+
 def delete_service(mode: str, instance: str) -> list[dict[str, Any]]:
     """停止、禁用并清理指定 udp2raw 实例服务。"""
 
     if udp2raw_service_backend() == "openwrt-procd":
+        if _no_init_or_instance(mode, instance):
+            return []
         path = init_path(mode, instance)
         results = run_openwrt_service_commands(
             [
@@ -1038,6 +968,8 @@ def delete_service(mode: str, instance: str) -> list[dict[str, Any]]:
             raise RuntimeError(command_failure_message(failed))
         return results
     result = run_command(["systemctl", "disable", "--now", unit_name(mode, instance)], True)
+    if _absent_service(result, mode, instance):
+        return []
     if int(result.get("returncode", 1)) != 0:
         raise RuntimeError(command_failure_message(result))
     return [result]
@@ -1233,11 +1165,18 @@ def service_action(payload: dict[str, Any], action: str, dry_run: bool = False) 
         if dry_run:
             commands.append({"command": service_command(mode, instance, action), "dry_run": True})
             continue
+        openwrt = udp2raw_service_backend() == "openwrt-procd"
+        if action == "stop" and openwrt and _no_init_or_instance(mode, instance):
+            continue
         result = run_command(service_command(mode, instance, action), True)
-        if udp2raw_service_backend() == "openwrt-procd":
+        if openwrt:
             result = normalize_openwrt_result(result)
+        elif action == "stop" and _absent_service(result, mode, instance):
+            continue
+        if int(result.get("returncode", 1)) != 0:
+            raise RuntimeError(command_failure_message(result))
         commands.append(result)
-        changed = changed or result["returncode"] == 0
+        changed = True
     return {"changed": changed, "instance": instance, "modes": modes, "commands": commands}
 
 
@@ -1369,21 +1308,19 @@ def render_mimic_config(bind_interface: str, instance: str | None = None, snippe
     """合并原有 mimic 配置和 Link42 管理片段，生成最终系统配置。"""
 
     snippets: list[str] = []
+    # 预演和实际写入都按实例名排除旧片段，不能按内容删除同内容的另一个实例。
+    replaced = mimic_instance_path(bind_interface, instance) if instance else None
     directory = managed_child_path(MIMIC_CONFIG_DIR, validate_mimic_interface(bind_interface))
     if directory.exists():
         for path in sorted(directory.glob("*.conf")):
+            if path == replaced:
+                continue
             if path.is_symlink():
                 raise ValueError("managed mimic snippet must not be a symbolic link")
             # 不能静默跳过损坏/不可读的其它连接片段：重写受管块会丢掉它们
             # 的 filter，并把单连接编辑变成同网卡其它连接的中断。
             snippets.append(read_managed_middleware_text(path).strip())
     if instance and snippet:
-        existing_path = mimic_instance_path(bind_interface, instance)
-        snippets = [
-            item
-            for item in snippets
-            if not existing_path.exists() or item != read_managed_middleware_text(existing_path).strip()
-        ]
         snippets.append(snippet.strip())
     link42_block = ""
     if snippets:
@@ -1391,7 +1328,10 @@ def render_mimic_config(bind_interface: str, instance: str | None = None, snippe
     config_path = mimic_system_config_path(bind_interface)
     base = strip_mimic_link42_block(read_managed_middleware_text(config_path) if config_path.exists() else "")
     parts = [part for part in [base.strip(), link42_block.strip()] if part]
-    return "\n\n".join(parts).rstrip() + ("\n" if parts else "")
+    rendered = "\n\n".join(parts).rstrip() + ("\n" if parts else "")
+    if len(rendered.encode("utf-8")) > MAX_MANAGED_MIDDLEWARE_CONFIG_BYTES:
+        raise ValueError("merged mimic config is too large")
+    return rendered
 
 
 def strip_mimic_link42_block(content: str) -> str:
@@ -1404,12 +1344,99 @@ def strip_mimic_link42_block(content: str) -> str:
     return pattern.sub("", content).strip() + ("\n" if content.strip() else "")
 
 
-def mimic_service_action(payload: dict[str, Any], action: str, dry_run: bool = False) -> dict[str, Any]:
-    """对 mimic 绑定接口执行指定 systemd 服务动作。"""
+def _write_mimic_file(path: Path, content: str | None) -> None:
+    if content is None:
+        path.unlink(missing_ok=True)
+    elif path.parent == MIMIC_SYSTEM_CONFIG_DIR:
+        write_mimic_system_config(path, content)
+    else:
+        atomic_write_text(path, content, mode=0o644)
 
-    bind_interface = validate_mimic_interface(str(payload["bind_interface"]))
-    command = ["systemctl", action, mimic_unit_name(bind_interface)]
+
+def _mimic_commands(bind_interface: str, action: str, has_config: bool) -> list[list[str]]:
+    unit = mimic_unit_name(bind_interface)
+    if action == "enable":
+        return [["systemctl", "start", unit]]
+    if not has_config:
+        return [["systemctl", "disable", "--now", unit]]
+    commands = []
+    if action in {"apply", "start"}:
+        commands.extend([["systemctl", "daemon-reload"], ["systemctl", "enable", unit]])
+    return [*commands, ["systemctl", "restart", unit]]
+
+
+def mimic_service_action(payload: dict[str, Any], action: str, dry_run: bool = False) -> dict[str, Any]:
+    """同网卡共享一个服务，变更一个实例只重建过滤规则。失败时恢复所有相关文件。"""
+
+    instance = validate_instance_name(payload.get("instance"))
+    bind = validate_mimic_interface(str(payload["bind_interface"]))
+    active = mimic_instance_path(bind, instance)
+    paused = managed_child_path(MIMIC_CONFIG_DIR, bind, f"{instance}.paused")
+    system = mimic_system_config_path(bind)
+    result = {"changed": False, "instance": instance, "bind_interface": bind, "config_path": str(system)}
+    before = {
+        path: read_managed_middleware_text(path) if path.exists() else None
+        for path in (active, paused, system)
+    }
     if dry_run:
-        return {"changed": False, "dry_run": True, "bind_interface": bind_interface, "command": command}
-    result = run_command(command, True)
-    return {"changed": result["returncode"] == 0, "bind_interface": bind_interface, "command": result}
+        result["dry_run"] = True
+    if action == "apply":
+        snippet = build_mimic_snippet(payload)
+    elif action == "start":
+        snippet = before[paused] or before[active]
+        if not snippet:
+            raise RuntimeError("mimic instance configuration not found")
+        if before[paused] is None:
+            # 兼容旧版仅停止网卡服务而未暂停片段的节点。
+            action = "enable"
+    elif action in {"stop", "delete"}:
+        if before[active] is None:
+            if action == "delete" and before[paused] is not None and not dry_run:
+                paused.unlink()
+                result["changed"] = True
+            return result
+        snippet = None
+    else:
+        raise ValueError("invalid mimic service action")
+
+    rendered = before[system] if action == "enable" else render_mimic_config(bind, instance, snippet) or None
+    commands = _mimic_commands(bind, action, bool(rendered))
+    if dry_run:
+        return {**result, "config": rendered or "", "commands": commands}
+    ensure_mimic_layout()
+    ensure_managed_directory(active.parent)
+    desired = {active: snippet, paused: before[active] if action == "stop" else None, system: rendered}
+    touched: list[Path] = []
+    executed = []
+    service_attempted = False
+    try:
+        # 先写入恢复所需的片段，再移除原位置。
+        for path in ([paused, active, system] if action == "stop" else [active, paused, system]):
+            if before[path] != desired[path]:
+                touched.append(path)
+                _write_mimic_file(path, desired[path])
+        for command in commands:
+            service_attempted = True
+            step = run_command(command, action in {"stop", "delete"})
+            if int(step.get("returncode", 1)) != 0:
+                raise RuntimeError(command_failure_message(step))
+            executed.append(step)
+    except Exception as failure:
+        errors = []
+        for path in reversed(touched):
+            try:
+                _write_mimic_file(path, before[path])
+            except (OSError, ValueError):
+                errors.append(path.name)
+        if service_attempted and touched and not errors:
+            unit = mimic_unit_name(bind)
+            try:
+                restore = ["systemctl", "restart", unit] if before[system] else ["systemctl", "disable", "--now", unit]
+                if run_command(restore, True).get("returncode") != 0:
+                    errors.append(unit)
+            except (OSError, RuntimeError):
+                errors.append(unit)
+        if errors:
+            raise RuntimeError(f"{failure}; mimic rollback failed: {', '.join(errors)}") from failure
+        raise
+    return {**result, "changed": True, "commands": executed}

@@ -7,7 +7,9 @@ import selectors
 import signal
 import subprocess
 import time
-from typing import Mapping
+from typing import Any, Mapping
+
+from link42_common.diagnostics import scrub_text_for_log
 
 
 MAX_COMMAND_OUTPUT_BYTES = 256 * 1024
@@ -19,6 +21,42 @@ class CommandResult:
     stdout: str
     stderr: str
     truncated: bool = False
+
+
+def interface_is_absent(result: dict[str, Any]) -> bool:
+    """设备不存在可按幂等成功处理，权限不足、超时等错误不能等同于停止。"""
+
+    if result.get("returncode") not in (1, 2):
+        return False
+    detail = str(result.get("stderr") or result.get("stdout") or "").lower()
+    return (
+        "no such device" in detail
+        or "cannot find device" in detail
+        or ("device " in detail and "does not exist" in detail)
+        or ("interface " in detail and "not found" in detail)
+        or detail.strip().rstrip(".") == "command failed: not found"
+    )
+
+
+def service_unit_is_absent(result: dict[str, Any]) -> bool:
+    """只接受服务管理器明确指出目标单元不存在的响应。"""
+
+    detail = str(result.get("stderr") or result.get("stdout") or "").lower()
+    return result.get("returncode") in (1, 4, 5) and "unit " in detail and (
+        "does not exist" in detail or "not loaded" in detail or "not found" in detail
+    )
+
+
+def require_cleanup_success(result: dict[str, Any], *, service: bool = False) -> None:
+    """删除本机文件前确认清理命令已完成，允许重复清理不存在的目标。"""
+
+    if result.get("returncode") == 0:
+        return
+    detail = str(result.get("stderr") or result.get("stdout") or "")
+    absent = service_unit_is_absent(result) if service else interface_is_absent(result)
+    if absent:
+        return
+    raise RuntimeError(f"interface cleanup failed ({result.get('returncode')}): {scrub_text_for_log(detail)}")
 
 
 def decode_output(data: bytes, limit: int) -> str:

@@ -1,6 +1,10 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "link42"
-version = "0.2.1"
+dynamic = ["version"]
 description = "Lightweight WireGuard link management panel"
 requires-python = ">=3.11"
 dependencies = [
@@ -27,6 +31,12 @@ pythonpath = [
   "packages",
 ]
 testpaths = ["tests"]
+markers = [
+  "runs_artifact: runs an installer, application binary, or script under test and needs an appropriate isolated environment",
+]
+
+[tool.setuptools.dynamic]
+version = {attr = "link42_common.version.CONTROLLER_VERSION"}
 
 [tool.setuptools.packages.find]
 where = ["apps/api", "apps/agent", "packages"]

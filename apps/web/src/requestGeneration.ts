@@ -13,6 +13,17 @@ export class RequestGeneration {
     this.generation += 1;
   }
 
+  /** 同一数据源的刷新只接收最后发起的结果，忽略已被替代的错误。 */
+  async latest<T>(work: (assertCurrent: () => void) => Promise<T>): Promise<T | undefined> {
+    this.invalidate();
+    try {
+      return await this.run(work);
+    } catch (error) {
+      if (error instanceof StaleRequestError) return undefined;
+      throw error;
+    }
+  }
+
   capture() {
     const generation = this.generation;
     return () => {

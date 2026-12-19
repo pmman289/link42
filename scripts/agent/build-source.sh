@@ -6,35 +6,17 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 . "$ROOT_DIR/scripts/lib/release.sh"
 OUT_DIR="$ROOT_DIR/dist/agent"
 NAME="link42-agent-source.tar.gz"
-PYTHON_BIN="${PYTHON_BIN:-$ROOT_DIR/.venv/bin/python}"
-if [[ ! -x "$PYTHON_BIN" ]]; then
-  PYTHON_BIN="$(command -v python3 || command -v python)"
-fi
+PYTHON_BIN="$(link42_python)"
 
 cd "$ROOT_DIR"
 mkdir -p "$OUT_DIR"
-tar \
-  --exclude='__pycache__' \
-  --exclude='*.pyc' \
-  -czf "$OUT_DIR/$NAME" \
-  -C "$ROOT_DIR" \
-  apps/agent \
-  packages/link42_common \
-  packages/link42_wireguard
+VERSION="$(link42_agent_version)"
+# 源码模式只需要 Python 模块，不能打包开发机同目录中的密钥、日志和本地配置。
+find apps/agent packages/link42_common packages/link42_wireguard -type f -name '*.py' -print0 \
+  | LC_ALL=C sort -z \
+  | tar -czf "$OUT_DIR/$NAME" --null -T -
 
 link42_write_sha256 "$OUT_DIR/$NAME"
-
-VERSION="$($PYTHON_BIN - <<'PY'
-from pathlib import Path
-import re
-
-text = Path("packages/link42_common/version.py").read_text(encoding="utf-8")
-match = re.search(r'AGENT_VERSION\s*=\s*"([^"]+)"', text)
-if not match:
-    raise SystemExit("AGENT_VERSION not found")
-print(match.group(1))
-PY
-)"
 
 if [[ -f "$OUT_DIR/manifest.json" ]]; then
   "$PYTHON_BIN" - "$OUT_DIR/manifest.json" "$NAME" "$VERSION" <<'PY'

@@ -1,6 +1,5 @@
 """Self-hosted bootstrap resources, URL migration and installer behavior."""
 
-from datetime import datetime
 import hashlib
 import json
 import os
@@ -17,6 +16,7 @@ from sqlalchemy.orm import Session
 from link42_api import main, models
 from link42_api.config import Settings
 from link42_api.database import Base
+from link42_common.time import utc_now
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -171,7 +171,7 @@ def test_manual_upgrade_uses_controller_and_checks_missing_assets(release, monke
     engine = create_engine("sqlite:///:memory:")
     Base.metadata.create_all(engine)
     with Session(engine) as db:
-        node = models.Node(id=1, name="old", agent_version="0.0.1", last_seen_at=datetime.utcnow())
+        node = models.Node(id=1, name="old", agent_version="0.0.1", last_seen_at=utc_now())
         main.set_setting(db, main.SETTING_CONTROLLER_URL, "https://panel.example:8443/")
         plan = main.build_agent_upgrade_plan(node, db)
         assert plan.upgrade_mode == "manual"
@@ -192,6 +192,7 @@ def run_shell(code, **env):
 
 
 @pytest.mark.parametrize("explicit", ["", "https://new.example:8443/", "http://[2001:db8::1]:8000/"])
+@pytest.mark.runs_artifact
 def test_agent_installer_resolves_urls_after_restoring_existing_env(tmp_path, explicit):
     script = (ROOT / "deploy/sh/link42-agent.sh").read_text()
     definitions = script.split('if [ "$ACTION" = "--help" ]')[0]
@@ -217,6 +218,7 @@ def test_agent_installer_resolves_urls_after_restoring_existing_env(tmp_path, ex
 
 @pytest.mark.parametrize("path", ["deploy/sh/link42-agent.sh", "udp2raw_sh/udp2raw.sh"])
 @pytest.mark.parametrize("address", ["", "https://host/path", "https://host?query", "https://user@host", "http://host:0", "http://host:65536", "https://host';touch /tmp/bad"])
+@pytest.mark.runs_artifact
 def test_shell_download_configuration_rejects_invalid_urls(path, address):
     script = (ROOT / path).read_text()
     function = "configure_download_urls() {" + script.split("configure_download_urls() {", 1)[1].split("\n}", 1)[0] + "\n}"
@@ -224,6 +226,7 @@ def test_shell_download_configuration_rejects_invalid_urls(path, address):
     assert result.returncode != 0
 
 
+@pytest.mark.runs_artifact
 def test_udp2raw_saved_menu_uses_original_controller(tmp_path):
     script = (ROOT / "udp2raw_sh/udp2raw.sh").read_text()
     definitions = script.rsplit('\nmain "$@"', 1)[0]
@@ -255,6 +258,7 @@ printf 'printf "%%s\\n" "$LINK42_SERVER_URL" "$1"' > "$output"
 
 
 @pytest.mark.parametrize("damage", [None, "checksum", "missing-source", "missing-checksum", "missing-platform"])
+@pytest.mark.runs_artifact
 def test_build_verifier_rejects_incomplete_release(release, damage):
     if damage == "checksum":
         (release / "binary-0.2.0").write_bytes(b"corrupt")
@@ -280,6 +284,7 @@ def test_old_url_settings_do_not_break_env_loading(tmp_path):
 
 
 @pytest.mark.parametrize("script", ["deploy/sh/link42-agent.sh", "udp2raw_sh/udp2raw.sh"])
+@pytest.mark.runs_artifact
 def test_script_help_needs_no_controller_or_download_tools(tmp_path, script):
     # Only allow help text output; root detection and download tools are absent.
     (tmp_path / "cat").symlink_to("/bin/cat")
@@ -290,6 +295,7 @@ def test_script_help_needs_no_controller_or_download_tools(tmp_path, script):
 
 @pytest.mark.parametrize("version", ["latest", "0.2.0"])
 @pytest.mark.parametrize("checksum_ok", [True, False])
+@pytest.mark.runs_artifact
 def test_installer_downloads_only_controller_assets_and_verifies_before_replacing(tmp_path, version, checksum_ok):
     script = (ROOT / "deploy/sh/link42-agent.sh").read_text()
     definitions = script.split('if [ "$ACTION" = "--help" ]')[0]

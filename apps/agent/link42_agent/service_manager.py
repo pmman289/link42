@@ -1,13 +1,21 @@
 from __future__ import annotations
 
 import shutil
-import stat
 from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import Any, Callable, Optional, Tuple
 
 from link42_wireguard import parse_wg_quick
-from .validation import atomic_write_bytes, atomic_write_text, read_existing_bytes
+from .commands import require_cleanup_success
+from .openwrt_network import (
+    OPENWRT_NETWORK_CONFIG,
+    OPENWRT_NETWORK_CONFIG_MAX_BYTES as OPENWRT_NETWORK_CONFIG_MAX_BYTES,
+    network_sections,
+    protect_network_file,
+    read_network,
+    uci_changes,
+)
+from .validation import atomic_write_text
 
 
 CommandRunner = Callable[[list[str], bool], dict[str, Any]]
@@ -16,8 +24,6 @@ SYSTEMD_ENABLED_STATES = {"enabled", "enabled-runtime", "linked", "linked-runtim
 OPENRC_RUNLEVEL = "default"
 OPENRC_INIT_DIR = Path("/etc/init.d")
 OPENWRT_WIREGUARD_PROTO = "/lib/netifd/proto/wireguard.sh"
-OPENWRT_NETWORK_CONFIG = Path("/etc/config/network")
-OPENWRT_NETWORK_CONFIG_MAX_BYTES = 512 * 1024
 
 
 class ServiceManager(ABC):
@@ -308,10 +314,9 @@ class OpenWrtUciManager(ServiceManager):
     def restart(self, interface_name: str) -> dict[str, Any]:
         """通过 ifdown/ifup 重启 OpenWrt 网络接口。"""
 
-        return {
-            "down": self.run_command(["ifdown", interface_name], True),
-            "up": self.run_command(["ifup", interface_name], False),
-        }
+        down = self.run_command(["ifdown", interface_name], True)
+        require_cleanup_success(down)
+        return {"down": down, "up": self.run_command(["ifup", interface_name], False)}
 
     def start(self, interface_name: str) -> dict[str, Any]:
         """通过 ifup 启动 OpenWrt 网络接口。"""
@@ -332,25 +337,26 @@ class OpenWrtUciManager(ServiceManager):
         if any(not peer.public_key for peer in parsed.peers):
             raise ValueError("OpenWrt UCI deployment requires every Peer.PublicKey")
 
-        def run_uci(command: list[str], allow_failure: bool = False) -> dict[str, Any]:
-            """失败时撤销尚未提交的 UCI 修改，避免污染后续任务。"""
+        with protect_network_file(OPENWRT_NETWORK_CONFIG), uci_changes(self.run_command, "uci"):
+            commands = self._write_interface(interface_name, parsed)
+            restart_result = self.restart(interface_name)
+        return {
+            "changed": True,
+            "manager": self.name,
+            "config_backend": "uci",
+            "enable_on_boot": enable_on_boot,
+            "warnings": parsed.warnings + [warning for peer in parsed.peers for warning in peer.warnings],
+            "commands": commands,
+            "restart": restart_result,
+        }
 
-            try:
-                return self.run_command(command, allow_failure)
-            except Exception:
-                self.run_command(["uci", "revert", "network"], True)
-                raise
+    def _write_interface(self, interface_name: str, parsed) -> list[dict[str, Any]]:
+        """替换接口及其 peer，所有修改由调用方在同一个 UCI 操作中保护。"""
+
+        def run_uci(command: list[str]) -> dict[str, Any]:
+            return self.run_command(command, False)
 
         commands: list[dict[str, Any]] = []
-        network_snapshot: bytes | None = None
-        network_mode: int | None = None
-        if OPENWRT_NETWORK_CONFIG.is_symlink():
-            raise ValueError("OpenWrt network config must not be a symbolic link")
-        if OPENWRT_NETWORK_CONFIG.exists():
-            if OPENWRT_NETWORK_CONFIG.stat().st_size > OPENWRT_NETWORK_CONFIG_MAX_BYTES:
-                raise ValueError("OpenWrt network config is too large")
-            network_snapshot = read_existing_bytes(OPENWRT_NETWORK_CONFIG)
-            network_mode = stat.S_IMODE(OPENWRT_NETWORK_CONFIG.stat().st_mode)
         commands.extend(self._delete_existing_config(interface_name))
         commands.append(run_uci(["uci", "set", f"network.{interface_name}=interface"]))
         commands.append(run_uci(["uci", "set", f"network.{interface_name}.proto=wireguard"]))
@@ -386,46 +392,30 @@ class OpenWrtUciManager(ServiceManager):
                 )
 
         commands.append(run_uci(["uci", "commit", "network"]))
-        try:
-            restart_result = self.restart(interface_name)
-        except Exception:
-            # commit 已完成时 uci revert 无法恢复旧文件；优先恢复完整
-            # /etc/config/network 快照，避免 ifup 失败后留下半套 UCI 配置。
-            self.run_command(["uci", "revert", "network"], True)
-            if network_snapshot is not None:
-                try:
-                    atomic_write_bytes(OPENWRT_NETWORK_CONFIG, network_snapshot, mode=network_mode or 0o644)
-                    if network_mode is not None:
-                        OPENWRT_NETWORK_CONFIG.chmod(network_mode)
-                except (OSError, ValueError) as restore_error:
-                    raise RuntimeError("OpenWrt restart failed and UCI config restore failed") from restore_error
-            raise
-        return {
-            "changed": True,
-            "manager": self.name,
-            "config_backend": "uci",
-            "enable_on_boot": enable_on_boot,
-            "warnings": parsed.warnings + [warning for peer in parsed.peers for warning in peer.warnings],
-            "commands": commands,
-            "restart": restart_result,
-        }
+        return commands
 
     def delete_config(self, interface_name: str) -> dict[str, Any]:
         """删除指定接口及其 peer 的 OpenWrt UCI 配置。"""
 
-        commands = self._delete_existing_config(interface_name)
-        commands.append(self.run_command(["uci", "commit", "network"], False))
-        return {"changed": True, "manager": self.name, "commands": commands}
+        with protect_network_file(OPENWRT_NETWORK_CONFIG), uci_changes(self.run_command, "uci"):
+            commands = self._delete_existing_config(interface_name)
+            if commands:
+                commands.append(self.run_command(["uci", "commit", "network"], False))
+        return {"changed": bool(commands), "manager": self.name, "commands": commands}
 
     def _delete_existing_config(self, interface_name: str) -> list[dict[str, Any]]:
-        """删除接口和它关联的所有 wireguard peer section。"""
+        """仅清理确认存在的 WireGuard 配置，保护同名的 LAN、WAN 和其他协议。"""
 
-        commands: list[dict[str, Any]] = []
-        show_result = self.run_command(["uci", "-q", "show", "network"], True)
-        for section in _wireguard_peer_sections(show_result["stdout"], interface_name):
-            commands.append(self.run_command(["uci", "-q", "delete", f"network.{section}"], True))
-        commands.append(self.run_command(["uci", "-q", "delete", f"network.{interface_name}"], True))
-        return commands
+        if "." in interface_name:
+            raise ValueError("OpenWrt interface section name must not contain dots")
+        output = read_network(self.run_command, "uci")
+        current = network_sections(output).get(interface_name)
+        if current is not None and current.get("proto") != "wireguard":
+            raise RuntimeError("OpenWrt network section does not belong to WireGuard")
+        sections = _wireguard_peer_sections(output, interface_name)
+        if current is not None:
+            sections.append(interface_name)
+        return [self.run_command(["uci", "-q", "delete", f"network.{section}"], False) for section in sections]
 
 
 class UnsupportedServiceManager(ServiceManager):
@@ -490,18 +480,20 @@ def _split_endpoint(endpoint: Optional[str]) -> Tuple[Optional[str], Optional[in
 def _wireguard_peer_sections(uci_show_output: str, interface_name: str) -> list[str]:
     """从 uci show network 输出中找出指定接口的 peer section。"""
 
-    prefix = f"network.@wireguard_{interface_name}["
-    sections: list[tuple[int, str]] = []
-    for line in uci_show_output.splitlines():
-        if not line.startswith(prefix) or "]=" not in line:
+    kind = f"wireguard_{interface_name}"
+    named = []
+    anonymous = []
+    for section, values in network_sections(uci_show_output).items():
+        if values.get("") != kind:
             continue
-        index_text = line.removeprefix(prefix).split("]", 1)[0]
-        try:
-            index = int(index_text)
-        except ValueError:
-            continue
-        sections.append((index, f"@wireguard_{interface_name}[{index}]"))
-    return [section for _, section in sorted(sections, reverse=True)]
+        if section.startswith(f"@{kind}[") and section.endswith("]"):
+            index = section[len(kind) + 2:-1]
+            if index.isdecimal():
+                anonymous.append((int(index), section))
+        elif not section.startswith("@"):
+            named.append(section)
+    # 从后向前删除匿名 section。删除命名 section 也可能改变匿名索引。
+    return [section for _, section in sorted(anonymous, reverse=True)] + named
 
 
 def detect_service_manager(run_command: CommandRunner) -> ServiceManager:

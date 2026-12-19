@@ -1,13 +1,19 @@
 from __future__ import annotations
 
+from collections.abc import Iterator
+from dataclasses import dataclass
 from datetime import datetime
 import hashlib
 import os
 import shutil
 import secrets
 import stat as stat_module
+import tempfile
 from pathlib import Path
 from typing import Any
+
+from link42_common.agent_protocol import bounded_list_result
+from link42_common.time import utc_now
 
 from ..system import run_command
 from ..validation import atomic_write_bytes, ensure_managed_directory, read_existing_bytes
@@ -21,26 +27,38 @@ BIRD_BACKUP_DIR = Path("/var/lib/link42/backups/bird")
 BIRD_MAX_FILE_BYTES = 512 * 1024
 
 
-def write_existing_file(path: Path, content: bytes) -> None:
-    """写入既有 BIRD 文件且拒绝在检查后跟随被替换的符号链接。"""
+def write_existing_file(
+    path: Path,
+    content: bytes,
+    *,
+    expected_sha256: str,
+    restore_times: os.stat_result | None = None,
+) -> None:
+    """同目录预写并保留原属主和权限，发布前再次核对文件，避免原地截断。"""
 
-    flags = os.O_WRONLY | os.O_TRUNC
-    if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
-    if hasattr(os, "O_NONBLOCK"):
-        flags |= os.O_NONBLOCK
-    descriptor = os.open(path, flags)
+    metadata = path.lstat()
+    if not stat_module.S_ISREG(metadata.st_mode):
+        raise ValueError("BIRD resource must be a regular file")
+    descriptor, name = tempfile.mkstemp(prefix=".link42-bird-", suffix=".tmp", dir=path.parent)
+    temporary = Path(name)
     try:
-        if not stat_module.S_ISREG(os.fstat(descriptor).st_mode):
-            raise ValueError("BIRD resource must be a regular file")
         with os.fdopen(descriptor, "wb") as output:
-            descriptor = -1
             output.write(content)
             output.flush()
+            owner = os.fstat(output.fileno())
+            if (owner.st_uid, owner.st_gid) != (metadata.st_uid, metadata.st_gid):
+                os.fchown(output.fileno(), metadata.st_uid, metadata.st_gid)
+            shutil.copystat(path, temporary, follow_symlinks=False)
+            if restore_times:
+                os.utime(temporary, ns=(restore_times.st_atime_ns, restore_times.st_mtime_ns))
+            else:
+                os.utime(temporary)
             os.fsync(output.fileno())
+        if file_sha256(path) != expected_sha256:
+            raise ValueError(f"BIRD resource changed on node: {path}")
+        temporary.replace(path)
     finally:
-        if descriptor >= 0:
-            os.close(descriptor)
+        temporary.unlink(missing_ok=True)
 
 
 class BirdAgentPlugin(AgentNodePlugin):
@@ -166,22 +184,26 @@ def is_bird_config_file(path: Path) -> bool:
     return resolved.suffix == ".conf"
 
 
-def file_sha256(path: Path) -> str:
-    """计算配置文件当前 sha256，用于并发修改检测。"""
+def _read_config(path: Path) -> bytes:
+    """读取单份有界快照，防止检查大小后文件增长。"""
 
     ensure_bird_file_size(path)
     content = read_existing_bytes(path)
     if len(content) > BIRD_MAX_FILE_BYTES:
         raise ValueError("BIRD config file is too large")
-    return hashlib.sha256(content).hexdigest()
+    return content
+
+
+def file_sha256(path: Path) -> str:
+    """计算配置文件当前 sha256，用于并发修改检测。"""
+
+    return hashlib.sha256(_read_config(path)).hexdigest()
 
 
 def read_text_limited(path: Path) -> str:
-    """读取文本配置并限制最大文件大小。"""
+    """仅接受能按原始字节回写的 UTF-8 文本。"""
 
-    ensure_bird_file_size(path)
-    content = read_existing_bytes(path)
-    return content.decode("utf-8", errors="replace")
+    return _read_config(path).decode("utf-8")
 
 
 def ensure_bird_file_size(path: Path) -> None:
@@ -194,16 +216,18 @@ def ensure_bird_file_size(path: Path) -> None:
         raise ValueError("BIRD config file is too large")
 
 
-def bird_resource(path: Path) -> dict[str, Any]:
+def bird_resource(path: Path, content: bytes | None = None) -> dict[str, Any]:
     """把单个 BIRD 配置文件转换为前端文件树需要的资源描述。"""
 
     stat = path.stat()
+    if content is None:
+        content = _read_config(path)
     return {
         "resource_key": str(path),
         "path": str(path),
         "name": path.name,
-        "size": stat.st_size,
-        "sha256": file_sha256(path),
+        "size": len(content),
+        "sha256": hashlib.sha256(content).hexdigest(),
         "mtime": datetime.fromtimestamp(stat.st_mtime).isoformat(),
         "editable": path.is_file(),
         "is_main": default_main_config() == path,
@@ -211,32 +235,44 @@ def bird_resource(path: Path) -> dict[str, Any]:
 
 
 def list_bird_resources() -> dict[str, Any]:
-    """递归列出允许编辑的 BIRD 配置文件。"""
+    """优先列出主配置，异常或过大的文件不影响其余可编辑文件。"""
 
-    files: list[dict[str, Any]] = []
+    main = default_main_config()
+    return bounded_list_result(
+        "files", _bird_resources(main),
+        metadata={
+            "plugin_type": "bird",
+            "main_config": str(main) if main else None,
+            "roots": [str(path) for path in bird_roots() if path.exists()],
+        },
+    )
+
+
+def _bird_resources(main: Path | None) -> Iterator[dict[str, Any] | None]:
+    """只发布读取接口也接受的规范路径。"""
+
     seen: set[Path] = set()
-    for root in bird_roots():
-        if root.is_file():
-            resolved = root.resolve()
-            if resolved not in seen:
-                files.append(bird_resource(resolved))
-                seen.add(resolved)
-        elif root.is_dir():
-            for path in sorted(item for item in root.rglob("*") if item.is_file()):
-                resolved = path.resolve()
+    roots = ([main] if main and main.is_file() else []) + bird_roots()
+    for root in roots:
+        try:
+            entries = [root] if root.is_file() else sorted(root.rglob("*.conf"))
+        except OSError:
+            yield None
+            continue
+        for path in entries:
+            try:
+                if not path.is_file():
+                    continue
+                resolved = resolve_bird_resource(str(path))
                 if resolved in seen:
                     continue
-                if not is_bird_config_file(resolved):
-                    continue
-                resolve_bird_resource(str(resolved))
-                files.append(bird_resource(resolved))
                 seen.add(resolved)
-    return {
-        "plugin_type": "bird",
-        "main_config": str(default_main_config()) if default_main_config() else None,
-        "roots": [str(path) for path in bird_roots() if path.exists()],
-        "files": files,
-    }
+                if len(str(resolved)) > 500 or resolve_bird_resource(str(resolved)) != resolved:
+                    yield None
+                    continue
+                yield bird_resource(resolved)
+            except (OSError, ValueError, RuntimeError):
+                yield None
 
 
 def read_bird_resource(resource_key: str) -> dict[str, Any]:
@@ -245,9 +281,10 @@ def read_bird_resource(resource_key: str) -> dict[str, Any]:
     path = resolve_bird_resource(resource_key)
     if not path.is_file():
         raise ValueError("BIRD resource is not a file")
+    content = _read_config(path)
     return {
-        **bird_resource(path),
-        "content": read_text_limited(path),
+        **bird_resource(path, content),
+        "content": content.decode("utf-8"),
     }
 
 
@@ -285,15 +322,17 @@ def validate_bird_resource(resource_key: str, content: str, dry_run: bool = Fals
         raise ValueError("BIRD resource does not exist")
     ensure_bird_file_size(path)
     original_stat = path.stat()
-    original = read_existing_bytes(path)
+    original = _read_config(path)
+    proposed = content.encode("utf-8")
+    if original != proposed:
+        write_existing_file(path, proposed, expected_sha256=hashlib.sha256(original).hexdigest())
     try:
-        write_existing_file(path, content.encode("utf-8"))
         result = run_bird_config_check()
     finally:
-        write_existing_file(path, original)
-        os.chown(path, original_stat.st_uid, original_stat.st_gid)
-        os.chmod(path, original_stat.st_mode)
-        os.utime(path, ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns))
+        if original != proposed:
+            write_existing_file(
+                path, original, expected_sha256=hashlib.sha256(proposed).hexdigest(), restore_times=original_stat,
+            )
     return {
         "valid": result["returncode"] == 0,
         "resource_key": str(path),
@@ -306,9 +345,126 @@ def bird_backup_path(path: Path) -> Path:
 
     ensure_managed_directory(BIRD_BACKUP_DIR, mode=0o700)
     os.chmod(BIRD_BACKUP_DIR, 0o700)
-    stamp = datetime.utcnow().strftime("%Y%m%d%H%M%S%f")
-    safe_name = str(path).strip("/").replace("/", "__")
+    stamp = utc_now().strftime("%Y%m%d%H%M%S%f")
+    safe_name = path.name[:40]
     return BIRD_BACKUP_DIR / f"{safe_name}.{stamp}.{secrets.token_hex(8)}.bak"
+
+
+@dataclass(frozen=True)
+class BirdChange:
+    path: Path
+    content: bytes
+    base_sha256: str
+    metadata: os.stat_result
+
+    @property
+    def sha256(self) -> str:
+        return hashlib.sha256(self.content).hexdigest()
+
+
+def _prepare_changes(files: list[Any]) -> list[BirdChange]:
+    """先检查整个批次，避免把缺失、重复或已有冲突的文件混入保存流程。"""
+
+    if not files:
+        raise ValueError("BIRD resources are required")
+    changes = []
+    seen: set[Path] = set()
+    for item in files:
+        if not isinstance(item, dict):
+            raise ValueError("BIRD resource entry must be an object")
+        path = resolve_bird_resource(str(item.get("resource_key") or ""))
+        if path in seen:
+            raise ValueError(f"duplicate BIRD resource: {path}")
+        seen.add(path)
+        if not path.is_file():
+            raise ValueError(f"BIRD resource does not exist: {path}")
+        metadata = path.stat()
+        current_sha = file_sha256(path)
+        if item.get("base_sha256") and current_sha != item["base_sha256"]:
+            raise ValueError(f"BIRD resource changed on node: {path}")
+        content = item.get("content")
+        if not isinstance(content, str):
+            raise ValueError("BIRD resource content must be a string")
+        encoded = content.encode("utf-8")
+        if len(encoded) > BIRD_MAX_FILE_BYTES:
+            raise ValueError("BIRD config content is too large")
+        changes.append(BirdChange(path, encoded, current_sha, metadata))
+    return changes
+
+
+def _restore_changes(written: list[BirdChange], backups: dict[Path, Path]) -> None:
+    """只恢复本次写入的版本。单个文件回滚失败时，仍然尝试其余文件。"""
+
+    failures = []
+    for change in reversed(written):
+        backup = backups[change.path]
+        try:
+            original = _read_config(backup)
+            if hashlib.sha256(original).hexdigest() != change.base_sha256:
+                raise ValueError("BIRD backup contents changed")
+            write_existing_file(change.path, original, expected_sha256=change.sha256, restore_times=change.metadata)
+        except (OSError, ValueError, RuntimeError) as exc:
+            failures.append(f"{change.path} ({exc}, backup={backup})")
+    if failures:
+        raise RuntimeError("BIRD rollback incomplete: " + ", ".join(failures))
+
+
+def apply_bird_resources(files: list[Any], *, reload: bool, dry_run: bool) -> dict[str, Any]:
+    """全部备份完成后逐个原子替换，整体校验、重载或写入失败时恢复已写文件。"""
+
+    changes = _prepare_changes(files)
+    if dry_run:
+        return {
+            "applied": False,
+            "dry_run": True,
+            "files": [{"resource_key": str(item.path), "sha256": item.base_sha256} for item in changes],
+        }
+
+    backups: dict[Path, Path] = {}
+    for item in changes:
+        original = _read_config(item.path)
+        if hashlib.sha256(original).hexdigest() != item.base_sha256:
+            raise ValueError(f"BIRD resource changed on node: {item.path}")
+        backup = bird_backup_path(item.path)
+        atomic_write_bytes(backup, original, mode=0o600)
+        backups[item.path] = backup
+
+    written: list[BirdChange] = []
+    applied = False
+    try:
+        for item in changes:
+            if item.sha256 != item.base_sha256:
+                write_existing_file(item.path, item.content, expected_sha256=item.base_sha256)
+                written.append(item)
+        check = run_bird_config_check()
+        valid = check["returncode"] == 0
+        reload_result = None
+        if valid:
+            for item in changes:
+                if file_sha256(item.path) != item.sha256:
+                    raise ValueError(f"BIRD resource changed on node: {item.path}")
+            if reload:
+                reload_result = run_bird_configure()
+        applied = valid and (reload_result is None or reload_result["returncode"] == 0)
+    finally:
+        if not applied:
+            _restore_changes(written, backups)
+
+    if not applied:
+        return {
+            "applied": False, "valid": valid, "restored": True,
+            "files": [{"resource_key": str(item.path)} for item in changes],
+            "backups": {str(path): str(backup) for path, backup in backups.items()},
+            "check": check, "reload": reload_result,
+        }
+    return {
+        "applied": True, "valid": True,
+        "files": [
+            {"resource_key": str(item.path), "sha256": item.sha256, "backup_ref": str(backups[item.path])}
+            for item in changes
+        ],
+        "check": check, "reload": reload_result,
+    }
 
 
 def apply_bird_resource(
@@ -319,161 +475,16 @@ def apply_bird_resource(
     reload: bool,
     dry_run: bool,
 ) -> dict[str, Any]:
-    """应用单个 BIRD 配置文件，校验或 reload 失败时恢复备份。"""
+    """单文件入口复用批量处理，保持原协议的扁平返回结构。"""
 
-    path = resolve_bird_resource(resource_key)
-    if len(content.encode("utf-8")) > BIRD_MAX_FILE_BYTES:
-        raise ValueError("BIRD config content is too large")
-    if not path.exists() or not path.is_file():
-        raise ValueError("BIRD resource does not exist")
-    ensure_bird_file_size(path)
-    current_sha = file_sha256(path)
-    if base_sha256 and current_sha != base_sha256:
-        raise ValueError("BIRD resource changed on node, please read it again")
-    if dry_run:
-        return {
-            "applied": False,
-            "dry_run": True,
-            "resource_key": str(path),
-            "sha256": current_sha,
-        }
-
-    backup = bird_backup_path(path)
-    atomic_write_bytes(backup, read_existing_bytes(path), mode=0o600)
-    try:
-        write_existing_file(path, content.encode("utf-8"))
-        check = run_bird_config_check()
-        if check["returncode"] != 0:
-            write_existing_file(path, read_existing_bytes(backup))
-            return {
-                "applied": False,
-                "valid": False,
-                "resource_key": str(path),
-                "backup_ref": str(backup),
-                "check": check,
-                "restored": True,
-            }
-        reload_result = None
-        if reload:
-            reload_result = run_bird_configure()
-            if reload_result["returncode"] != 0:
-                write_existing_file(path, read_existing_bytes(backup))
-                return {
-                    "applied": False,
-                    "valid": True,
-                    "resource_key": str(path),
-                    "backup_ref": str(backup),
-                    "check": check,
-                    "reload": reload_result,
-                    "restored": True,
-                }
-        return {
-            "applied": True,
-            "valid": True,
-            "resource_key": str(path),
-            "sha256": file_sha256(path),
-            "backup_ref": str(backup),
-            "check": check,
-            "reload": reload_result,
-        }
-    except Exception:
-        if backup.exists():
-            write_existing_file(path, read_existing_bytes(backup))
-        raise
-
-
-def apply_bird_resources(files: list[Any], *, reload: bool, dry_run: bool) -> dict[str, Any]:
-    """一次性应用多个 BIRD 配置文件，并在整体校验失败时全部回滚。"""
-
-    if not files:
-        raise ValueError("BIRD resources are required")
-    changes: list[dict[str, Any]] = []
-    seen: set[Path] = set()
-    for item in files:
-        if not isinstance(item, dict):
-            raise ValueError("BIRD resource entry must be an object")
-        path = resolve_bird_resource(str(item.get("resource_key") or ""))
-        if path in seen:
-            raise ValueError(f"duplicate BIRD resource: {path}")
-        seen.add(path)
-        if not path.exists() or not path.is_file():
-            raise ValueError(f"BIRD resource does not exist: {path}")
-        ensure_bird_file_size(path)
-        current_sha = file_sha256(path)
-        base_sha = str(item.get("base_sha256") or "") or None
-        if base_sha and current_sha != base_sha:
-            raise ValueError(f"BIRD resource changed on node: {path}")
-        content = item.get("content")
-        if not isinstance(content, str):
-            raise ValueError("BIRD resource content must be a string")
-        if len(content.encode("utf-8")) > BIRD_MAX_FILE_BYTES:
-            raise ValueError("BIRD config content is too large")
-        changes.append({
-            "path": path,
-            "content": content,
-            "sha256": current_sha,
-        })
-    if dry_run:
-        return {
-            "applied": False,
-            "dry_run": True,
-            "files": [{"resource_key": str(change["path"]), "sha256": change["sha256"]} for change in changes],
-        }
-
-    backups: dict[Path, Path] = {}
-    try:
-        for change in changes:
-            path = change["path"]
-            backup = bird_backup_path(path)
-            atomic_write_bytes(backup, read_existing_bytes(path), mode=0o600)
-            backups[path] = backup
-            write_existing_file(path, change["content"].encode("utf-8"))
-        check = run_bird_config_check()
-        if check["returncode"] != 0:
-            for path, backup in backups.items():
-                write_existing_file(path, read_existing_bytes(backup))
-            return {
-                "applied": False,
-                "valid": False,
-                "files": [{"resource_key": str(change["path"])} for change in changes],
-                "backups": {str(path): str(backup) for path, backup in backups.items()},
-                "check": check,
-                "restored": True,
-            }
-        reload_result = None
-        if reload:
-            reload_result = run_bird_configure()
-            if reload_result["returncode"] != 0:
-                for path, backup in backups.items():
-                    write_existing_file(path, read_existing_bytes(backup))
-                return {
-                    "applied": False,
-                    "valid": True,
-                    "files": [{"resource_key": str(change["path"])} for change in changes],
-                    "backups": {str(path): str(backup) for path, backup in backups.items()},
-                    "check": check,
-                    "reload": reload_result,
-                    "restored": True,
-                }
-        return {
-            "applied": True,
-            "valid": True,
-            "files": [
-                {
-                    "resource_key": str(change["path"]),
-                    "sha256": file_sha256(change["path"]),
-                    "backup_ref": str(backups[change["path"]]),
-                }
-                for change in changes
-            ],
-            "check": check,
-            "reload": reload_result,
-        }
-    except Exception:
-        for path, backup in backups.items():
-            if backup.exists():
-                write_existing_file(path, read_existing_bytes(backup))
-        raise
+    result = apply_bird_resources(
+        [{"resource_key": resource_key, "content": content, "base_sha256": base_sha256}],
+        reload=reload, dry_run=dry_run,
+    )
+    file = result.pop("files")[0]
+    if "backups" in result:
+        file["backup_ref"] = result.pop("backups")[file["resource_key"]]
+    return {**result, **file}
 
 
 def bird_status() -> dict[str, Any]:

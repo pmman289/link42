@@ -29,23 +29,23 @@ class BirdNodePlugin(NodePlugin):
         if action in {"list", "status"}:
             return {}
         if action == "read":
-            return {"resource_key": required_string(payload, "resource_key")[:500]}
+            return {"resource_key": required_resource_key(payload)}
         if action == "validate":
             return {
-                "resource_key": required_string(payload, "resource_key")[:500],
+                "resource_key": required_resource_key(payload),
                 "content": required_raw_string(payload, "content"),
             }
         if action == "apply":
             return {
-                "resource_key": required_string(payload, "resource_key")[:500],
+                "resource_key": required_resource_key(payload),
                 "content": required_raw_string(payload, "content"),
                 "base_sha256": optional_string(payload, "base_sha256"),
-                "reload": bool(payload.get("reload", True)),
+                "reload": reload_requested(payload),
             }
         if action == "apply_many":
             return {
                 "files": required_resource_changes(payload),
-                "reload": bool(payload.get("reload", True)),
+                "reload": reload_requested(payload),
             }
         raise ValueError("plugin action not found")
 
@@ -64,12 +64,24 @@ class BirdNodePlugin(NodePlugin):
         )
 
 
-def required_string(payload: dict[str, Any], key: str) -> str:
-    """读取必填字符串字段并去除首尾空白。"""
+def required_resource_key(payload: dict[str, Any]) -> str:
+    """拒绝超长路径，不能截断后再将动作发送给另一个文件。"""
 
-    value = str(payload.get(key) or "").strip()
-    if not value:
-        raise ValueError(f"{key} is required")
+    value = payload.get("resource_key")
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("resource_key is required")
+    path = value.strip()
+    if len(path) > 500:
+        raise ValueError("resource_key is too long")
+    return path
+
+
+def reload_requested(payload: dict[str, Any]) -> bool:
+    """仅接受 JSON 布尔值，避免将字符串 false 解释成需要重载。"""
+
+    value = payload.get("reload", True)
+    if not isinstance(value, bool):
+        raise ValueError("reload must be a boolean")
     return value
 
 
@@ -96,11 +108,16 @@ def required_resource_changes(payload: dict[str, Any]) -> list[dict[str, Any]]:
     if not isinstance(files, list) or not files:
         raise ValueError("files are required")
     cleaned: list[dict[str, Any]] = []
+    seen: set[str] = set()
     for item in files:
         if not isinstance(item, dict):
             raise ValueError("file entry must be an object")
+        key = required_resource_key(item)
+        if key in seen:
+            raise ValueError(f"duplicate BIRD resource: {key}")
+        seen.add(key)
         cleaned.append({
-            "resource_key": required_string(item, "resource_key")[:500],
+            "resource_key": key,
             "content": required_raw_string(item, "content"),
             "base_sha256": optional_string(item, "base_sha256"),
         })

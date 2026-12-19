@@ -49,7 +49,7 @@ from .system import (
     delete_wireguard_config,
     get_wireguard_status,
     read_wireguard_config,
-    scan_wg_quick_configs,
+    scan_wireguard_report,
     start_wireguard_interface,
     stop_wireguard_interface,
 )
@@ -68,7 +68,7 @@ def _dry_run(config: AgentConfig) -> bool:
 def wireguard_import_scan(payload: dict[str, Any], config: AgentConfig) -> dict[str, Any]:
     """扫描本机可导入的 wg-quick 配置候选项。"""
 
-    return {"candidates": scan_wg_quick_configs(config.wireguard_dir)}
+    return scan_wireguard_report(config.wireguard_dir)
 
 
 def wireguard_apply_config(payload: dict[str, Any], config: AgentConfig) -> dict[str, Any]:

@@ -7,7 +7,11 @@ __pycache__/
 
 # 本地 SQLite 数据库和运行时文件。
 *.db
-*.db-journal
+*.db-*
+*.sqlite-*
+*.sqlite3-*
+master.key
+initial-admin-password
 *.sqlite
 *.sqlite3
 

@@ -7,6 +7,8 @@ import subprocess
 
 import pytest
 
+pytestmark = pytest.mark.runs_artifact
+
 
 SCRIPT = Path(__file__).resolve().parents[1] / "deploy/sh/link42-agent.sh"
 

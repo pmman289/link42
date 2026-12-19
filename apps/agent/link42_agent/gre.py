@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import nullcontext
 from functools import lru_cache
 import ipaddress
 import json
@@ -7,17 +8,23 @@ from pathlib import Path
 import re
 import shlex
 import shutil
-import stat
 import sys
 from typing import Any
 
+from .commands import interface_is_absent, require_cleanup_success
+from .openwrt_network import (
+    OPENWRT_NETWORK_CONFIG,
+    OPENWRT_NETWORK_CONFIG_MAX_BYTES as OPENWRT_NETWORK_CONFIG_MAX_BYTES,
+    network_sections,
+    protect_network_file,
+    read_network,
+    uci_changes,
+)
 from .system import run_command
 from .validation import (
-    atomic_write_bytes,
     atomic_write_text,
     ensure_managed_directory,
     managed_child_path,
-    read_existing_bytes,
     read_existing_text,
     validate_interface_name,
 )
@@ -27,8 +34,6 @@ DEFAULT_GRE_DIR = "/etc/link42/gre"
 GRE_CONFIG_MAX_BYTES = 256 * 1024
 DEFAULT_GRE_SYSTEMD_UNIT_PATH = "/etc/systemd/system/link42-gre@.service"
 OPENWRT_GRE_PROTO_PATH = "/lib/netifd/proto/gre.sh"
-OPENWRT_NETWORK_CONFIG = Path("/etc/config/network")
-OPENWRT_NETWORK_CONFIG_MAX_BYTES = 512 * 1024
 
 
 @lru_cache(maxsize=1)
@@ -289,6 +294,8 @@ def normalize_gre_payload(payload: dict[str, Any]) -> dict[str, Any]:
         "pmtudisc": bool(payload.get("pmtudisc", True)),
         "encaplimit": int(payload["encaplimit"]) if payload.get("encaplimit") is not None else None,
     }
+    if config["previous_interface_name"] == config["interface_name"]:
+        config["previous_interface_name"] = None
     if config["outer_ip_version"] == 4 and config["ttl"] is not None and not config["pmtudisc"]:
         raise ValueError("GRE ttl requires PMTU discovery")
     if config["outer_ip_version"] == 4 and config["encaplimit"] is not None:
@@ -316,7 +323,9 @@ def write_gre_config(config: dict[str, Any], config_dir: str | None = None) -> P
 
     target = gre_config_path(config["interface_name"], config_dir)
     ensure_managed_directory(target.parent)
-    content = json.dumps(config, ensure_ascii=False, sort_keys=True, indent=2) + "\n"
+    # 改名仅属于当前部署任务。开机重启时旧名字可能已属于另一条连接。
+    persistent = {key: value for key, value in config.items() if key != "previous_interface_name"}
+    content = json.dumps(persistent, ensure_ascii=False, sort_keys=True, indent=2) + "\n"
     if len(content.encode("utf-8")) > GRE_CONFIG_MAX_BYTES:
         raise ValueError("GRE config is too large")
     atomic_write_text(target, content)
@@ -471,25 +480,27 @@ def openwrt_route_section(interface_name: str, version: int, index: int) -> str:
     return f"{interface_name}_{family}_{index}"
 
 
-def openwrt_gre_managed_sections(uci_show_output: str, interface_name: str) -> list[str]:
-    """从 uci show network 输出中找出指定 GRE 接口的旧 Link42 section。"""
+def openwrt_gre_managed_sections(
+    uci_show_output: str, interface_name: str, generated: set[str] | None = None,
+) -> list[str]:
+    """只删除拥有本连接标记的 section，防止地址别名和路由名覆盖用户配置。"""
 
-    sections = {interface_name, openwrt_gre_addr_section(interface_name)}
-    marker = f".link42_gre_name='{interface_name}'"
-    for line in uci_show_output.splitlines():
-        if not line.startswith("network.") or marker not in line:
-            continue
-        section = line.removeprefix("network.").split(".", 1)[0]
-        if section:
-            sections.add(section)
-    return sorted(sections, key=lambda value: (value in {interface_name, openwrt_gre_addr_section(interface_name)}, value))
+    if "." in interface_name:
+        raise ValueError("OpenWrt interface section name must not contain dots")
+    protected = {interface_name, openwrt_gre_addr_section(interface_name)}
+    sections = network_sections(uci_show_output)
+    managed = {key for key, fields in sections.items() if fields.get("link42_gre_name") == interface_name}
+    conflicts = (protected | (generated or set())).intersection(sections) - managed
+    if conflicts:
+        raise RuntimeError(f"OpenWrt network section already in use: {min(conflicts)}")
+    return sorted(managed, key=lambda value: (value in protected, value))
 
 
-def openwrt_delete_gre_config_commands(interface_name: str) -> list[list[str]]:
+def openwrt_delete_gre_config_commands(interface_name: str, generated: set[str] | None = None) -> list[list[str]]:
     """生成删除 OpenWrt GRE UCI 配置的命令序列。"""
 
-    show_result = run_command([uci_command(), "-q", "show", "network"], allow_failure=True)
-    sections = openwrt_gre_managed_sections(str(show_result.get("stdout") or ""), interface_name)
+    output = read_network(run_command, uci_command())
+    sections = openwrt_gre_managed_sections(output, interface_name, generated)
     return [[uci_command(), "-q", "delete", f"network.{section}"] for section in sections]
 
 
@@ -538,7 +549,7 @@ def openwrt_apply_gre_commands(config: dict[str, Any], *, autostart: bool = True
     local_field = "ip6addr" if outer_ip_version == 6 else "ipaddr"
     remote_field = "peer6addr" if outer_ip_version == 6 else "peeraddr"
     auto_value = "1" if autostart else "0"
-    commands = openwrt_delete_gre_config_commands(interface_name)
+    commands: list[list[str]] = []
     commands.extend(
         [
             [uci_command(), "set", f"network.{interface_name}=interface"],
@@ -574,228 +585,114 @@ def openwrt_apply_gre_commands(config: dict[str, Any], *, autostart: bool = True
         field = "ip6addr" if address.version == 6 else "ipaddr"
         commands.append([uci_command(), "add_list", f"network.{addr_section}.{field}={tunnel_ip}"])
     commands.extend(openwrt_route_set_commands(interface_name, addr_section, config["routes"]))
-    commands.append([uci_command(), "commit", "network"])
-    return commands
+    keys = (command[2].partition("=")[0].removeprefix("network.") for command in commands)
+    generated = {key for key in keys if "." not in key}
+    cleanup = openwrt_delete_gre_config_commands(interface_name, generated)
+    return [*cleanup, *commands, [uci_command(), "commit", "network"]]
 
 
-def run_openwrt_gre_commands(commands: list[list[str]], allow_delete_failure: bool = True) -> list[dict[str, Any]]:
-    """执行 OpenWrt GRE UCI/ifup 命令并返回每条命令结果。"""
+def run_openwrt_gre_commands(commands: list[list[str]]) -> list[dict[str, Any]]:
+    """仅忽略 ifdown 已确认的设备不存在。已查明的旧 section 删除失败时不能继续。"""
 
-    results: list[dict[str, Any]] = []
-    try:
+    results = []
+    if not commands:
+        return results
+    with uci_changes(run_command, uci_command()):
         for command in commands:
-            allow_failure = allow_delete_failure and (
-                command[:3] == [uci_command(), "-q", "delete"]
-                or command[0] == ifdown_command()
-            )
-            results.append(run_command(command, allow_failure=allow_failure))
-    except Exception:
-        # UCI keeps `set`/`add_list` changes in a pending transaction.  If a
-        # later command fails, discard that transaction so a partial GRE
-        # definition cannot leak into the next operator action.  A failure
-        # after `commit` cannot be rolled back here, but it is still reported
-        # to the controller instead of being presented as a successful task.
-        try:
-            run_command([uci_command(), "revert", "network"], allow_failure=True)
-        except Exception:
-            pass
-        raise
+            stopping = command[0] == ifdown_command()
+            result = run_command(command, allow_failure=stopping)
+            if stopping:
+                require_cleanup_success(result)
+            results.append(result)
     return results
+
+
+def _configure_openwrt_gre(
+    config: dict[str, Any], config_dir: str | None, dry_run: bool, *, start: bool,
+) -> dict[str, Any]:
+    """部署和启动共用网络快照、JSON 写入与失败恢复，启动另外调用 netifd。"""
+
+    require_openwrt_gre_family_supported(config)
+    name = config["interface_name"]
+    path = gre_config_path(name, config_dir)
+    response = {"changed": True, "service_backend": "openwrt-uci", "config_path": str(path)}
+    with nullcontext() if dry_run else protect_network_file(OPENWRT_NETWORK_CONFIG):
+        commands = openwrt_apply_gre_commands(config)
+        if start:
+            address = openwrt_gre_addr_section(name)
+            commands.extend([
+                [ifdown_command(), address], [ifdown_command(), name],
+                [ifup_command(), name], [ifup_command(), address],
+            ])
+            response["runtime_status"] = "running"
+        if dry_run:
+            return {**response, "dry_run": True, "commands": commands}
+        old_content = read_gre_config_snapshot(path)
+        write_gre_config(config, config_dir)
+        try:
+            response["commands"] = run_openwrt_gre_commands(commands)
+        except Exception:
+            restore_gre_config(path, old_content)
+            raise
+    if start:
+        response["previous_config_cleanup"] = delete_openwrt_gre_config_file(config.get("previous_interface_name"), config_dir)
+    return response
 
 
 def apply_openwrt_gre_config(config: dict[str, Any], config_dir: str | None = None, dry_run: bool = False) -> dict[str, Any]:
     """写入 OpenWrt GRE UCI 配置，不主动拉起接口。"""
 
-    require_openwrt_gre_family_supported(config)
-    path = gre_config_path(config["interface_name"], config_dir)
-    network_snapshot = None
-    network_mode = None
-    if not dry_run:
-        if OPENWRT_NETWORK_CONFIG.is_symlink():
-            raise ValueError("OpenWrt network config must not be a symbolic link")
-        if OPENWRT_NETWORK_CONFIG.exists():
-            if OPENWRT_NETWORK_CONFIG.stat().st_size > OPENWRT_NETWORK_CONFIG_MAX_BYTES:
-                raise ValueError("OpenWrt network config is too large")
-            network_snapshot = read_existing_bytes(OPENWRT_NETWORK_CONFIG)
-            network_mode = stat.S_IMODE(OPENWRT_NETWORK_CONFIG.stat().st_mode)
-    commands = openwrt_apply_gre_commands(config, autostart=True)
-    if dry_run:
-        return {
-            "changed": True,
-            "dry_run": True,
-            "service_backend": "openwrt-uci",
-            "config_path": str(path),
-            "commands": commands,
-        }
-    old_content = read_gre_config_snapshot(path)
-    write_gre_config(config, config_dir)
-    try:
-        results = run_openwrt_gre_commands(commands)
-    except Exception:
-        restore_gre_config(path, old_content)
-        if network_snapshot is not None:
-            try:
-                atomic_write_bytes(OPENWRT_NETWORK_CONFIG, network_snapshot, mode=network_mode or 0o644)
-                if network_mode is not None:
-                    OPENWRT_NETWORK_CONFIG.chmod(network_mode)
-            except (OSError, ValueError) as restore_error:
-                raise RuntimeError("OpenWrt GRE apply failed and UCI config restore failed") from restore_error
-        raise
-    return {
-        "changed": True,
-        "service_backend": "openwrt-uci",
-        "config_path": str(path),
-        "commands": results,
-    }
+    return _configure_openwrt_gre(config, config_dir, dry_run, start=False)
 
 
 def start_openwrt_gre_interface(config: dict[str, Any], config_dir: str | None = None, dry_run: bool = False) -> dict[str, Any]:
     """通过 OpenWrt netifd 启动 GRE 隧道和承载地址的 static 接口。"""
 
-    require_openwrt_gre_family_supported(config)
-    path = gre_config_path(config["interface_name"], config_dir)
-    addr_section = openwrt_gre_addr_section(config["interface_name"])
-    network_snapshot = None
-    network_mode = None
-    if not dry_run:
-        if OPENWRT_NETWORK_CONFIG.is_symlink():
-            raise ValueError("OpenWrt network config must not be a symbolic link")
-        if OPENWRT_NETWORK_CONFIG.exists():
-            if OPENWRT_NETWORK_CONFIG.stat().st_size > OPENWRT_NETWORK_CONFIG_MAX_BYTES:
-                raise ValueError("OpenWrt network config is too large")
-            network_snapshot = read_existing_bytes(OPENWRT_NETWORK_CONFIG)
-            network_mode = stat.S_IMODE(OPENWRT_NETWORK_CONFIG.stat().st_mode)
-    commands = openwrt_apply_gre_commands(config, autostart=True)
-    commands.extend(
-        [
-            [ifdown_command(), addr_section],
-            [ifdown_command(), config["interface_name"]],
-            [ifup_command(), config["interface_name"]],
-            [ifup_command(), addr_section],
-        ]
-    )
-    if dry_run:
-        return {
-            "changed": True,
-            "dry_run": True,
-            "service_backend": "openwrt-uci",
-            "config_path": str(path),
-            "commands": commands,
-            "runtime_status": "running",
-        }
-    old_content = read_gre_config_snapshot(path)
-    write_gre_config(config, config_dir)
-    try:
-        results = run_openwrt_gre_commands(commands)
-    except Exception:
-        restore_gre_config(path, old_content)
-        if network_snapshot is not None:
-            try:
-                atomic_write_bytes(OPENWRT_NETWORK_CONFIG, network_snapshot, mode=network_mode or 0o644)
-                if network_mode is not None:
-                    OPENWRT_NETWORK_CONFIG.chmod(network_mode)
-            except (OSError, ValueError) as restore_error:
-                raise RuntimeError("OpenWrt GRE start failed and UCI config restore failed") from restore_error
-        raise
-    previous_cleanup = delete_openwrt_gre_config_file(config.get("previous_interface_name"), config_dir)
-    return {
-        "changed": True,
-        "service_backend": "openwrt-uci",
-        "config_path": str(path),
-        "commands": results,
-        "previous_config_cleanup": previous_cleanup,
-        "runtime_status": "running",
-    }
+    return _configure_openwrt_gre(config, config_dir, dry_run, start=True)
 
 
 def stop_openwrt_gre_interface(interface_name: str, dry_run: bool = False) -> dict[str, Any]:
-    """通过 OpenWrt netifd 停止 GRE，并关闭 UCI 自启动。"""
+    """只停止本连接确实创建过的接口，部分部署后也可幂等重试。"""
 
-    addr_section = openwrt_gre_addr_section(interface_name)
-    commands = [
-        [ifdown_command(), addr_section],
-        [ifdown_command(), interface_name],
-        [uci_command(), "-q", "set", f"network.{interface_name}.auto=0"],
-        [uci_command(), "-q", "set", f"network.{addr_section}.auto=0"],
-        [uci_command(), "commit", "network"],
-    ]
+    address = openwrt_gre_addr_section(interface_name)
+    sections = [address, interface_name]
+    if not dry_run:
+        managed = openwrt_gre_managed_sections(read_network(run_command, uci_command()), interface_name)
+        sections = [section for section in sections if section in managed]
+    commands = [[ifdown_command(), section] for section in sections]
+    commands.extend([uci_command(), "-q", "set", f"network.{section}.auto=0"] for section in sections)
+    if commands:
+        commands.append([uci_command(), "commit", "network"])
+    response = {"changed": bool(commands), "service_backend": "openwrt-uci", "runtime_status": "stopped"}
     if dry_run:
-        return {
-            "changed": True,
-            "dry_run": True,
-            "service_backend": "openwrt-uci",
-            "commands": commands,
-            "runtime_status": "stopped",
-        }
-    try:
-        results = []
-        for command in commands:
-            # ifdown 对不存在的接口是幂等失败；UCI set/commit 失败则必须中止，
-            # 否则会把“未禁用自启动”误报成成功停止。
-            results.append(run_command(command, allow_failure=command[0] == ifdown_command()))
-    except Exception:
-        try:
-            run_command([uci_command(), "revert", "network"], allow_failure=True)
-        except Exception:
-            pass
-        raise
-    return {
-        "changed": True,
-        "service_backend": "openwrt-uci",
-        "commands": results,
-        "runtime_status": "stopped",
-    }
+        return {**response, "dry_run": True, "commands": commands}
+    with protect_network_file(OPENWRT_NETWORK_CONFIG):
+        return {**response, "commands": run_openwrt_gre_commands(commands)}
 
 
 def delete_openwrt_gre_config_file(interface_name: str | None, config_dir: str | None = None, dry_run: bool = False) -> dict[str, Any]:
-    """删除 OpenWrt GRE UCI 配置和 Link42 JSON 配置。"""
+    """同时删除 OpenWrt GRE UCI 配置和 Link42 JSON 配置。"""
 
     cleaned = str(interface_name or "").strip()
     if not cleaned:
         return {"interface_name": None, "config_path": None, "deleted": False}
+    path = gre_config_path(cleaned, config_dir)
     commands = openwrt_delete_gre_config_commands(cleaned)
-    commands.append([uci_command(), "commit", "network"])
+    if commands:
+        commands.append([uci_command(), "commit", "network"])
     if dry_run:
         config = delete_gre_config_file(cleaned, config_dir, dry_run=True)
-        return {
-            "interface_name": cleaned,
-            "service_backend": "openwrt-uci",
-            "commands": commands,
-            "config_path": config["config_path"],
-            "deleted": config["deleted"],
-            "dry_run": True,
-        }
-    path = gre_config_path(cleaned, config_dir)
-    old_content = read_gre_config_snapshot(path)
-    network_snapshot = None
-    network_mode = None
-    if OPENWRT_NETWORK_CONFIG.exists():
-        if OPENWRT_NETWORK_CONFIG.is_symlink() or OPENWRT_NETWORK_CONFIG.stat().st_size > OPENWRT_NETWORK_CONFIG_MAX_BYTES:
-            raise ValueError("OpenWrt network config is invalid")
-        network_snapshot = read_existing_bytes(OPENWRT_NETWORK_CONFIG)
-        network_mode = stat.S_IMODE(OPENWRT_NETWORK_CONFIG.stat().st_mode)
-    # 先保存并移除本地快照，再提交 UCI：本地 unlink 失败时不能已经
-    # 清空网络配置。若 UCI 失败则同时恢复两份配置。
-    config = delete_gre_config_file(cleaned, config_dir, dry_run=False)
-    try:
-        results = run_openwrt_gre_commands(commands)
-    except Exception:
-        restore_gre_config(path, old_content)
-        if network_snapshot is not None:
-            try:
-                atomic_write_bytes(OPENWRT_NETWORK_CONFIG, network_snapshot, mode=network_mode or 0o644)
-                if network_mode is not None:
-                    OPENWRT_NETWORK_CONFIG.chmod(network_mode)
-            except (OSError, ValueError) as restore_error:
-                raise RuntimeError("OpenWrt GRE delete failed and UCI config restore failed") from restore_error
-        raise
-    return {
-        "interface_name": cleaned,
-        "service_backend": "openwrt-uci",
-        "commands": results,
-        "config_path": config["config_path"],
-        "deleted": config["deleted"],
-    }
+        return {**config, "service_backend": "openwrt-uci", "commands": commands, "dry_run": True}
+    with protect_network_file(OPENWRT_NETWORK_CONFIG):
+        old_content = read_gre_config_snapshot(path)
+        # 本地文件移除失败时不应先清空网络配置。
+        config = delete_gre_config_file(cleaned, config_dir)
+        try:
+            results = run_openwrt_gre_commands(commands)
+        except Exception:
+            restore_gre_config(path, old_content)
+            raise
+    return {**config, "service_backend": "openwrt-uci", "commands": results}
 
 
 def gre_systemd_start_commands(config: dict[str, Any]) -> list[list[str]]:
@@ -834,6 +731,17 @@ def apply_gre_config(payload: dict[str, Any], config_dir: str | None = None, dry
     return {"changed": True, "config_path": str(path), "config": config, "dry_run": dry_run}
 
 
+def _run_gre_link_command(command: list[str]) -> dict[str, Any]:
+    """删除旧设备或禁用旧服务时只忽略已不存在的目标。"""
+
+    disabling = command[1:3] == ["disable", "--now"]
+    removing = command[1:3] == ["link", "del"]
+    result = run_command(command, allow_failure=disabling or removing)
+    if disabling or removing:
+        require_cleanup_success(result, service=disabling)
+    return result
+
+
 def start_gre_interface(
     payload: dict[str, Any],
     config_dir: str | None = None,
@@ -865,16 +773,9 @@ def start_gre_interface(
             write_gre_config(config, config_dir)
             unit_result = install_gre_systemd_unit(config_dir)
             for command in service_commands:
-                allow_failure = (
-                    command[:3] == [systemctl_command(), "disable", "--now"]
-                    or command[:3] == [ip_command(), "link", "del"]
-                )
-                commands.append(run_command(command, allow_failure=allow_failure))
+                commands.append(_run_gre_link_command(command))
         except Exception:
-            if old_content is None:
-                config_path.unlink(missing_ok=True)
-            else:
-                atomic_write_text(config_path, old_content)
+            restore_gre_config(config_path, old_content)
             raise
         previous_cleanup = delete_gre_config_file(config.get("previous_interface_name"), config_dir)
         return {
@@ -895,16 +796,19 @@ def start_gre_interface(
         }
     old_content = read_gre_config_snapshot(config_path)
     write_gre_config(config, config_dir)
+    created = False
     try:
         for command in gre_start_commands(config):
-            allow_failure = command[:3] == [ip_command(), "link", "del"]
-            commands.append(run_command(command, allow_failure=allow_failure))
+            commands.append(_run_gre_link_command(command))
+            if "tunnel" in command and "add" in command:
+                created = True
     except Exception:
         restore_gre_config(config_path, old_content)
-        try:
-            run_command([ip_command(), "link", "del", config["interface_name"]], allow_failure=True)
-        except Exception:
-            pass
+        if created:
+            try:
+                run_command([ip_command(), "link", "del", config["interface_name"]], allow_failure=True)
+            except Exception:
+                pass
         raise
     previous_cleanup = delete_gre_config_file(config.get("previous_interface_name"), config_dir)
     return {"changed": True, "commands": commands, "previous_config_cleanup": previous_cleanup, "runtime_status": "running"}
@@ -916,7 +820,12 @@ def start_gre_from_config(interface_name: str, config_dir: str | None = None, dr
     config = read_gre_config({"interface_name": interface_name}, config_dir)
     if not config.get("exists") or not isinstance(config.get("config"), dict):
         raise RuntimeError(f"GRE config not found: {interface_name}")
-    return start_gre_interface(config["config"], config_dir, dry_run=dry_run, use_service=False)
+    saved = config["config"]
+    if saved.get("interface_name") != interface_name:
+        raise ValueError("GRE config interface name does not match the requested interface")
+    # 兼容旧版持久化了单次清理指令的 JSON。
+    saved.pop("previous_interface_name", None)
+    return start_gre_interface(saved, config_dir, dry_run=dry_run, use_service=False)
 
 
 def gre_systemd_stop_commands(interface_name: str) -> list[list[str]]:
@@ -944,7 +853,7 @@ def stop_gre_interface(payload: dict[str, Any], dry_run: bool = False, use_servi
                 "commands": service_commands,
                 "runtime_status": "stopped",
             }
-        results = [run_command(command, allow_failure=True) for command in service_commands]
+        results = [_run_gre_link_command(command) for command in service_commands]
         return {
             "changed": any(result["returncode"] == 0 for result in results),
             "service_backend": "systemd",
@@ -954,50 +863,26 @@ def stop_gre_interface(payload: dict[str, Any], dry_run: bool = False, use_servi
     command = [ip_command(), "link", "del", interface_name]
     if dry_run:
         return {"changed": True, "dry_run": True, "commands": [command], "runtime_status": "stopped"}
-    result = run_command(command, allow_failure=True)
+    result = _run_gre_link_command(command)
     return {"changed": result["returncode"] == 0, "delete": result, "runtime_status": "stopped"}
 
 
 def delete_gre_config(payload: dict[str, Any], config_dir: str | None = None, dry_run: bool = False) -> dict[str, Any]:
     """停止 GRE 接口并删除 Link42 管理的配置文件。"""
 
-    if openwrt_gre_available():
-        interface_name = validate_interface_name(payload["interface_name"])
-        stop_result = stop_openwrt_gre_interface(interface_name, dry_run=dry_run)
-        current_config = delete_openwrt_gre_config_file(interface_name, config_dir, dry_run=dry_run)
-        previous_value = str(payload.get("previous_interface_name") or "").strip()
-        previous_interface_name = validate_interface_name(previous_value, "previous interface name") if previous_value else None
-        previous_stop = None
-        previous_config = None
-        if previous_interface_name and previous_interface_name != interface_name:
-            previous_stop = stop_openwrt_gre_interface(previous_interface_name, dry_run=dry_run)
-            previous_config = delete_openwrt_gre_config_file(previous_interface_name, config_dir, dry_run=dry_run)
-        return {
-            "changed": (
-                bool(stop_result.get("changed"))
-                or bool(current_config.get("deleted"))
-                or bool(previous_stop and previous_stop.get("changed"))
-                or bool(previous_config and previous_config.get("deleted"))
-            ),
-            "service_backend": "openwrt-uci",
-            "stop": stop_result,
-            "config_path": current_config["config_path"],
-            "deleted": current_config["deleted"],
-            "previous_stop": previous_stop,
-            "previous_config": previous_config,
-            "runtime_status": "stopped",
-        }
-    stop_result = stop_gre_interface(payload, dry_run=dry_run)
     interface_name = validate_interface_name(payload["interface_name"])
-    current_config = delete_gre_config_file(interface_name, config_dir, dry_run=dry_run)
     previous_value = str(payload.get("previous_interface_name") or "").strip()
-    previous_interface_name = validate_interface_name(previous_value, "previous interface name") if previous_value else None
-    previous_stop = None
-    previous_config = None
-    if previous_interface_name and previous_interface_name != interface_name:
-        previous_stop = stop_gre_interface({"interface_name": previous_interface_name}, dry_run=dry_run)
-        previous_config = delete_gre_config_file(previous_interface_name, config_dir, dry_run=dry_run)
+    previous = validate_interface_name(previous_value, "previous interface name") if previous_value else None
+    openwrt = openwrt_gre_available()
+    delete_config = delete_openwrt_gre_config_file if openwrt else delete_gre_config_file
+    stop_result = stop_gre_interface(payload, dry_run=dry_run)
+    previous_stop = previous_config = None
+    if previous and previous != interface_name:
+        previous_stop = stop_gre_interface({"interface_name": previous}, dry_run=dry_run)
+        previous_config = delete_config(previous, config_dir, dry_run=dry_run)
+    current_config = delete_config(interface_name, config_dir, dry_run=dry_run)
     return {
+        **({"service_backend": "openwrt-uci"} if openwrt else {}),
         "changed": (
             bool(stop_result.get("changed"))
             or bool(current_config.get("deleted"))
@@ -1043,18 +928,20 @@ def gre_status(payload: dict[str, Any]) -> dict[str, Any]:
         outer_ip_version = gre_outer_ip_version(payload)
         device_name = openwrt_gre_device_name(interface_name, outer_ip_version)
         result = run_command([ip_command(), "link", "show", "dev", device_name], allow_failure=True)
-        running = bool(status_payload.get("up")) or (
+        running = (isinstance(status_payload, dict) and bool(status_payload.get("up"))) or (
             result["returncode"] == 0 and gre_link_stdout_is_running(str(result.get("stdout") or ""))
         )
+        known = result["returncode"] == 0 or interface_is_absent(result)
         return {
-            "runtime_status": "running" if running else "stopped",
+            "runtime_status": "running" if running else ("stopped" if known else "unknown"),
             "service_backend": "openwrt-uci",
             "ifstatus": ifstatus,
             "link": result,
         }
     result = run_command([ip_command(), "link", "show", "dev", interface_name], allow_failure=True)
     running = result["returncode"] == 0 and gre_link_stdout_is_running(str(result.get("stdout") or ""))
+    known = result["returncode"] == 0 or interface_is_absent(result)
     return {
-        "runtime_status": "running" if running else "stopped",
+        "runtime_status": "running" if running else ("stopped" if known else "unknown"),
         "link": result,
     }

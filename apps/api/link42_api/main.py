@@ -2,13 +2,12 @@ from __future__ import annotations
 
 import json
 from collections import defaultdict, deque
-from contextlib import contextmanager
-from datetime import datetime, timedelta, timezone
+from contextlib import asynccontextmanager, contextmanager
+from datetime import datetime, timedelta
 import hashlib
 import fcntl
 import ipaddress
 import logging
-import math
 import os
 import re
 from pathlib import Path
@@ -42,11 +41,13 @@ from link42_common.connection_types import (
     TASK_REQUIREMENTS,
     WIREGUARD_TASKS,
 )
-from sqlalchemy import String, delete, func, or_, select, update
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session, selectinload
+from sqlalchemy.orm import Session, load_only, selectinload
 
+from link42_common.agent_protocol import validate_agent_result_json
+from link42_common.diagnostics import scrub_text_for_log, summarize_task_payload, summarize_task_result
 from link42_common.security import (
     generate_token,
     hash_password,
@@ -55,30 +56,119 @@ from link42_common.security import (
     verify_password,
     verify_token,
 )
+from link42_common.time import utc_now
 from link42_common.version import AGENT_VERSION, CONTROLLER_VERSION
 
 from . import models, schemas
-from .task_identity import config_identity, task_targets
+from .import_candidates import (
+    existing_interface_names,
+    imported_extras,
+    mark_import_candidate_available_for_interface,
+    merge_import_scan,
+    normalize_import_candidate_parsed,
+)
+from .connection_state import gre_connection_status, set_extra_value
+from .interface_lifecycle import (
+    active_interface_name,
+    ensure_unique_interface_name,
+    record_rename,
+    require_node_cleanup_finished,
+    require_not_stopping,
+)
+from .task_identity import config_identity
+from .task_queue import cancel_pending_config_tasks, claim_ready_tasks, enqueue_config_task, find_config_task
+from .task_lifecycle import (
+    apply_task_outcome,
+    expire_overdue_pending_agent_tasks,
+    expire_stale_running_agent_tasks,
+    fail_active_task,
+    is_task_ready_for_poll as is_task_ready_for_poll,
+    normalize_agent_task_report,
+    update_change_plan_task_status as update_change_plan_task_status,
+)
 from .config import settings
 from .connection_drivers import connection_driver_for_interface
 from .database import (
+    SessionLocal,
+    ensure_sqlite_transaction,
     get_db,
     init_db,
     protect_sensitive_database_values,
-    protect_sqlite_sensitive_values,
     sqlite_database_path,
+    transaction_savepoint,
 )
 from .http_security import RequestBodyLimitMiddleware
+from .port_inventory import (
+    create_port_inventory_entry as create_port_inventory_entry,
+    delete_port_inventory_entry as delete_port_inventory_entry,
+    get_port_inventory as get_port_inventory,
+    router as port_inventory_router,
+    update_port_inventory_entry as update_port_inventory_entry,
+    update_port_inventory_range as update_port_inventory_range,
+)
+from .write_conflicts import commit_unique_or_conflict, flush_unique_or_conflict
+from .system_settings import get_setting, set_setting
+from .web_sessions import (
+    SETTING_ADMIN_SESSION_HASH,
+    SETTING_ADMIN_SESSION_ISSUED_AT,
+    SETTING_ADMIN_SESSION_LAST_USED_AT,
+    WEB_CSRF_HEADER,
+    WEB_SESSION_COOKIE,
+    bearer_token_from_request,
+    clear_web_session,
+    end_web_session,
+    request_uses_cookie_session,
+    require_web_session,
+    web_session_token_from_request as web_session_token_from_request,
+)
+from .looking_glass_queries import find_reusable_query, refresh_looking_glass_query_from_task, set_query_headers
+from .monitoring import (
+    LINK_MONITOR_SAMPLE_LIMIT,
+    MonitorSummaries,
+    claim_due_monitors,
+    configure_monitor,
+    connection_endpoint_monitor,
+    delete_link_monitors_where,
+    interface_monitor,
+    load_monitor_summaries,
+    monitor_read,
+    monitor_read_basic,
+    parse_monitor_window,
+    recent_samples,
+    record_monitor_results,
+    summarize_monitor as summarize_monitor,
+    summarize_samples,
+)
 from .node_plugins import NODE_PLUGINS, get_node_plugin
 from .node_plugins.base import NodePluginContext
-from .secret_store import load_master_key
+from .secret_store import encrypt_text, load_master_key
+from .storage_migration import STORAGE_REVISION, STORAGE_SETTING, sqlite_storage_is_current
+from .wireguard_middleware import (
+    apply_middleware_to_peers,
+    apply_udp2raw_to_peers as apply_udp2raw_to_peers,
+    managed_endpoint,
+    managed_link_middleware,
+    managed_link_view,
+    middleware_instance_name as middleware_instance_name,
+    middleware_task_payloads,
+    mimic_endpoint_payloads,
+    normalize_middleware_config,
+    normalize_mimic_config as normalize_mimic_config,
+    normalize_udp2raw_config as normalize_udp2raw_config,
+    oriented_middleware,
+    require_mimic_ip as require_mimic_ip,
+    require_udp2raw_ip as require_udp2raw_ip,
+    reverse_middleware,
+    store_link_settings,
+    udp2raw_endpoint_payloads,
+    udp2raw_instance_name as udp2raw_instance_name,
+    validate_udp2raw_port_conflicts,
+)
+from .wireguard_plans import require_individual_config, require_single_peer_import, validate_deployment_snapshot
 from .wireguard_service import (
-    build_apply_plan,
-    build_apply_payload_from_config,
-    build_diff,
-    build_interface_rename_diff,
+    CLEARED_SECRET_REF,
     count_enabled_peers,
-    render_interface_config,
+    deployment_preview,
     split_endpoint,
 )
 
@@ -91,26 +181,6 @@ def json_object(value: Any) -> dict[str, Any]:
     """将旧库/外部 JSON 字段安全规整为对象。"""
 
     return value if isinstance(value, dict) else {}
-
-
-def commit_unique_or_conflict(db: Session, detail: str) -> None:
-    """把数据库唯一约束竞态转换成稳定的业务冲突响应。"""
-
-    try:
-        db.commit()
-    except IntegrityError as exc:
-        db.rollback()
-        raise HTTPException(status_code=409, detail=detail) from exc
-
-
-def flush_unique_or_conflict(db: Session, detail: str) -> None:
-    """把 flush 阶段的唯一约束竞态转换成稳定冲突响应。"""
-
-    try:
-        db.flush()
-    except IntegrityError as exc:
-        db.rollback()
-        raise HTTPException(status_code=409, detail=detail) from exc
 
 
 def configure_logging(level_name: str) -> None:
@@ -133,15 +203,6 @@ def configure_logging(level_name: str) -> None:
     root_logger.propagate = False
 
 
-def scrub_text_for_log(value: object, limit: int = 500) -> str:
-    """清洗日志文本，避免常见密钥字段直接出现在日志中。"""
-
-    text = str(value)
-    for key in ["private_key", "preshared_key", "password", "token", "agent_token"]:
-        text = re.sub(rf"({key}[\"']?\s*[=:]\s*[\"']?)[^,\s\"']+", r"\1***", text, flags=re.IGNORECASE)
-    return text[:limit]
-
-
 def validate_wireguard_ipv6_mtu(mtu: int | None, *tunnel_ip_groups: list[str]) -> None:
     """拒绝会让 Linux 注销接口 IPv6 能力的过小 WireGuard MTU。"""
 
@@ -150,35 +211,6 @@ def validate_wireguard_ipv6_mtu(mtu: int | None, *tunnel_ip_groups: list[str]) -
     for tunnel_ips in tunnel_ip_groups:
         if any(ipaddress.ip_interface(value).version == 6 for value in tunnel_ips):
             raise HTTPException(status_code=400, detail="IPv6 WireGuard MTU must be at least 1280")
-
-
-def summarize_task_payload(payload: dict | None) -> dict[str, object]:
-    """生成可安全写入日志的任务 payload 摘要。"""
-
-    # 历史数据库可能包含合法 JSON 但根类型不是对象；日志路径也不能因此
-    # 触发 TypeError，进而掩盖真正的任务状态。
-    if not isinstance(payload, dict):
-        return {}
-    safe_keys = [
-        "node_id",
-        "interface_id",
-        "interface_name",
-        "plugin",
-        "mode",
-        "instance",
-        "depends_on_task_id",
-        "range_start",
-        "range_end",
-        "ip",
-        "asn",
-        "target",
-        "protocol_name",
-        "count",
-        "max_hops",
-        "command_timeout_seconds",
-        "output_limit_bytes",
-    ]
-    return {key: payload[key] for key in safe_keys if key in payload}
 
 
 def summarize_agent_task(task: models.AgentTask) -> dict[str, object]:
@@ -193,26 +225,20 @@ def summarize_agent_task(task: models.AgentTask) -> dict[str, object]:
     }
 
 
-def summarize_task_result(result: dict | None) -> dict[str, object]:
-    """生成 Agent 任务结果摘要，避免输出配置正文。"""
-
-    result = result or {}
-    summary: dict[str, object] = {"keys": sorted(result.keys())}
-    for key in ["error", "message", "runtime_status"]:
-        if key in result:
-            summary[key] = scrub_text_for_log(result[key])
-    for key in ["changed", "applied", "valid", "restored", "reboot_required"]:
-        if key in result:
-            summary[key] = result[key]
-    return summary
-
-
 configure_logging(settings.log_level)
 logging.getLogger("uvicorn.access").disabled = True
 
 
+@asynccontextmanager
+async def controller_lifespan(_app: FastAPI):
+    """在接受请求前完成数据库与凭据初始化。"""
+
+    on_startup()
+    yield
+
+
 # FastAPI 应用实例，所有 API 路由都挂载在这里。
-app = FastAPI(title="Link42 API", version=CONTROLLER_VERSION)
+app = FastAPI(title="Link42 API", version=CONTROLLER_VERSION, lifespan=controller_lifespan)
 app.add_middleware(RequestBodyLimitMiddleware)
 cors_origins = [item.strip() for item in settings.cors_allowed_origins.split(",") if item.strip()]
 app.add_middleware(
@@ -259,7 +285,7 @@ async def looking_glass_validation_error_handler(request: Request, exc: RequestV
             "Looking Glass API 请求参数无效 method=%s path=%s errors=%s",
             request.method,
             request.url.path,
-            scrub_text_for_log(exc.errors(), limit=300),
+            scrub_text_for_log([(item.get("loc"), item.get("type")) for item in exc.errors()], limit=300),
         )
         return JSONResponse(
             status_code=400,
@@ -274,9 +300,6 @@ DEFAULT_ADMIN_USERNAME = "pmman"
 ADMIN_USERNAME = DEFAULT_ADMIN_USERNAME
 SETTING_ADMIN_USERNAME = "admin_username"
 SETTING_ADMIN_PASSWORD_HASH = "admin_password_hash"
-SETTING_ADMIN_SESSION_HASH = "admin_session_hash"
-SETTING_ADMIN_SESSION_ISSUED_AT = "admin_session_issued_at"
-SETTING_ADMIN_SESSION_LAST_USED_AT = "admin_session_last_used_at"
 SETTING_ADMIN_INITIAL_PASSWORD_PENDING = "admin_initial_password_pending"
 SETTING_CONTROLLER_URL = "controller_url"
 SETTING_SITE_TITLE = "site_title"
@@ -285,26 +308,19 @@ SETTING_CONTROLLER_VERSION = "controller_version"
 DEFAULT_SITE_TITLE = "Link42"
 DEFAULT_SITE_LOGO_URL = "/logo.png"
 BRANDING_LOGO_MAX_BYTES = 3 * 1024 * 1024
-MONITOR_SUMMARY_WINDOW = timedelta(hours=1)
-AGENT_TASK_RUNNING_TIMEOUT = timedelta(hours=2)
 AGENT_TASK_POLL_BATCH_SIZE = 5
 AGENT_TASK_POLL_SCAN_LIMIT = 50
 LOOKING_GLASS_API_PREFIX = "/third-party-api/looking-glass/v1"
 LOOKING_GLASS_NODE_READ_SCOPE = "looking_glass.nodes.read"
 LOOKING_GLASS_BIRD_ROUTE_SCOPE = "looking_glass.bird.route"
 LOOKING_GLASS_QUERY_QUEUE_LIMIT = 20
-MAX_AGENT_TASK_DEPENDENCY_DEPTH = 64
-MAX_AGENT_TASK_PAYLOAD_BYTES = 2 * 1024 * 1024
 LOOKING_GLASS_QUEUE_TIMEOUT = timedelta(seconds=30)
 LOOKING_GLASS_COMMAND_TIMEOUT_SECONDS = 15
 LOOKING_GLASS_TOTAL_DEADLINE = timedelta(seconds=60)
 LOOKING_GLASS_RESULT_RETENTION = timedelta(minutes=10)
 LOOKING_GLASS_CACHE_WINDOW = timedelta(seconds=5)
 LOOKING_GLASS_OUTPUT_LIMIT_BYTES = 256 * 1024
-LINK_MONITOR_SAMPLE_LIMIT = 20_000
 AGENT_RELEASE_MANIFEST_MAX_BYTES = 2 * 1024 * 1024
-WEB_SESSION_COOKIE = "link42_session"
-WEB_CSRF_HEADER = "x-link42-csrf"
 LOGIN_FAILURE_LIMIT = 5
 LOGIN_FAILURE_WINDOW_SECONDS = 5 * 60
 LOGIN_FAILURES: dict[tuple[str, str], deque[float]] = defaultdict(deque)
@@ -446,29 +462,36 @@ def mount_web_panel() -> None:
         return FileResponse(index_file)
 
 
-def get_setting(db: Session, key: str) -> str | None:
-    """读取系统设置值。"""
+def publish_initial_credentials(password: str) -> Path:
+    """仅在临时文件完整落盘后公开首次登录信息。"""
 
-    setting = db.get(models.SystemSetting, key)
-    return setting.value if setting else None
-
-
-def set_setting(db: Session, key: str, value: str) -> None:
-    """写入系统设置值。"""
-
-    setting = db.get(models.SystemSetting, key)
-    if setting:
-        setting.value = value
-    else:
-        db.add(models.SystemSetting(key=key, value=value))
+    password_path = Path(settings.config_dir) / "initial-admin-password"
+    reject_symlink_components(password_path.parent)
+    if password_path.is_symlink():
+        raise RuntimeError("initial admin password path must not be a symbolic link")
+    password_path.parent.mkdir(parents=True, exist_ok=True)
+    reject_symlink_components(password_path.parent)
+    temporary_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            dir=password_path.parent, prefix=f".{password_path.name}.", delete=False,
+        ) as output:
+            temporary_path = Path(output.name)
+            os.fchmod(output.fileno(), 0o600)
+            output.write(f"username={DEFAULT_ADMIN_USERNAME}\npassword={password}\n".encode("utf-8"))
+            output.flush()
+            os.fsync(output.fileno())
+        temporary_path.replace(password_path)
+    finally:
+        if temporary_path is not None:
+            temporary_path.unlink(missing_ok=True)
+    return password_path
 
 
 def ensure_admin_credentials() -> None:
-    """首次启动时生成管理员密码，并写入权限受限的引导文件。"""
+    """首次启动时初始化管理员。凭据文件发布失败必须回滚，重启后才可重试。"""
 
-    db = next(get_db())
-    password: str | None = None
-    try:
+    with SessionLocal() as db:
         if get_setting(db, SETTING_ADMIN_PASSWORD_HASH):
             if not get_setting(db, SETTING_ADMIN_USERNAME):
                 set_setting(db, SETTING_ADMIN_USERNAME, DEFAULT_ADMIN_USERNAME)
@@ -478,41 +501,20 @@ def ensure_admin_credentials() -> None:
         # 多 worker 同时启动时，只有成功插入密码行的 worker 能发布引导文件；
         # 其它 worker 看到主键冲突后直接读取已提交凭据，避免文件与数据库不匹配。
         try:
-            with db.begin_nested():
+            with transaction_savepoint(db):
                 db.add(models.SystemSetting(key=SETTING_ADMIN_PASSWORD_HASH, value=hash_password(password)))
                 db.flush()
         except IntegrityError:
             db.expire_all()
-            password = None
             return
         set_setting(db, SETTING_ADMIN_USERNAME, DEFAULT_ADMIN_USERNAME)
         set_setting(db, SETTING_ADMIN_INITIAL_PASSWORD_PENDING, "1")
         set_setting(db, SETTING_CONTROLLER_URL, get_setting(db, SETTING_CONTROLLER_URL) or "")
         set_setting(db, SETTING_SITE_TITLE, get_setting(db, SETTING_SITE_TITLE) or DEFAULT_SITE_TITLE)
         set_setting(db, SETTING_SITE_LOGO_URL, get_setting(db, SETTING_SITE_LOGO_URL) or DEFAULT_SITE_LOGO_URL)
+        db.flush()
+        password_path = publish_initial_credentials(password)
         db.commit()
-    finally:
-        db.close()
-    if password is None:
-        return
-    password_path = Path(settings.config_dir) / "initial-admin-password"
-    reject_symlink_components(password_path.parent)
-    if password_path.is_symlink():
-        raise RuntimeError("initial admin password path must not be a symbolic link")
-    password_path.parent.mkdir(parents=True, exist_ok=True)
-    reject_symlink_components(password_path.parent)
-    temporary_path = password_path.with_name(f".{password_path.name}.{os.getpid()}.tmp")
-    descriptor = os.open(temporary_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    try:
-        with os.fdopen(descriptor, "wb") as output:
-            output.write(f"username={DEFAULT_ADMIN_USERNAME}\npassword={password}\n".encode("utf-8"))
-            output.flush()
-            os.fsync(output.fileno())
-        temporary_path.replace(password_path)
-    except Exception:
-        temporary_path.unlink(missing_ok=True)
-        raise
-    password_path.chmod(0o600)
     logger.warning(
         "Link42 初始登录信息已写入受限文件 username=%s path=%s",
         DEFAULT_ADMIN_USERNAME,
@@ -531,7 +533,7 @@ def remove_initial_password_file() -> None:
 def controller_version_in_database() -> str | None:
     """读取数据库中记录的上次主控版本；旧库可能没有该设置。"""
 
-    db = next(get_db())
+    db = SessionLocal()
     try:
         return get_setting(db, SETTING_CONTROLLER_VERSION)
     except Exception:
@@ -540,12 +542,14 @@ def controller_version_in_database() -> str | None:
         db.close()
 
 
-def record_controller_version() -> None:
+def record_controller_version(*, record_storage: bool = False) -> None:
     """记录当前主控版本，用于下次启动判断是否发生升级。"""
 
-    db = next(get_db())
+    db = SessionLocal()
     try:
         set_setting(db, SETTING_CONTROLLER_VERSION, CONTROLLER_VERSION)
+        if record_storage:
+            set_setting(db, STORAGE_SETTING, encrypt_text(STORAGE_REVISION))
         db.commit()
     finally:
         db.close()
@@ -569,26 +573,6 @@ def admin_username(db: Session) -> str:
     return get_setting(db, SETTING_ADMIN_USERNAME) or DEFAULT_ADMIN_USERNAME
 
 
-def bearer_token_from_request(request: Request) -> str | None:
-    """从 Authorization header 中提取 Bearer token。"""
-
-    authorization = request.headers.get("authorization", "")
-    scheme, _, token = authorization.partition(" ")
-    if scheme.lower() != "bearer" or not token.strip():
-        return None
-    return token.strip()
-
-
-def web_session_token_from_request(request: Request) -> tuple[str | None, str | None]:
-    """优先读取 Bearer 会话，并兼容浏览器使用的 HttpOnly Cookie。"""
-
-    bearer = bearer_token_from_request(request)
-    if bearer:
-        return bearer, "bearer"
-    cookie = request.cookies.get(WEB_SESSION_COOKIE, "").strip()
-    return (cookie, "cookie") if cookie else (None, None)
-
-
 def is_api_auth_exempt(path: str) -> bool:
     """API 鉴权白名单：健康检查、登录和 Agent 自身 token 接口。"""
 
@@ -608,47 +592,6 @@ def is_api_auth_exempt(path: str) -> bool:
         or path.startswith("/api/agent/releases/")
         or path.startswith("/api/agent/plugins/udp2raw/assets/")
     )
-
-
-def require_web_session(request: Request, db: Session) -> None:
-    """校验 Web 管理端会话 token、空闲有效期和绝对有效期。"""
-
-    token, _source = web_session_token_from_request(request)
-    session_hash = get_setting(db, SETTING_ADMIN_SESSION_HASH)
-    if not token or not session_hash or not verify_token(token, session_hash):
-        raise HTTPException(status_code=401, detail="not authenticated")
-    now = time.time()
-    try:
-        issued_at = float(get_setting(db, SETTING_ADMIN_SESSION_ISSUED_AT) or now)
-        last_used_at = float(get_setting(db, SETTING_ADMIN_SESSION_LAST_USED_AT) or issued_at)
-    except ValueError:
-        issued_at = now
-        last_used_at = now
-    if (
-        now - issued_at > settings.web_session_absolute_seconds
-        or now - last_used_at > settings.web_session_idle_seconds
-    ):
-        clear_web_session(db)
-        db.commit()
-        raise HTTPException(status_code=401, detail="session expired")
-    if now - last_used_at >= 60 or not get_setting(db, SETTING_ADMIN_SESSION_ISSUED_AT):
-        set_setting(db, SETTING_ADMIN_SESSION_ISSUED_AT, str(issued_at))
-        set_setting(db, SETTING_ADMIN_SESSION_LAST_USED_AT, str(now))
-        db.commit()
-
-
-def clear_web_session(db: Session) -> None:
-    """清除服务端保存的单用户 Web 会话。"""
-
-    set_setting(db, SETTING_ADMIN_SESSION_HASH, "")
-    set_setting(db, SETTING_ADMIN_SESSION_ISSUED_AT, "")
-    set_setting(db, SETTING_ADMIN_SESSION_LAST_USED_AT, "")
-
-
-def request_uses_cookie_session(request: Request) -> bool:
-    """判断当前 Web 请求是否依赖 Cookie 而非显式 Bearer Token。"""
-
-    return not bearer_token_from_request(request) and bool(request.cookies.get(WEB_SESSION_COOKIE))
 
 
 def generate_integration_token() -> tuple[str, str, str]:
@@ -835,7 +778,7 @@ def require_looking_glass_api_key(
     if not token or not prefix:
         raise api_error(401, "invalid_api_key", "API Token 无效或已过期")
     api_key = db.scalar(select(models.IntegrationApiKey).where(models.IntegrationApiKey.token_prefix == prefix))
-    now = datetime.utcnow()
+    now = utc_now()
     if (
         api_key is None
         or not api_key.enabled
@@ -982,60 +925,11 @@ def looking_glass_query_read(query: models.LookingGlassQuery) -> schemas.Looking
     )
 
 
-def refresh_looking_glass_query_from_task(query: models.LookingGlassQuery, now: datetime | None = None) -> None:
-    """根据内部 AgentTask 状态刷新 Looking Glass 查询状态和结果。"""
+def authenticate_web_request(request: Request) -> None:
+    """在同一工作线程内创建、使用并释放同步数据库会话。"""
 
-    now = now or datetime.utcnow()
-    task = query.agent_task
-    if task is None:
-        if query.status in {"queued", "running"} and query.deadline_at and query.deadline_at <= now:
-            query.status = "failed"
-            query.error_code = "query_timeout"
-            query.error_message = "查询等待 Agent 执行超时"
-            query.finished_at = now
-        return
-    if task.status == "pending":
-        if task.deadline_at and task.deadline_at <= now:
-            task.status = "failed"
-            task.finished_at = now
-            task.result = {
-                "error_code": "query_timeout",
-                "error": "query queue timeout before agent polling",
-            }
-            query.status = "failed"
-            query.error_code = "query_timeout"
-            query.error_message = "查询等待 Agent 执行超时"
-            query.finished_at = now
-        else:
-            query.status = "queued"
-    elif task.status == "running":
-        query.status = "running"
-        query.started_at = query.started_at or task.started_at
-    elif task.status == "succeeded":
-        query.started_at = query.started_at or task.started_at
-        query.finished_at = query.finished_at or task.finished_at or now
-        task_result = task.result if isinstance(task.result, dict) else {}
-        query.result = task_result
-        if task_result.get("error_code"):
-            query.status = "failed"
-            query.error_code = str(task_result.get("error_code"))
-            query.error_message = str(task_result.get("error") or "查询执行失败")[:500]
-        else:
-            query.status = "succeeded"
-            query.error_code = None
-            query.error_message = None
-    elif task.status in {"failed", "cancelled"}:
-        result = task.result if isinstance(task.result, dict) else {}
-        query.status = "failed" if task.status == "failed" else "cancelled"
-        query.started_at = query.started_at or task.started_at
-        query.finished_at = query.finished_at or task.finished_at or now
-        query.error_code = str(result.get("error_code") or result.get("code") or task.status)
-        query.error_message = str(result.get("error") or result.get("message") or "查询执行失败")[:500]
-    if query.status in {"queued", "running"} and query.deadline_at and query.deadline_at <= now:
-        query.status = "failed"
-        query.error_code = "query_timeout"
-        query.error_message = "查询执行超时"
-        query.finished_at = now
+    with SessionLocal() as db:
+        require_web_session(request, db)
 
 
 @app.middleware("http")
@@ -1053,9 +947,8 @@ async def require_api_authentication(request: Request, call_next):
         ):
             response = JSONResponse(status_code=403, content={"detail": "CSRF validation failed"})
             return add_security_headers(request, response)
-        db = next(get_db())
         try:
-            require_web_session(request, db)
+            await run_in_threadpool(authenticate_web_request, request)
         except HTTPException as exc:
             logger.warning(
                 "Web API 鉴权失败 method=%s path=%s client=%s status=%s",
@@ -1066,8 +959,6 @@ async def require_api_authentication(request: Request, call_next):
             )
             response = JSONResponse(status_code=exc.status_code, content={"detail": exc.detail})
             return add_security_headers(request, response)
-        finally:
-            db.close()
     try:
         response = await call_next(request)
     except Exception:
@@ -1202,7 +1093,7 @@ def revoke_looking_glass_token(token_id: int, db: Session = Depends(get_db)) -> 
     if api_key is None:
         raise HTTPException(status_code=404, detail="token not found")
     api_key.enabled = False
-    api_key.revoked_at = datetime.utcnow()
+    api_key.revoked_at = utc_now()
     db.commit()
     db.refresh(api_key)
     logger.info("吊销 Looking Glass API Token id=%s prefix=%s", api_key.id, api_key.token_prefix)
@@ -1221,7 +1112,7 @@ def delete_looking_glass_token(token_id: int, db: Session = Depends(get_db)) -> 
         select(func.count(models.LookingGlassQuery.id)).where(models.LookingGlassQuery.api_key_id == token_id)
     )
     api_key.enabled = False
-    api_key.revoked_at = datetime.utcnow()
+    api_key.revoked_at = utc_now()
     db.flush()
     db.execute(delete(models.LookingGlassQuery).where(models.LookingGlassQuery.api_key_id == token_id))
     db.delete(api_key)
@@ -1249,7 +1140,7 @@ def list_looking_glass_nodes(
             cursor_id = max(0, int(cursor))
         except ValueError as exc:
             raise api_error(400, "invalid_request", "分页游标无效") from exc
-    now = datetime.utcnow()
+    now = utc_now()
     # `online` is derived from the heartbeat timestamp and cannot be expressed
     # reliably as a simple SQL predicate. Scan ordered batches until we have
     # enough matching rows; limiting before filtering would make a sparse
@@ -1322,7 +1213,7 @@ def create_looking_glass_query_task(
     node = db.get(models.Node, node_id)
     if node is None:
         raise api_error(404, "node_not_found", "节点不存在")
-    now = datetime.utcnow()
+    now = utc_now()
     if not is_node_online(node, now=now):
         raise api_error(409, "node_offline", "节点当前离线，无法执行查询")
     if required_capability not in set(node.agent_capabilities or []):
@@ -1339,20 +1230,7 @@ def create_looking_glass_query_task(
         .values(updated_at=models.Node.updated_at)
     )
     fingerprint = looking_glass_request_fingerprint(api_key.id, node_id, operation, fingerprint_value)
-    reusable_query = db.scalar(
-        select(models.LookingGlassQuery)
-        .where(
-            models.LookingGlassQuery.api_key_id == api_key.id,
-            models.LookingGlassQuery.node_id == node_id,
-            models.LookingGlassQuery.request_fingerprint == fingerprint,
-            or_(
-                models.LookingGlassQuery.status.in_(["queued", "running"]),
-                (models.LookingGlassQuery.status == "succeeded")
-                & (models.LookingGlassQuery.created_at >= now - LOOKING_GLASS_CACHE_WINDOW),
-            ),
-        )
-        .order_by(models.LookingGlassQuery.id.desc())
-    )
+    reusable_query = find_reusable_query(db, api_key.id, node_id, fingerprint, now, LOOKING_GLASS_CACHE_WINDOW)
     if reusable_query is not None:
         refresh_looking_glass_query_from_task(reusable_query, now=now)
         if reusable_query.status in {"queued", "running"} or (
@@ -1360,9 +1238,7 @@ def create_looking_glass_query_task(
             and reusable_query.created_at >= now - LOOKING_GLASS_CACHE_WINDOW
         ):
             db.commit()
-            response.status_code = 202
-            response.headers["Location"] = f"{LOOKING_GLASS_API_PREFIX}/queries/{reusable_query.public_id}"
-            response.headers["Retry-After"] = "1"
+            set_query_headers(response, LOOKING_GLASS_API_PREFIX, reusable_query.public_id)
             return looking_glass_query_read(reusable_query)
         db.flush()
     expire_overdue_pending_agent_tasks(db, node_id=node_id, now=now)
@@ -1405,40 +1281,23 @@ def create_looking_glass_query_task(
     try:
         # 查询记录的部分唯一索引负责跨进程仲裁相同请求；任务和查询必须在
         # 同一个 savepoint 中写入，避免唯一键冲突后留下孤儿 AgentTask。
-        with db.begin_nested():
+        with transaction_savepoint(db):
             db.add(task)
             db.flush()
             query_record.agent_task_id = task.id
             db.add(query_record)
             db.flush()
     except IntegrityError:
-        reusable_query = db.scalar(
-            select(models.LookingGlassQuery)
-            .where(
-                models.LookingGlassQuery.api_key_id == api_key.id,
-                models.LookingGlassQuery.node_id == node_id,
-                models.LookingGlassQuery.request_fingerprint == fingerprint,
-                or_(
-                    models.LookingGlassQuery.status.in_(["queued", "running"]),
-                    (models.LookingGlassQuery.status == "succeeded")
-                    & (models.LookingGlassQuery.created_at >= now - LOOKING_GLASS_CACHE_WINDOW),
-                ),
-            )
-            .order_by(models.LookingGlassQuery.id.desc())
-        )
+        reusable_query = find_reusable_query(db, api_key.id, node_id, fingerprint, now, LOOKING_GLASS_CACHE_WINDOW)
         if reusable_query is None:
             raise
         refresh_looking_glass_query_from_task(reusable_query, now=now)
         db.commit()
-        response.status_code = 202
-        response.headers["Location"] = f"{LOOKING_GLASS_API_PREFIX}/queries/{reusable_query.public_id}"
-        response.headers["Retry-After"] = "1"
+        set_query_headers(response, LOOKING_GLASS_API_PREFIX, reusable_query.public_id)
         return looking_glass_query_read(reusable_query)
     db.commit()
     db.refresh(query_record)
-    response.status_code = 202
-    response.headers["Location"] = f"{LOOKING_GLASS_API_PREFIX}/queries/{query_record.public_id}"
-    response.headers["Retry-After"] = "1"
+    set_query_headers(response, LOOKING_GLASS_API_PREFIX, query_record.public_id)
     logger.info(
         "创建 Looking Glass 查询 query_id=%s node_id=%s operation=%s request=%s",
         query_record.public_id,
@@ -1635,18 +1494,27 @@ def get_looking_glass_query(
     )
     if query_record is None:
         raise api_error(404, "query_not_found", "查询不存在")
-    now = datetime.utcnow()
+    now = utc_now()
     if query_record.expires_at and query_record.expires_at <= now:
         query_record.status = "expired"
         db.commit()
         raise api_error(410, "result_expired", "查询结果已过期")
+    task = query_record.agent_task
+    if task is not None and task.status in {"pending", "running"}:
+        deadline = task.deadline_at if task.status == "pending" else query_record.deadline_at
+        if deadline and deadline <= now:
+            if not fail_active_task(
+                db, task, now, {"error_code": "query_timeout", "error": "query execution deadline expired"},
+                expected_status=task.status,
+            ):
+                db.refresh(task)
+                db.refresh(query_record)
     refresh_looking_glass_query_from_task(query_record, now=now)
     db.commit()
     db.refresh(query_record)
     return looking_glass_query_read(query_record)
 
 
-@app.on_event("startup")
 def on_startup() -> None:
     """应用启动时初始化数据库。"""
     logger.info(
@@ -1659,28 +1527,28 @@ def on_startup() -> None:
     )
     sqlite_path = sqlite_database_path()
     database_existed = sqlite_path is None or sqlite_path.exists()
+    needs_migration = sqlite_path is not None and (not database_existed or not sqlite_storage_is_current(sqlite_path))
     previous_version = controller_version_in_database() if database_existed else None
     backup_path = None
     load_master_key()
-    if database_existed and previous_version != CONTROLLER_VERSION:
+    if database_existed and (previous_version != CONTROLLER_VERSION or needs_migration):
         from .database import backup_sqlite_database_for_upgrade
 
         backup_path = backup_sqlite_database_for_upgrade()
         if backup_path:
-            protected_backup_count = protect_sqlite_sensitive_values(backup_path)
             logger.info(
-                "升级前数据库备份完成 path=%s previous_version=%s current_version=%s protected=%s",
+                "升级前数据库备份完成 path=%s previous_version=%s current_version=%s",
                 backup_path,
                 previous_version,
                 CONTROLLER_VERSION,
-                protected_backup_count,
             )
     init_db()
-    protected_count = protect_sensitive_database_values()
-    if protected_count:
-        logger.warning("敏感数据库字段迁移完成 count=%s", protected_count)
+    if needs_migration or previous_version != CONTROLLER_VERSION:
+        protected_count = protect_sensitive_database_values()
+        if protected_count:
+            logger.warning("敏感数据库字段迁移完成 count=%s", protected_count)
     ensure_admin_credentials()
-    record_controller_version()
+    record_controller_version(record_storage=needs_migration)
     logger.info("Link42 主控启动完成 version=%s", CONTROLLER_VERSION)
 
 
@@ -1698,7 +1566,7 @@ def is_node_online(node: models.Node, now: datetime | None = None) -> bool:
 
     if node.status != "online" or node.last_seen_at is None:
         return False
-    current_time = now or datetime.utcnow()
+    current_time = now or utc_now()
     return current_time - node.last_seen_at <= timedelta(seconds=settings.agent_offline_after_seconds)
 
 
@@ -1713,7 +1581,7 @@ def refresh_node_runtime_status(node: models.Node, now: datetime | None = None) 
 def touch_node_heartbeat(node: models.Node, now: datetime | None = None) -> datetime:
     """统一更新 Agent 入口的在线状态和最近上报时间。"""
 
-    current_time = now or datetime.utcnow()
+    current_time = now or utc_now()
     node.status = "online"
     node.last_seen_at = current_time
     return current_time
@@ -1782,7 +1650,7 @@ def update_agent_metadata(
         platform = current_platform
         node.agent_platform = platform
     if node.agent_update_status in {None, "queued", "staged", "restarting", "healthy", "failed", "rolled_back"}:
-        if not previous_version or previous_version != agent_version or node.agent_update_status in {None, "healthy"}:
+        if (agent_version and previous_version != agent_version) or node.agent_update_status in {None, "healthy"}:
             node.agent_update_status = "ok"
             node.agent_last_error = None
     if agent_version and previous_version and previous_version != agent_version:
@@ -1827,377 +1695,6 @@ def require_task_supported(node: models.Node, task_type: str) -> None:
             node.agent_capabilities,
         )
         raise HTTPException(status_code=409, detail=f"agent does not support task: {task_type}")
-
-
-def expire_stale_running_agent_tasks(
-    db: Session,
-    node_id: int | None = None,
-    now: datetime | None = None,
-) -> int:
-    """回收 Agent 拉取后长时间未上报结果的 running 任务。"""
-
-    now = now or datetime.utcnow()
-    cutoff = now - AGENT_TASK_RUNNING_TIMEOUT
-    query = select(models.AgentTask).where(
-        models.AgentTask.status == "running",
-        models.AgentTask.started_at.is_not(None),
-        models.AgentTask.started_at < cutoff,
-    )
-    if node_id is not None:
-        query = query.where(models.AgentTask.node_id == node_id)
-    candidates = list(db.scalars(query.order_by(models.AgentTask.id)))
-    expired = 0
-    affected_plan_ids: set[int] = set()
-    for task in candidates:
-        updated = db.execute(
-            update(models.AgentTask)
-            .where(models.AgentTask.id == task.id, models.AgentTask.status == "running")
-            .values(status="failed", finished_at=now, result={
-                "error": f"agent task timed out after {int(AGENT_TASK_RUNNING_TIMEOUT.total_seconds())} seconds",
-                "timeout_seconds": int(AGENT_TASK_RUNNING_TIMEOUT.total_seconds()),
-            })
-            .execution_options(synchronize_session="fetch")
-        )
-        if updated.rowcount:
-            expired += int(updated.rowcount)
-            if task.change_plan_id is not None:
-                affected_plan_ids.add(task.change_plan_id)
-    for plan_id in affected_plan_ids:
-        plan = db.get(models.ChangePlan, plan_id)
-        if plan is not None:
-            update_change_plan_task_status(db, plan)
-    if expired:
-        logger.warning(
-            "回收超时 Agent 任务 node_id=%s count=%d",
-            node_id,
-            expired,
-        )
-    return expired
-
-
-def expire_overdue_pending_agent_tasks(
-    db: Session,
-    node_id: int | None = None,
-    now: datetime | None = None,
-) -> int:
-    """回收超过 deadline 仍未被 Agent 拉取的 pending 任务。"""
-
-    now = now or datetime.utcnow()
-    query = select(models.AgentTask).where(
-        models.AgentTask.status == "pending",
-        models.AgentTask.deadline_at.is_not(None),
-        models.AgentTask.deadline_at <= now,
-    )
-    if node_id is not None:
-        query = query.where(models.AgentTask.node_id == node_id)
-    tasks = list(db.scalars(query.order_by(models.AgentTask.id)))
-    expired_ids: list[int] = []
-    affected_plan_ids: set[int] = set()
-    for task in tasks:
-        updated = db.execute(
-            update(models.AgentTask)
-            .where(models.AgentTask.id == task.id, models.AgentTask.status == "pending", models.AgentTask.deadline_at <= now)
-            .values(status="failed", finished_at=now, result={
-                "error_code": "query_timeout" if task.queue == "query" else "task_timeout",
-                "error": "task deadline expired before agent polling",
-            })
-            .execution_options(synchronize_session="fetch")
-        )
-        if updated.rowcount == 1:
-            expired_ids.append(task.id)
-            if task.change_plan_id is not None:
-                affected_plan_ids.add(task.change_plan_id)
-    for plan_id in affected_plan_ids:
-        plan = db.get(models.ChangePlan, plan_id)
-        if plan is not None:
-            update_change_plan_task_status(db, plan)
-    if expired_ids:
-        logger.warning("回收过期待执行任务 node_id=%s count=%d task_ids=%s", node_id, len(expired_ids), expired_ids)
-    return len(expired_ids)
-
-
-def task_dependency_id(task: models.AgentTask) -> int | None:
-    """读取任务 payload 中的依赖任务 ID。"""
-
-    task_payload = task.payload if isinstance(task.payload, dict) else {}
-    raw_value = task_payload.get("depends_on_task_id")
-    if raw_value in (None, ""):
-        return None
-    try:
-        dependency_id = int(raw_value)
-    except (TypeError, ValueError):
-        return None
-    return dependency_id if dependency_id > 0 else None
-
-
-def is_task_ready_for_poll(db: Session, task: models.AgentTask, now: datetime) -> bool:
-    """判断 pending 任务的依赖是否已满足；依赖失败时同步标记失败。"""
-
-    def fail_dependency(result: dict[str, Any]) -> bool:
-        """持久化依赖失败，并立即同步部署计划聚合状态。"""
-
-        task.status = "failed"
-        task.finished_at = now
-        task.result = result
-        db.flush()
-        if task.change_plan_id is not None:
-            plan = db.get(models.ChangePlan, task.change_plan_id)
-            if plan is not None:
-                update_change_plan_task_status(db, plan)
-        return False
-
-    dependency_id = task_dependency_id(task)
-    if dependency_id is None:
-        return True
-    dependency = db.get(models.AgentTask, dependency_id)
-    if dependency is None:
-        result = {
-            "error": f"dependency task {dependency_id} was not found",
-            "dependency_task_id": dependency_id,
-        }
-        logger.warning("Agent 任务依赖不存在 task_id=%s dependency_task_id=%s", task.id, dependency_id)
-        return fail_dependency(result)
-    if dependency.node_id != task.node_id:
-        result = {
-            "error": f"dependency task {dependency_id} belongs to another node",
-            "dependency_task_id": dependency_id,
-        }
-        logger.warning("Agent 任务依赖跨节点 task_id=%s dependency_task_id=%s", task.id, dependency_id)
-        return fail_dependency(result)
-    # 依赖来自内部任务编排，但旧库或手工修复可能留下环。沿链检查有限深度，
-    # 发现环或异常深链立即失败，避免 Agent 永久看不到这些任务。
-    seen = {task.id}
-    cursor = dependency
-    for _ in range(MAX_AGENT_TASK_DEPENDENCY_DEPTH):
-        if cursor.id in seen:
-            result = {
-                "error": "agent task dependency cycle detected",
-                "dependency_task_id": dependency_id,
-            }
-            logger.warning("Agent 任务依赖形成环 task_id=%s dependency_task_id=%s", task.id, dependency_id)
-            return fail_dependency(result)
-        seen.add(cursor.id)
-        next_id = task_dependency_id(cursor)
-        if next_id is None:
-            break
-        cursor = db.get(models.AgentTask, next_id)
-        if cursor is None:
-            result = {
-                "error": f"dependency task {next_id} was not found",
-                "dependency_task_id": dependency_id,
-            }
-            logger.warning("Agent 任务依赖链断裂 task_id=%s dependency_task_id=%s", task.id, dependency_id)
-            return fail_dependency(result)
-        if cursor.node_id != task.node_id:
-            result = {
-                "error": f"dependency task {next_id} belongs to another node",
-                "dependency_task_id": dependency_id,
-            }
-            logger.warning("Agent 任务依赖链跨节点 task_id=%s dependency_task_id=%s", task.id, dependency_id)
-            return fail_dependency(result)
-    else:
-        result = {
-            "error": "agent task dependency chain is too deep",
-            "dependency_task_id": dependency_id,
-        }
-        logger.warning("Agent 任务依赖链过深 task_id=%s dependency_task_id=%s", task.id, dependency_id)
-        return fail_dependency(result)
-    # 停止任务只需等待前序部署结束；即使启动失败，也必须允许清理
-    # 可能已部分创建的设备。普通 apply/start/delete 仍要求依赖成功。
-    task_payload = task.payload if isinstance(task.payload, dict) else {}
-    continue_after_failure = (
-        task.type in {
-            WIREGUARD_TASKS.stop,
-            GRE_TASKS.stop,
-            "middleware.udp2raw.delete",
-            "middleware.mimic.delete",
-        }
-        and task_payload.get("continue_after_dependency_failure") is True
-    )
-    if dependency.status == "succeeded" or (
-        continue_after_failure and dependency.status in {"failed", "cancelled"}
-    ):
-        return True
-    if dependency.status in {"failed", "cancelled"}:
-        result = {
-            "error": f"dependency task {dependency_id} ended with status {dependency.status}",
-            "dependency_task_id": dependency_id,
-            "dependency_status": dependency.status,
-            "dependency_result": dependency.result,
-        }
-        logger.warning(
-            "Agent 任务依赖失败 task_id=%s dependency_task_id=%s dependency_status=%s",
-            task.id,
-            dependency_id,
-            dependency.status,
-        )
-        return fail_dependency(result)
-    return False
-
-
-def command_result_failed(result: object) -> bool:
-    """判断 Agent 返回的命令结果是否明确失败。"""
-
-    if not isinstance(result, dict) or "returncode" not in result:
-        return False
-    try:
-        return int(result["returncode"]) != 0
-    except (TypeError, ValueError):
-        return False
-
-
-def stop_task_result_failed(result: dict) -> bool:
-    """兼容旧 Agent：stop 任务里 wg-quick/ifdown 失败时不应被视为成功。"""
-
-    return command_result_failed(result.get("down")) or command_result_failed(result.get("stop"))
-
-
-def agent_task_error_summary(result: dict, _depth: int = 0) -> str | None:
-    """从 Agent 任务结果中提取适合展示给用户的失败摘要。"""
-
-    for key in ["error", "message", "stderr", "stdout"]:
-        value = str(result.get(key) or "").strip()
-        if value:
-            return value[:500]
-    if _depth >= 12:
-        return None
-    for value in result.values():
-        if isinstance(value, dict):
-            nested = agent_task_error_summary(value, _depth=_depth + 1)
-            if nested:
-                return nested
-    return None
-
-
-def validate_agent_result_json(value: Any, *, _depth: int = 0, _budget: list[int] | None = None) -> None:
-    """限制 Agent 结果 JSON 的深度和节点数，避免异常结果耗尽解析/序列化资源。"""
-
-    budget = _budget if _budget is not None else [10000]
-    budget[0] -= 1
-    if budget[0] < 0 or _depth > 16:
-        raise ValueError("agent task result is too deeply nested or too large")
-    if isinstance(value, dict):
-        if len(value) > 2000:
-            raise ValueError("agent task result object has too many fields")
-        for key, child in value.items():
-            if not isinstance(key, str) or len(key) > 256 or any(ord(char) < 0x20 or ord(char) == 0x7F for char in key):
-                raise ValueError("agent task result field name is invalid")
-            validate_agent_result_json(child, _depth=_depth + 1, _budget=budget)
-        return
-    if isinstance(value, list):
-        if len(value) > 2000:
-            raise ValueError("agent task result array has too many items")
-        for child in value:
-            validate_agent_result_json(child, _depth=_depth + 1, _budget=budget)
-        return
-    if isinstance(value, str):
-        if len(value.encode("utf-8")) > 1024 * 1024:
-            raise ValueError("agent task result string is too large")
-        return
-    if isinstance(value, int) and not isinstance(value, bool):
-        if len(str(abs(value))) > 128:
-            raise ValueError("agent task result integer is too large")
-        return
-    if isinstance(value, float) and not math.isfinite(value):
-        raise ValueError("agent task result contains a non-finite number")
-    if value is None or isinstance(value, (bool, int, float)):
-        return
-    raise ValueError("agent task result contains an unsupported value")
-
-
-def normalize_agent_task_report(
-    db: Session,
-    task: models.AgentTask,
-    status: str,
-    result: dict,
-) -> tuple[str, dict]:
-    """把旧 Agent 的部分宽松结果规整成真实业务状态。"""
-
-    if status != "succeeded":
-        return status, result
-    task_payload = task.payload if isinstance(task.payload, dict) else {}
-    interface_id = task_payload.get("interface_id")
-    interface = db.get(models.WireGuardInterface, interface_id) if interface_id else None
-    if interface is None:
-        return status, result
-    driver = connection_driver_for_interface(interface)
-    if task.type == driver.tasks.stop and stop_task_result_failed(result):
-        return (
-            "failed",
-            {
-                **result,
-                "error": "wireguard stop command failed",
-            },
-        )
-    return status, result
-
-
-def has_newer_interface_state_task(
-    db: Session,
-    interface_id: int,
-    task_id: int,
-    driver: Any,
-) -> bool:
-    """判断状态查询之后是否已有更新的接口状态任务。"""
-
-    return db.scalar(
-        select(models.AgentTask.id).where(
-            models.AgentTask.id > task_id,
-            models.AgentTask.payload["interface_id"].as_integer() == interface_id,
-            models.AgentTask.type.in_([driver.tasks.apply_config, driver.tasks.start, driver.tasks.stop]),
-            models.AgentTask.status != "cancelled",
-        ).limit(1)
-    ) is not None
-
-
-def has_newer_endpoint_state_task(
-    db: Session,
-    endpoint_id: int,
-    task_id: int,
-) -> bool:
-    """判断 GRE 状态查询之后是否已有更新的配置任务。"""
-
-    return db.scalar(
-        select(models.AgentTask.id).where(
-            models.AgentTask.id > task_id,
-            models.AgentTask.payload["connection_endpoint_id"].as_integer() == endpoint_id,
-            models.AgentTask.type.in_([GRE_TASKS.apply_config, GRE_TASKS.start, GRE_TASKS.stop]),
-            models.AgentTask.status != "cancelled",
-        ).limit(1)
-    ) is not None
-
-
-def should_clear_previous_interface_name(db: Session, task: models.AgentTask, result: dict) -> bool:
-    """确认旧接口清理链路成功后才清除 previous_interface_name 标记。"""
-
-    task_payload = task.payload if isinstance(task.payload, dict) else {}
-    previous_interface_name = str(task_payload.get("previous_interface_name") or "").strip()
-    if not previous_interface_name:
-        return True
-    dependency_id = task_dependency_id(task)
-    if dependency_id is not None:
-        dependency = db.get(models.AgentTask, dependency_id)
-        return dependency is not None and dependency.status == "succeeded"
-    rename_cleanup = result.get("rename_cleanup")
-    return isinstance(rename_cleanup, dict) and not rename_cleanup.get("dry_run")
-
-
-def update_change_plan_task_status(db: Session, plan: models.ChangePlan) -> None:
-    """根据计划下所有 Agent 任务聚合 Change Plan 状态。"""
-
-    tasks = list(
-        db.scalars(
-            select(models.AgentTask)
-            .where(models.AgentTask.change_plan_id == plan.id)
-            .order_by(models.AgentTask.id)
-        )
-    )
-    if any(task.status in {"failed", "cancelled"} for task in tasks):
-        plan.status = "failed"
-    elif tasks and all(task.status == "succeeded" for task in tasks):
-        plan.status = "succeeded"
-    elif plan.status != "failed":
-        plan.status = "confirmed"
 
 
 def agent_release_dir() -> Path:
@@ -2438,79 +1935,6 @@ def build_agent_upgrade_plan(
     )
 
 
-def normalize_udp2raw_config(payload: schemas.Udp2RawMiddlewareConfig | None) -> dict | None:
-    """清洗 udp2raw 插件配置，未启用时返回 None。"""
-
-    if payload is None or not payload.enabled:
-        return None
-    if payload.server_listen_port is None:
-        raise HTTPException(status_code=400, detail="udp2raw server listen port is required")
-    if payload.client_listen_port is None:
-        raise HTTPException(status_code=400, detail="udp2raw client listen port is required")
-    server_listen_host = require_udp2raw_ip(
-        payload.server_listen_host.strip() or "0.0.0.0",
-        "udp2raw server listen host",
-    )
-    server_connect_host = (
-        require_udp2raw_ip(payload.server_connect_host.strip(), "udp2raw server connect host")
-        if payload.server_connect_host
-        else None
-    )
-    server_forward_host = (
-        require_udp2raw_ip(payload.server_forward_host.strip(), "udp2raw server forward host")
-        if payload.server_forward_host
-        else None
-    )
-    client_listen_host = require_udp2raw_ip(
-        payload.client_listen_host.strip() or "127.0.0.1",
-        "udp2raw client listen host",
-    )
-    return {
-        "type": "udp2raw",
-        "enabled": True,
-        "server_side": payload.server_side,
-        "server_listen_host": server_listen_host,
-        "server_connect_host": server_connect_host,
-        "server_listen_port": payload.server_listen_port,
-        "server_forward_host": server_forward_host,
-        "server_forward_port": payload.server_forward_port,
-        "client_listen_host": client_listen_host,
-        "client_listen_port": payload.client_listen_port,
-        "raw_mode": payload.raw_mode,
-        "cipher_mode": payload.cipher_mode,
-        "auth_mode": payload.auth_mode,
-        "password": payload.password or generate_token("u2r"),
-        "auto_rule": payload.auto_rule,
-    }
-
-
-def require_udp2raw_ip(value: str, field_name: str) -> str:
-    """udp2raw 的 -r 目标必须是 IP 字面量，不能是域名。"""
-
-    try:
-        ipaddress.ip_address(value)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=f"{field_name} must be an IP address for udp2raw") from exc
-    return value
-
-
-def require_mimic_ip(value: str, field_name: str) -> str:
-    """mimic filter 使用 IP 字面量，IPv6 由 Agent 渲染为方括号格式。"""
-
-    try:
-        ipaddress.ip_address(value)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=f"{field_name} must be an IP address for mimic") from exc
-    return value
-
-
-def managed_link_middleware(interface: models.WireGuardInterface) -> dict | None:
-    """读取受管连接绑定的中间层配置。"""
-
-    middleware = json_object(interface.extras).get("middleware")
-    return middleware if isinstance(middleware, dict) and middleware.get("enabled") else None
-
-
 def require_udp2raw_supported(node: models.Node) -> None:
     """要求节点 Agent 支持 udp2raw 中间层。"""
 
@@ -2524,67 +1948,6 @@ def require_udp2raw_mode_supported(node: models.Node, raw_mode: str) -> None:
     require_udp2raw_supported(node)
     if raw_mode == "icmp" and "middleware.udp2raw.icmp" not in set(node.agent_capabilities or []):
         raise HTTPException(status_code=409, detail="agent does not support udp2raw ICMP mode")
-
-
-def normalize_mimic_config(payload: schemas.MimicMiddlewareConfig | None) -> dict | None:
-    """清洗 mimic 插件配置，未启用时返回 None。"""
-
-    if payload is None or not payload.enabled:
-        return None
-    if not payload.local_bind_interface:
-        raise HTTPException(status_code=400, detail="mimic local bind interface is required")
-    if not payload.peer_bind_interface:
-        raise HTTPException(status_code=400, detail="mimic peer bind interface is required")
-    return {
-        "type": "mimic",
-        "enabled": True,
-        "local_bind_interface": payload.local_bind_interface.strip(),
-        "peer_bind_interface": payload.peer_bind_interface.strip(),
-        "xdp_mode": payload.xdp_mode,
-        "link_type": payload.link_type,
-        "handshake_interval": payload.handshake_interval,
-        "keepalive_interval": payload.keepalive_interval,
-        "padding": payload.padding,
-    }
-
-
-def normalize_middleware_config(
-    udp2raw_payload: schemas.Udp2RawMiddlewareConfig | None,
-    mimic_payload: schemas.MimicMiddlewareConfig | None,
-) -> dict | None:
-    """统一清洗连接中间层配置；一次只能启用一种中间层。"""
-
-    udp2raw = normalize_udp2raw_config(udp2raw_payload)
-    mimic = normalize_mimic_config(mimic_payload)
-    if udp2raw and mimic:
-        raise HTTPException(status_code=400, detail="only one middleware can be enabled")
-    return udp2raw or mimic
-
-
-def validate_udp2raw_port_conflicts(
-    middleware: dict | None,
-    local_listen_port: int | None,
-    peer_listen_port: int | None,
-) -> None:
-    """校验 udp2raw 与同机 WireGuard 不会占用冲突的 UDP 端口。"""
-
-    if not middleware or middleware.get("type") != "udp2raw":
-        return
-    server_side = str(middleware.get("server_side") or "peer")
-    server_wireguard_port = local_listen_port if server_side == "local" else peer_listen_port
-    client_wireguard_port = peer_listen_port if server_side == "local" else local_listen_port
-    if server_wireguard_port is None:
-        raise HTTPException(status_code=400, detail="udp2raw server side requires WireGuard listen port")
-    if client_wireguard_port == middleware.get("client_listen_port"):
-        raise HTTPException(
-            status_code=400,
-            detail="udp2raw client listen port conflicts with WireGuard listen port on the same node",
-        )
-    if middleware.get("raw_mode") == "udp" and server_wireguard_port == middleware.get("server_listen_port"):
-        raise HTTPException(
-            status_code=400,
-            detail="udp2raw UDP server port conflicts with WireGuard listen port on the same node",
-        )
 
 
 def parse_kernel_major_minor(value: object) -> tuple[int, int]:
@@ -2633,288 +1996,14 @@ def require_mimic_install_supported(node: models.Node) -> None:
         raise HTTPException(status_code=409, detail="node does not support installing mimic")
 
 
-def apply_middleware_to_peers(
-    middleware: dict | None,
-    local_interface: models.WireGuardInterface,
-    peer_interface: models.WireGuardInterface,
-    local_peer: models.WireGuardPeer,
-    peer_peer: models.WireGuardPeer,
-    local_endpoint: str | None,
-    peer_endpoint: str | None,
-    local_endpoint_port: int | None = None,
-    peer_endpoint_port: int | None = None,
-) -> None:
-    """根据中间层类型更新 WireGuard Peer Endpoint。"""
+def _after(task_id: int | None, *, cleanup: bool = False) -> dict:
+    """普通部署要求依赖成功，清理任务还需处理前序操作部分失败的情况。"""
 
-    if middleware and middleware.get("type") == "udp2raw":
-        apply_udp2raw_to_peers(
-            middleware,
-            local_interface,
-            peer_interface,
-            local_peer,
-            peer_peer,
-            local_endpoint,
-            peer_endpoint,
-            local_endpoint_port,
-            peer_endpoint_port,
-        )
-        return
-    local_peer.endpoint_host = peer_endpoint
-    local_peer.endpoint_port = (peer_endpoint_port or peer_interface.listen_port) if peer_endpoint else None
-    peer_peer.endpoint_host = local_endpoint
-    peer_peer.endpoint_port = (local_endpoint_port or local_interface.listen_port) if local_endpoint else None
-
-
-def apply_udp2raw_to_peers(
-    middleware: dict | None,
-    local_interface: models.WireGuardInterface,
-    peer_interface: models.WireGuardInterface,
-    local_peer: models.WireGuardPeer,
-    peer_peer: models.WireGuardPeer,
-    local_endpoint: str | None,
-    peer_endpoint: str | None,
-    local_endpoint_port: int | None = None,
-    peer_endpoint_port: int | None = None,
-) -> None:
-    """根据单向 udp2raw 配置覆盖 WireGuard Peer Endpoint。"""
-
-    if not middleware:
-        local_peer.endpoint_host = peer_endpoint
-        local_peer.endpoint_port = (peer_endpoint_port or peer_interface.listen_port) if peer_endpoint else None
-        peer_peer.endpoint_host = local_endpoint
-        peer_peer.endpoint_port = (local_endpoint_port or local_interface.listen_port) if local_endpoint else None
-        return
-
-    server_side = middleware["server_side"]
-    if server_side == "peer":
-        if peer_interface.listen_port is None:
-            raise HTTPException(status_code=400, detail="udp2raw server side requires WireGuard listen port")
-        local_peer.endpoint_host = middleware["client_listen_host"]
-        local_peer.endpoint_port = middleware["client_listen_port"]
-        peer_peer.endpoint_host = None
-        peer_peer.endpoint_port = None
-    else:
-        if local_interface.listen_port is None:
-            raise HTTPException(status_code=400, detail="udp2raw server side requires WireGuard listen port")
-        local_peer.endpoint_host = None
-        local_peer.endpoint_port = None
-        peer_peer.endpoint_host = middleware["client_listen_host"]
-        peer_peer.endpoint_port = middleware["client_listen_port"]
-
-
-def udp2raw_instance_name(local_interface: models.WireGuardInterface, peer_interface: models.WireGuardInterface) -> str:
-    """根据双端接口 ID 生成稳定的 udp2raw 实例名。"""
-
-    return f"link42-{min(local_interface.id, peer_interface.id)}-{max(local_interface.id, peer_interface.id)}"
-
-
-def udp2raw_endpoint_payloads(
-    middleware: dict | None,
-    local_interface: models.WireGuardInterface,
-    peer_interface: models.WireGuardInterface,
-    local_endpoint: str | None,
-    peer_endpoint: str | None,
-) -> list[tuple[models.WireGuardInterface, str, dict]]:
-    """生成双方 udp2raw Agent payload；返回 interface、task_type、payload。"""
-
-    if not middleware:
-        return []
-    instance = udp2raw_instance_name(local_interface, peer_interface)
-    server_side = middleware["server_side"]
-    if server_side == "peer":
-        server_interface = peer_interface
-        client_interface = local_interface
-        server_public_host = peer_endpoint
-    else:
-        server_interface = local_interface
-        client_interface = peer_interface
-        server_public_host = local_endpoint
-    if server_interface.listen_port is None:
-        raise HTTPException(status_code=400, detail="udp2raw server side requires WireGuard listen port")
-    if not server_public_host and not middleware.get("server_connect_host"):
-        raise HTTPException(status_code=400, detail="udp2raw server endpoint address is required")
-    server_connect_host = require_udp2raw_ip(
-        middleware.get("server_connect_host") or server_public_host,
-        "udp2raw server connect host",
-    )
-    outer_ip_version = ipaddress.ip_address(server_connect_host).version
-    server_listen_host = require_udp2raw_ip(
-        middleware.get("server_listen_host") or ("::" if outer_ip_version == 6 else "0.0.0.0"),
-        "udp2raw server listen host",
-    )
-    listen_ip = ipaddress.ip_address(server_listen_host)
-    if listen_ip.is_unspecified:
-        server_listen_host = server_connect_host if middleware.get("raw_mode") == "icmp" else (
-            "::" if outer_ip_version == 6 else "0.0.0.0"
-        )
-    elif listen_ip.version != outer_ip_version:
-        raise HTTPException(status_code=400, detail="udp2raw server listen address must match outer IP version")
-    server_forward_host = require_udp2raw_ip(
-        middleware.get("server_forward_host") or "127.0.0.1",
-        "udp2raw server forward host",
-    )
-    server_forward_port = middleware.get("server_forward_port") or server_interface.listen_port
-
-    common = {
-        "plugin": "udp2raw",
-        "instance": instance,
-        "raw_mode": middleware["raw_mode"],
-        "cipher_mode": middleware["cipher_mode"],
-        "auth_mode": middleware.get("auth_mode") or "md5",
-        "password": middleware["password"],
-        "auto_rule": middleware["auto_rule"],
-    }
-    server_payload = {
-        **common,
-        "mode": "server",
-        "listen_host": server_listen_host,
-        "listen_port": middleware["server_listen_port"],
-        "remote_host": server_forward_host,
-        "remote_port": server_forward_port,
-    }
-    client_payload = {
-        **common,
-        "mode": "client",
-        "listen_host": middleware["client_listen_host"],
-        "listen_port": middleware["client_listen_port"],
-        "remote_host": server_connect_host,
-        "remote_port": middleware["server_listen_port"],
-    }
-    return [
-        (server_interface, "middleware.udp2raw.apply", server_payload),
-        (client_interface, "middleware.udp2raw.apply", client_payload),
-    ]
-
-
-def enqueue_udp2raw_tasks(
-    db: Session,
-    middleware: dict | None,
-    local_interface: models.WireGuardInterface,
-    peer_interface: models.WireGuardInterface,
-    local_endpoint: str | None,
-    peer_endpoint: str | None,
-) -> None:
-    """为启用 udp2raw 的受管连接下发安装和配置任务。"""
-
-    if not middleware:
-        return
-    for interface in [local_interface, peer_interface]:
-        node = db.get(models.Node, interface.node_id)
-        if node is not None:
-            require_udp2raw_mode_supported(node, str(middleware.get("raw_mode") or "faketcp"))
-        enqueue_interface_task_once(db, interface, "middleware.install", {"plugin": "udp2raw"})
-    for interface, task_type, payload in udp2raw_endpoint_payloads(
-        middleware,
-        local_interface,
-        peer_interface,
-        local_endpoint,
-        peer_endpoint,
-    ):
-        enqueue_interface_task_once(
-            db,
-            interface,
-            task_type,
-            payload,
-            update_pending_payload=True,
-            queue_after_running=True,
-        )
-
-
-def middleware_instance_name(local_interface: models.WireGuardInterface, peer_interface: models.WireGuardInterface) -> str:
-    """生成中间层实例名，当前复用 udp2raw 的双端稳定命名规则。"""
-
-    return udp2raw_instance_name(local_interface, peer_interface)
-
-
-def mimic_endpoint_payloads(
-    middleware: dict | None,
-    local_interface: models.WireGuardInterface,
-    peer_interface: models.WireGuardInterface,
-    local_endpoint: str | None,
-    peer_endpoint: str | None,
-    local_endpoint_port: int | None = None,
-    peer_endpoint_port: int | None = None,
-) -> list[tuple[models.WireGuardInterface, str, dict]]:
-    """生成双方 mimic Agent payload；mimic 透明处理真实 WireGuard Endpoint。"""
-
-    if not middleware or middleware.get("type") != "mimic":
-        return []
-    if not local_endpoint or not peer_endpoint:
-        raise HTTPException(status_code=400, detail="mimic requires endpoint address on both sides")
-    if local_interface.listen_port is None or peer_interface.listen_port is None:
-        raise HTTPException(status_code=400, detail="mimic requires WireGuard listen port on both sides")
-    instance = middleware_instance_name(local_interface, peer_interface)
-    common = {
-        "plugin": "mimic",
-        "instance": instance,
-        "xdp_mode": middleware["xdp_mode"],
-        "link_type": middleware["link_type"],
-        "handshake_interval": middleware.get("handshake_interval"),
-        "keepalive_interval": middleware.get("keepalive_interval"),
-        "padding": middleware.get("padding"),
-    }
-    peer_endpoint = require_mimic_ip(peer_endpoint, "mimic peer endpoint")
-    local_endpoint = require_mimic_ip(local_endpoint, "mimic local endpoint")
-    local_peer_port = peer_endpoint_port or peer_interface.listen_port
-    peer_peer_port = local_endpoint_port or local_interface.listen_port
-    return [
-        (
-            local_interface,
-            "middleware.mimic.apply",
-            {
-                **common,
-                "bind_interface": middleware["local_bind_interface"],
-                "local_host": local_endpoint,
-                "local_port": local_interface.listen_port,
-                "peer_host": peer_endpoint,
-                "peer_port": local_peer_port,
-                "filter_origin": "remote",
-            },
-        ),
-        (
-            peer_interface,
-            "middleware.mimic.apply",
-            {
-                **common,
-                "bind_interface": middleware["peer_bind_interface"],
-                "local_host": peer_endpoint,
-                "local_port": peer_interface.listen_port,
-                "peer_host": local_endpoint,
-                "peer_port": peer_peer_port,
-                "filter_origin": "remote",
-            },
-        ),
-    ]
-
-
-def enqueue_mimic_tasks(
-    db: Session,
-    middleware: dict | None,
-    local_interface: models.WireGuardInterface,
-    peer_interface: models.WireGuardInterface,
-    local_endpoint: str | None,
-    peer_endpoint: str | None,
-    local_endpoint_port: int | None = None,
-    peer_endpoint_port: int | None = None,
-) -> None:
-    """为启用 mimic 的受管连接下发配置任务。"""
-
-    if not middleware or middleware.get("type") != "mimic":
-        return
-    for interface in [local_interface, peer_interface]:
-        node = db.get(models.Node, interface.node_id)
-        if node is not None:
-            require_mimic_supported(node)
-    for interface, task_type, payload in mimic_endpoint_payloads(
-        middleware,
-        local_interface,
-        peer_interface,
-        local_endpoint,
-        peer_endpoint,
-        local_endpoint_port,
-        peer_endpoint_port,
-    ):
-        enqueue_interface_task_once(db, interface, task_type, payload)
+    if task_id is None:
+        return {}
+    if cleanup:
+        return {"depends_on_task_id": task_id, "continue_after_dependency_failure": True}
+    return {"depends_on_task_id": task_id}
 
 
 def enqueue_middleware_tasks(
@@ -2926,27 +2015,77 @@ def enqueue_middleware_tasks(
     peer_endpoint: str | None,
     local_endpoint_port: int | None = None,
     peer_endpoint_port: int | None = None,
-) -> None:
-    """按中间层类型下发受管连接两端所需的安装或配置任务。"""
+    *,
+    after: dict[int, int] | None = None,
+    only_nodes: set[int] | None = None,
+) -> dict[int, int]:
+    """串起各节点自身的安装、代理配置和后续 WireGuard 部署。"""
 
+    tails = dict(after or {})
     if not middleware:
-        return
-    if middleware.get("type") == "udp2raw":
-        enqueue_udp2raw_tasks(db, middleware, local_interface, peer_interface, local_endpoint, peer_endpoint)
-        return
-    if middleware.get("type") == "mimic":
-        enqueue_mimic_tasks(
-            db,
-            middleware,
-            local_interface,
-            peer_interface,
-            local_endpoint,
-            peer_endpoint,
-            local_endpoint_port,
-            peer_endpoint_port,
+        return tails
+    plugin = middleware.get("type")
+    interfaces = (local_interface, peer_interface)
+    if plugin == "udp2raw":
+        tasks = udp2raw_endpoint_payloads(middleware, *interfaces, local_endpoint, peer_endpoint)
+    elif plugin == "mimic":
+        tasks = mimic_endpoint_payloads(
+            middleware, *interfaces, local_endpoint, peer_endpoint, local_endpoint_port, peer_endpoint_port,
         )
-        return
-    raise HTTPException(status_code=400, detail="unsupported middleware type")
+    else:
+        raise HTTPException(status_code=400, detail="unsupported middleware type")
+    for interface in interfaces:
+        if only_nodes is not None and interface.node_id not in only_nodes:
+            continue
+        node = require_online_node(db, interface.node_id)
+        if plugin == "mimic":
+            require_mimic_supported(node)
+            continue
+        require_udp2raw_mode_supported(node, str(middleware.get("raw_mode") or "faketcp"))
+        previous = tails.get(interface.node_id)
+        _, install = enqueue_interface_task_once_with_task(
+            db, interface, "middleware.install", {"plugin": "udp2raw", **_after(previous)},
+            update_pending_payload=previous is not None, queue_after_running=previous is not None,
+        )
+        tails[interface.node_id] = install.id
+    for interface, task_type, payload in tasks:
+        node_id = interface.node_id
+        if only_nodes is not None and node_id not in only_nodes:
+            continue
+        _, apply = enqueue_interface_task_once_with_task(
+            db, interface, task_type, {**payload, **_after(tails.get(node_id))},
+            update_pending_payload=True, queue_after_running=True,
+        )
+        tails[node_id] = apply.id
+    return tails
+
+
+def middleware_deployment_types(plugin: str) -> list[str]:
+    """只清理绑定在本接口的任务，节点级安装任务没有 interface_id。"""
+
+    types = [f"middleware.{plugin}.apply", f"middleware.{plugin}.start"]
+    if plugin == "udp2raw":
+        types.append("middleware.install")
+    return types
+
+
+def enqueue_middleware_stops(
+    db: Session, middleware: dict, local: models.WireGuardInterface, peer: models.WireGuardInterface,
+    *, keep_pending_apply: bool = False,
+) -> dict[int, int]:
+    """在旧部署任务结束后停止对应的实际实例。"""
+
+    tails = {}
+    for interface, task_type, payload in middleware_task_payloads(middleware, local, peer, "stop"):
+        deployment_types = middleware_deployment_types(payload["plugin"])
+        superseded = [key for key in deployment_types if not keep_pending_apply or key.endswith(".start")]
+        cancel_pending_config_tasks(db, interface, superseded, "middleware configuration replaced or stopped")
+        running = find_config_task(db, interface, deployment_types, ["running"])
+        _, stop = enqueue_interface_task_once_with_task(
+            db, interface, task_type, {**payload, **_after(running.id if running else None, cleanup=True)},
+        )
+        tails[interface.node_id] = stop.id
+    return tails
 
 
 def enqueue_middleware_cleanup_tasks(
@@ -2955,88 +2094,57 @@ def enqueue_middleware_cleanup_tasks(
     new_middleware: dict | None,
     local_interface: models.WireGuardInterface,
     peer_interface: models.WireGuardInterface,
-) -> None:
-    """中间层禁用或切换时，按旧配置清理节点上的服务和配置。"""
+) -> dict[int, int]:
+    """只有切换实例、角色或绑定网卡才需要删除，原地改参数由 apply 覆盖。"""
 
-    if not old_middleware or old_middleware == new_middleware:
-        return
-    stop_tasks: dict[int, models.AgentTask] = {}
-    for interface, task_type, payload in middleware_task_payloads(
-        old_middleware,
-        local_interface,
-        peer_interface,
-        "stop",
-    ):
-        _, stop_task = enqueue_interface_task_once_with_task(
-            db,
-            interface,
-            task_type,
-            payload,
-            update_pending_payload=True,
+    interfaces = (local_interface, peer_interface)
+    old = middleware_task_payloads(old_middleware, *interfaces, "delete")
+    new = middleware_task_payloads(new_middleware, *interfaces, "delete")
+    if not old_middleware or old == new:
+        # 多次编辑可能比 Agent 领取更快，后续部署仍需等待已排队的清理。
+        tails = {}
+        for interface in interfaces:
+            cleanup = find_config_task(
+                db, interface, ["middleware.udp2raw.delete", "middleware.mimic.delete"], ["pending", "running"],
+            )
+            if cleanup is not None:
+                tails[interface.node_id] = cleanup.id
+        return tails
+
+    same_type = bool(new_middleware and old_middleware.get("type") == new_middleware.get("type"))
+    tails = enqueue_middleware_stops(db, old_middleware, *interfaces, keep_pending_apply=same_type)
+    for interface, task_type, payload in old:
+        _, delete_task = enqueue_interface_task_once_with_task(
+            db, interface, task_type, {**payload, **_after(tails[interface.node_id], cleanup=True)},
         )
-        if stop_task is not None:
-            stop_tasks[interface.id] = stop_task
-    for interface, task_type, payload in middleware_task_payloads(
-        old_middleware,
-        local_interface,
-        peer_interface,
-        "delete",
-    ):
-        dependency = stop_tasks.get(interface.id)
-        delete_payload = {**payload}
-        if dependency is not None:
-            delete_payload["depends_on_task_id"] = dependency.id
-            delete_payload["continue_after_dependency_failure"] = True
-        enqueue_interface_task_once(
-            db,
-            interface,
-            task_type,
-            delete_payload,
-            update_pending_payload=True,
-        )
+        tails[interface.node_id] = delete_task.id
+    return tails
 
 
-def middleware_task_payloads(
+def enqueue_managed_deployment(
+    db: Session,
     middleware: dict | None,
     local_interface: models.WireGuardInterface,
     peer_interface: models.WireGuardInterface,
-    action: str,
-) -> list[tuple[models.WireGuardInterface, str, dict]]:
-    """按旧中间层配置生成 stop/delete 等清理任务 payload。"""
+    local_endpoint: str | None,
+    peer_endpoint: str | None,
+    local_port: int | None,
+    peer_port: int | None,
+    cleanup_by_node: dict[int, int],
+    *,
+    only_nodes: set[int] | None = None,
+) -> None:
+    """创建、编辑和恢复中断的配置共用一条按节点排序的部署流程。"""
 
-    if not middleware:
-        return []
-    instance = middleware_instance_name(local_interface, peer_interface)
-    if middleware.get("type") == "udp2raw":
-        server_side = middleware.get("server_side") or "peer"
-        local_mode = "server" if server_side == "local" else "client"
-        peer_mode = "client" if server_side == "local" else "server"
-        return [
-            (
-                local_interface,
-                f"middleware.udp2raw.{action}",
-                {"plugin": "udp2raw", "instance": instance, "mode": local_mode},
-            ),
-            (
-                peer_interface,
-                f"middleware.udp2raw.{action}",
-                {"plugin": "udp2raw", "instance": instance, "mode": peer_mode},
-            ),
-        ]
-    if middleware.get("type") == "mimic":
-        return [
-            (
-                local_interface,
-                f"middleware.mimic.{action}",
-                {"plugin": "mimic", "instance": instance, "bind_interface": middleware["local_bind_interface"]},
-            ),
-            (
-                peer_interface,
-                f"middleware.mimic.{action}",
-                {"plugin": "mimic", "instance": instance, "bind_interface": middleware["peer_bind_interface"]},
-            ),
-        ]
-    raise HTTPException(status_code=400, detail="unsupported middleware type")
+    prerequisites = enqueue_middleware_tasks(
+        db, middleware, local_interface, peer_interface, local_endpoint, peer_endpoint,
+        local_port, peer_port, after=cleanup_by_node, only_nodes=only_nodes,
+    )
+    for interface in (local_interface, peer_interface):
+        if only_nodes is not None and interface.node_id not in only_nodes:
+            continue
+        if enqueue_apply_config(db, interface, after=prerequisites.get(interface.node_id)):
+            interface.runtime_status = "starting"
 
 
 def require_online_node(db: Session, node_id: int) -> models.Node:
@@ -3058,42 +2166,6 @@ def imported_secret_ref(value: str | None) -> str | None:
     return "imported-local-db"
 
 
-def set_extra_value(model: models.WireGuardInterface | models.WireGuardPeer, key: str, value: str | None) -> None:
-    """在 JSON extras 中保存可选扩展字段，空值会清理旧值。"""
-
-    extras = json_object(model.extras).copy()
-    cleaned = value.strip() if value else None
-    if cleaned:
-        extras[key] = cleaned
-    else:
-        extras.pop(key, None)
-    model.extras = extras
-
-
-def set_extra_object(model: models.WireGuardInterface | models.WireGuardPeer, key: str, value: dict | None) -> None:
-    """在 JSON extras 中保存对象扩展字段。"""
-
-    extras = json_object(model.extras).copy()
-    if value:
-        extras[key] = value
-    else:
-        extras.pop(key, None)
-    model.extras = extras
-
-
-def record_interface_rename(interface: models.WireGuardInterface, next_name: str) -> None:
-    """记录尚未在节点上清理的旧接口名，供下一次部署时迁移。"""
-
-    if interface.name == next_name:
-        return
-    previous_name = json_object(interface.extras).get("previous_interface_name")
-    if previous_name == next_name:
-        set_extra_value(interface, "previous_interface_name", None)
-        return
-    if not previous_name:
-        set_extra_value(interface, "previous_interface_name", interface.name)
-
-
 def get_wireguard_config_or_404(config_id: int, db: Session) -> models.WireGuardInterface:
     """按配置 ID 读取 WireGuard 配置，不存在时返回 404。"""
 
@@ -3103,132 +2175,15 @@ def get_wireguard_config_or_404(config_id: int, db: Session) -> models.WireGuard
     return config
 
 
-def parse_monitor_window(value: str | None) -> timedelta:
-    """解析前端图表窗口参数。"""
-
-    mapping = {
-        "1h": timedelta(hours=1),
-        "6h": timedelta(hours=6),
-        "1d": timedelta(days=1),
-        "7d": timedelta(days=7),
-        "30d": timedelta(days=30),
-    }
-    key = value or "1h"
-    if key not in mapping:
-        raise HTTPException(status_code=422, detail="invalid monitor window")
-    return mapping[key]
-
-
-def delete_link_monitors_where(db: Session, *criteria: Any) -> tuple[int, int]:
-    """按条件集合删除链路监测及历史样本，避免 ORM 逐条加载大量样本。"""
-
-    if not criteria:
-        raise ValueError("link monitor deletion criteria must not be empty")
-    monitor_ids = select(models.LinkMonitor.id).where(*criteria)
-    sample_result = db.execute(
-        delete(models.LinkMonitorSample).where(models.LinkMonitorSample.monitor_id.in_(monitor_ids)),
-        execution_options={"synchronize_session": False},
-    )
-    monitor_result = db.execute(
-        delete(models.LinkMonitor).where(*criteria),
-        execution_options={"synchronize_session": False},
-    )
-    sample_count = max(sample_result.rowcount or 0, 0)
-    monitor_count = max(monitor_result.rowcount or 0, 0)
-    if monitor_count or sample_count:
-        logger.info("批量删除链路监测 monitor_count=%d sample_count=%d", monitor_count, sample_count)
-    return monitor_count, sample_count
-
-
-def monitor_status(latency_ms: float | None, packet_loss: float, stability_score: int, sample_count: int) -> str:
-    """把监测指标归类为前端颜色状态。"""
-
-    if sample_count == 0:
-        return "unknown"
-    if packet_loss > 0.05 or stability_score < 70 or (latency_ms is not None and latency_ms > 180):
-        return "critical"
-    if packet_loss > 0.01 or stability_score < 90 or (latency_ms is not None and latency_ms > 80):
-        return "warning"
-    return "healthy"
-
-
-def summarize_monitor(
-    db: Session,
-    monitor: models.LinkMonitor,
-    window: timedelta = MONITOR_SUMMARY_WINDOW,
-) -> schemas.LinkMonitorSummary:
-    """基于最近窗口样本计算链路摘要。"""
-
-    since = datetime.utcnow() - window
-    samples = list(
-        db.scalars(
-            select(models.LinkMonitorSample)
-            .where(models.LinkMonitorSample.monitor_id == monitor.id, models.LinkMonitorSample.checked_at >= since)
-            .order_by(models.LinkMonitorSample.checked_at.desc())
-            .limit(LINK_MONITOR_SAMPLE_LIMIT)
-        )
-    )
-    samples.sort(key=lambda sample: sample.checked_at)
-    sample_count = len(samples)
-    if not samples:
-        return schemas.LinkMonitorSummary(
-            monitor_id=monitor.id,
-            target_host=monitor.target_host,
-            packet_loss=0,
-            stability_score=0,
-            status="unknown",
-            sample_count=0,
-            last_checked_at=monitor.last_checked_at,
-        )
-    successes = [sample for sample in samples if sample.success and sample.latency_ms is not None]
-    latencies = [float(sample.latency_ms) for sample in successes if sample.latency_ms is not None]
-    packet_loss = (sample_count - len(successes)) / sample_count
-    avg_latency = sum(latencies) / len(latencies) if latencies else None
-    min_latency = min(latencies) if latencies else None
-    max_latency = max(latencies) if latencies else None
-    jitter = (
-        sum(abs(current - previous) for previous, current in zip(latencies, latencies[1:])) / (len(latencies) - 1)
-        if len(latencies) > 1
-        else 0.0 if latencies else None
-    )
-    last_sample = samples[-1]
-    last_latency = float(last_sample.latency_ms) if last_sample.success and last_sample.latency_ms is not None else None
-    latency_penalty = min((avg_latency or 0) / 20, 20)
-    jitter_penalty = min((jitter or 0) / 5, 20)
-    stability = max(0, min(100, round(100 - packet_loss * 100 - latency_penalty - jitter_penalty)))
-    return schemas.LinkMonitorSummary(
-        monitor_id=monitor.id,
-        target_host=monitor.target_host,
-        last_latency_ms=last_latency,
-        avg_latency_ms=avg_latency,
-        min_latency_ms=min_latency,
-        max_latency_ms=max_latency,
-        jitter_ms=jitter,
-        packet_loss=packet_loss,
-        stability_score=stability,
-        status=monitor_status(last_latency, packet_loss, stability, sample_count),
-        sample_count=sample_count,
-        last_checked_at=last_sample.checked_at,
-    )
-
-
-def interface_monitor(db: Session, interface_id: int) -> models.LinkMonitor | None:
-    """读取配置绑定的第一个链路监测目标。"""
-
-    return db.scalar(
-        select(models.LinkMonitor)
-        .where(models.LinkMonitor.interface_id == interface_id)
-        .order_by(models.LinkMonitor.id)
-        .limit(1)
-    )
-
-
-def interface_read(db: Session, interface: models.WireGuardInterface) -> schemas.InterfaceRead:
+def interface_read(
+    db: Session, interface: models.WireGuardInterface, summaries: MonitorSummaries | None = None,
+) -> schemas.InterfaceRead:
     """把 WireGuard 配置转成带监测摘要的响应。"""
 
     result = schemas.InterfaceRead.model_validate(interface)
-    monitor = interface_monitor(db, interface.id)
-    result.monitor_summary = summarize_monitor(db, monitor) if monitor else None
+    if summaries is None:
+        summaries = load_monitor_summaries(db, interface_ids=[interface.id])
+    result.monitor_summary = summaries.interfaces.get(interface.id)
     return result
 
 
@@ -3257,21 +2212,11 @@ def parse_connection_ref(value: str) -> tuple[str, int]:
     return protocol_type, item_id
 
 
-def connection_endpoint_monitor(db: Session, endpoint_id: int) -> models.LinkMonitor | None:
-    """读取通用连接端点绑定的第一个链路监测目标。"""
-
-    return db.scalar(
-        select(models.LinkMonitor)
-        .where(models.LinkMonitor.connection_endpoint_id == endpoint_id)
-        .order_by(models.LinkMonitor.id)
-        .limit(1)
-    )
-
-
-def connection_endpoint_read(db: Session, endpoint: models.ConnectionEndpoint) -> schemas.ConnectionEndpointRead:
+def connection_endpoint_read(
+    endpoint: models.ConnectionEndpoint, summaries: MonitorSummaries,
+) -> schemas.ConnectionEndpointRead:
     """把数据库连接端点转成通用 API 响应。"""
 
-    monitor = connection_endpoint_monitor(db, endpoint.id)
     extras = json_object(endpoint.extras)
     return schemas.ConnectionEndpointRead(
         id=endpoint.id,
@@ -3286,27 +2231,18 @@ def connection_endpoint_read(db: Session, endpoint: models.ConnectionEndpoint) -
         runtime_status=endpoint.runtime_status,
         protocol_config=json_object(endpoint.protocol_config),
         last_error=str(extras.get("last_error") or "").strip() or None,
-        monitor_summary=summarize_monitor(db, monitor) if monitor else None,
+        monitor_summary=summaries.endpoints.get(endpoint.id),
     )
 
 
-def gre_connection_status(connection: models.Connection) -> str:
-    """根据两端状态聚合 GRE 连接展示状态。"""
-
-    statuses = [endpoint.runtime_status for endpoint in connection.endpoints]
-    if any(status == "failed" for status in statuses):
-        return "failed"
-    if statuses and all(status == "running" for status in statuses):
-        return "running"
-    if any(status in {"starting", "stopping"} for status in statuses):
-        return "changing"
-    return "stopped"
-
-
-def gre_connection_read(db: Session, connection: models.Connection) -> schemas.ConnectionRead:
+def gre_connection_read(
+    db: Session, connection: models.Connection, summaries: MonitorSummaries | None = None,
+) -> schemas.ConnectionRead:
     """把 GRE 连接转成通用 API 响应。"""
 
     endpoints = sorted(connection.endpoints, key=lambda endpoint: 0 if endpoint.role == "local" else 1)
+    if summaries is None:
+        summaries = load_monitor_summaries(db, endpoint_ids=[endpoint.id for endpoint in endpoints])
     manual_connection = len(endpoints) == 1
     endpoint_errors = [
         f"{endpoint.node.name if endpoint.node else endpoint.interface_name}: {str(json_object(endpoint.extras).get('last_error') or '').strip()}"
@@ -3322,7 +2258,7 @@ def gre_connection_read(db: Session, connection: models.Connection) -> schemas.C
         source=connection.source,
         managed=connection.managed,
         status=gre_connection_status(connection),
-        endpoints=[connection_endpoint_read(db, endpoint) for endpoint in endpoints],
+        endpoints=[connection_endpoint_read(endpoint, summaries) for endpoint in endpoints],
         warnings=(["此 GRE 连接仅管理当前节点，对端配置需要在外部设备上自行维护"] if manual_connection else []) + [
             "GRE 不加密，请勿直接承载敏感流量",
             "GRE 需要底层网络放行 GRE（协议/下一头部 47）；普通 IPv4 NAT 通常不可用，IPv6 需要端到端可达",
@@ -3331,51 +2267,42 @@ def gre_connection_read(db: Session, connection: models.Connection) -> schemas.C
     )
 
 
-def wireguard_connection_read(db: Session, interface: models.WireGuardInterface) -> schemas.ConnectionRead:
-    """把旧 WireGuard 配置映射成通用连接响应。"""
+def wireguard_connection_read(
+    db: Session,
+    interface: models.WireGuardInterface,
+    summaries: MonitorSummaries | None = None,
+    peers: dict[int, models.WireGuardInterface] | None = None,
+) -> schemas.ConnectionRead:
+    """将单端或互相关联的 WireGuard 配置映射到统一端点模型。"""
 
-    peer_interface = None
-    local_peer = next(
-        (peer for peer in interface.peers if peer.peer_interface_id and peer.source == "managed-node"),
+    targets = [("local", interface)]
+    peer_id = next(
+        (p.peer_interface_id for p in interface.peers if p.peer_interface_id and p.source == "managed-node"),
         None,
     )
-    if local_peer is not None:
-        peer_interface = db.get(models.WireGuardInterface, local_peer.peer_interface_id)
-    local_monitor = interface_monitor(db, interface.id)
+    if peer_id is not None:
+        peer = peers.get(peer_id) if peers is not None else db.get(models.WireGuardInterface, peer_id)
+        if peer is not None:
+            targets.append(("peer", peer))
+    if summaries is None:
+        summaries = load_monitor_summaries(db, interface_ids=[target.id for _, target in targets])
     endpoints = [
         schemas.ConnectionEndpointRead(
-            id=interface.id,
-            endpoint_ref=connection_ref(CONNECTION_TYPE_WIREGUARD, interface.id),
-            node_id=interface.node_id,
-            node_name=interface.node.name if interface.node else None,
-            role="local",
-            interface_name=interface.name,
-            tunnel_ips=interface.tunnel_ips or [],
-            mtu=interface.mtu,
-            routes=interface.primary_peer_allowed_ips,
-            runtime_status=interface.runtime_status,
-            protocol_config={"listen_port": interface.listen_port},
-            monitor_summary=summarize_monitor(db, local_monitor) if local_monitor else None,
+            id=target.id,
+            endpoint_ref=connection_ref(CONNECTION_TYPE_WIREGUARD, target.id),
+            node_id=target.node_id,
+            node_name=target.node.name if target.node else None,
+            role=role,
+            interface_name=target.name,
+            tunnel_ips=target.tunnel_ips or [],
+            mtu=target.mtu,
+            routes=target.primary_peer_allowed_ips,
+            runtime_status=target.runtime_status,
+            protocol_config={"listen_port": target.listen_port},
+            monitor_summary=summaries.interfaces.get(target.id),
         )
+        for role, target in targets
     ]
-    if peer_interface is not None:
-        peer_monitor = interface_monitor(db, peer_interface.id)
-        endpoints.append(
-            schemas.ConnectionEndpointRead(
-                id=peer_interface.id,
-                endpoint_ref=connection_ref(CONNECTION_TYPE_WIREGUARD, peer_interface.id),
-                node_id=peer_interface.node_id,
-                node_name=peer_interface.node.name if peer_interface.node else None,
-                role="peer",
-                interface_name=peer_interface.name,
-                tunnel_ips=peer_interface.tunnel_ips or [],
-                mtu=peer_interface.mtu,
-                routes=peer_interface.primary_peer_allowed_ips,
-                runtime_status=peer_interface.runtime_status,
-                protocol_config={"listen_port": peer_interface.listen_port},
-                monitor_summary=summarize_monitor(db, peer_monitor) if peer_monitor else None,
-            )
-        )
     return schemas.ConnectionRead(
         id=interface.id,
         connection_ref=connection_ref(CONNECTION_TYPE_WIREGUARD, interface.id),
@@ -3523,66 +2450,14 @@ def create_connection_endpoint_task(
     payload = gre_task_payload(endpoint)
     if payload_extra:
         payload.update(payload_extra)
-    existing = db.scalar(
-        select(models.AgentTask)
-        .where(
-            models.AgentTask.type == task_type,
-            models.AgentTask.status == "pending",
-            models.AgentTask.payload["connection_endpoint_id"].as_integer() == endpoint.id,
-        )
-        .order_by(models.AgentTask.id)
+    pending = find_config_task(db, endpoint, [task_type], ["pending"])
+    changed, task = enqueue_config_task(
+        db, endpoint, models.AgentTask(node_id=endpoint.node_id, type=task_type, payload=payload), pending,
+        update_pending_payload=update_pending_payload,
+        queue_after_running=queue_after_running,
     )
-    if existing is not None:
-        if not update_pending_payload:
-            return existing
-        refreshed = db.execute(
-            update(models.AgentTask)
-            .where(models.AgentTask.id == existing.id, models.AgentTask.status == "pending")
-            .values(payload=payload)
-            .execution_options(synchronize_session="fetch")
-        )
-        if refreshed.rowcount == 1:
-            return existing
-        db.refresh(existing)
-    running = db.scalar(
-        select(models.AgentTask)
-        .where(
-            models.AgentTask.type == task_type,
-            models.AgentTask.status == "running",
-            models.AgentTask.payload["connection_endpoint_id"].as_integer() == endpoint.id,
-        )
-        .order_by(models.AgentTask.id.desc())
-    )
-    if running is not None:
-        if not queue_after_running:
-            return running
-        payload.setdefault("depends_on_task_id", running.id)
-    task = models.AgentTask(node_id=endpoint.node_id, type=task_type, payload=payload)
-    task.dedup_key = f"endpoint:{endpoint.id}:{task_type}"
-    try:
-        with db.begin_nested():
-            db.add(task)
-            db.flush()
-    except IntegrityError:
-        existing = db.scalar(
-            select(models.AgentTask)
-            .where(
-                models.AgentTask.dedup_key == f"endpoint:{endpoint.id}:{task_type}",
-                models.AgentTask.status == "pending",
-            )
-            .order_by(models.AgentTask.id)
-        )
-        if existing is None:
-            raise
-        if update_pending_payload:
-            db.execute(
-                update(models.AgentTask)
-                .where(models.AgentTask.id == existing.id, models.AgentTask.status == "pending")
-                .values(payload=payload)
-                .execution_options(synchronize_session="fetch")
-            )
-        return existing
-    logger.info("创建连接端点任务 task=%s", summarize_agent_task(task))
+    if changed:
+        logger.info("创建或更新连接端点任务 task=%s", summarize_agent_task(task))
     return task
 
 
@@ -3591,14 +2466,8 @@ def enqueue_gre_apply_and_start(db: Session, endpoint: models.ConnectionEndpoint
 
     # 已领取任务的 payload 是执行快照；编辑时更新待执行任务或在其后排队，
     # 不能复用旧 apply/start 后仅保存数据库期望状态。
-    running = db.scalar(
-        select(models.AgentTask)
-        .where(
-            models.AgentTask.payload["connection_endpoint_id"].as_integer() == endpoint.id,
-            models.AgentTask.status == "running",
-            models.AgentTask.type.in_([GRE_TASKS.apply_config, GRE_TASKS.start, GRE_TASKS.stop]),
-        )
-        .order_by(models.AgentTask.id.desc())
+    running = find_config_task(
+        db, endpoint, [GRE_TASKS.apply_config, GRE_TASKS.start, GRE_TASKS.stop], ["running"],
     )
     apply_task = create_connection_endpoint_task(
         db, endpoint, GRE_TASKS.apply_config,
@@ -3618,103 +2487,59 @@ def enqueue_gre_apply_and_start(db: Session, endpoint: models.ConnectionEndpoint
 def cancel_pending_gre_deployment_tasks(db: Session, endpoint_id: int) -> int:
     """停止或删除时取消尚未领取的 GRE 部署链，避免旧任务重新拉起接口。"""
 
-    tasks = list(
-        db.scalars(
-            select(models.AgentTask).where(
-                models.AgentTask.payload["connection_endpoint_id"].as_integer() == endpoint_id,
-                models.AgentTask.type.in_([GRE_TASKS.apply_config, GRE_TASKS.start]),
-                models.AgentTask.status == "pending",
-            )
-        )
+    endpoint = db.get(models.ConnectionEndpoint, endpoint_id)
+    if endpoint is None:
+        return 0
+    return cancel_pending_config_tasks(
+        db, endpoint, [GRE_TASKS.apply_config, GRE_TASKS.start], "GRE deployment superseded by stop or delete",
     )
-    affected_plan_ids = {task.change_plan_id for task in tasks if task.change_plan_id is not None}
-    cancelled = db.execute(
-        update(models.AgentTask)
-        .where(
-            models.AgentTask.payload["connection_endpoint_id"].as_integer() == endpoint_id,
-            models.AgentTask.type.in_([GRE_TASKS.apply_config, GRE_TASKS.start]),
-            models.AgentTask.status == "pending",
-        )
-        .values(
-            status="cancelled",
-            finished_at=datetime.utcnow(),
-            result={"reason": "GRE deployment superseded by stop or delete"},
-        )
-        .execution_options(synchronize_session="fetch")
-    )
-    for plan_id in affected_plan_ids:
-        plan = db.get(models.ChangePlan, plan_id)
-        if plan is not None:
-            update_change_plan_task_status(db, plan)
-    return cancelled.rowcount
 
 
 def running_gre_deployment_task_id(db: Session, endpoint_id: int) -> int | None:
-    """返回端点当前正在执行的部署或启动任务，供停止任务建立顺序依赖。"""
+    """返回同一配置实例正在执行的部署或启动任务。"""
 
-    task = db.scalar(
-        select(models.AgentTask)
-        .where(
-            models.AgentTask.payload["connection_endpoint_id"].as_integer() == endpoint_id,
-            models.AgentTask.type.in_([GRE_TASKS.apply_config, GRE_TASKS.start]),
-            models.AgentTask.status == "running",
-        )
-        .order_by(models.AgentTask.id.desc())
-    )
+    endpoint = db.get(models.ConnectionEndpoint, endpoint_id)
+    if endpoint is None:
+        return None
+    task = find_config_task(db, endpoint, [GRE_TASKS.apply_config, GRE_TASKS.start], ["running"])
     return task.id if task is not None else None
-
-
-def set_endpoint_extra_value(endpoint: models.ConnectionEndpoint, key: str, value: str | None) -> None:
-    """在连接端点 extras 中写入或清理字符串值。"""
-
-    extras = json_object(endpoint.extras).copy()
-    cleaned = value.strip() if value else None
-    if cleaned:
-        extras[key] = cleaned
-    else:
-        extras.pop(key, None)
-    endpoint.extras = extras
-
-
-def gre_previous_config_cleanup_confirmed(task: models.AgentTask, result: dict) -> bool:
-    """判断 GRE 启动任务是否已经确认清理过旧接口配置。"""
-
-    task_payload = task.payload if isinstance(task.payload, dict) else {}
-    previous_interface_name = str(task_payload.get("previous_interface_name") or "").strip()
-    if not previous_interface_name:
-        return True
-    cleanup = result.get("previous_config_cleanup")
-    if not isinstance(cleanup, dict):
-        return False
-    return not cleanup.get("dry_run")
-
-
-def record_endpoint_rename(endpoint: models.ConnectionEndpoint, next_name: str) -> None:
-    """记录 GRE 端点改名前的旧接口名，供 Agent 清理旧设备。"""
-
-    if endpoint.interface_name == next_name:
-        return
-    previous_name = json_object(endpoint.extras).get("previous_interface_name")
-    if previous_name == next_name:
-        set_endpoint_extra_value(endpoint, "previous_interface_name", None)
-        return
-    if not previous_name:
-        set_endpoint_extra_value(endpoint, "previous_interface_name", endpoint.interface_name)
 
 
 def build_topology(db: Session) -> schemas.TopologyRead:
     """汇总节点与受管双向链路，供首页拓扑图渲染。"""
 
     nodes = list(db.scalars(select(models.Node).order_by(models.Node.id)))
-    now = datetime.utcnow()
+    now = utc_now()
 
     interfaces = list(
         db.scalars(
             select(models.WireGuardInterface)
-            .options(selectinload(models.WireGuardInterface.peers))
+            .options(
+                load_only(
+                    models.WireGuardInterface.node_id, models.WireGuardInterface.name,
+                    models.WireGuardInterface.runtime_status, models.WireGuardInterface.extras,
+                ),
+                selectinload(models.WireGuardInterface.peers).load_only(
+                    models.WireGuardPeer.peer_interface_id, models.WireGuardPeer.source,
+                ),
+            )
             .where(models.WireGuardInterface.source == "managed-node")
             .order_by(models.WireGuardInterface.id)
         )
+    )
+    gre_connections = list(
+        db.scalars(
+            select(models.Connection)
+            .options(
+                selectinload(models.Connection.endpoints),
+            )
+            .where(models.Connection.protocol_type == CONNECTION_TYPE_GRE)
+            .order_by(models.Connection.id)
+        )
+    )
+    summaries = load_monitor_summaries(
+        db, interface_ids=[interface.id for interface in interfaces],
+        endpoint_ids=[ep.id for link in gre_connections if len(link.endpoints) == 2 for ep in link.endpoints],
     )
     interface_by_id = {interface.id: interface for interface in interfaces}
     edges: list[schemas.TopologyEdge] = []
@@ -3742,8 +2567,6 @@ def build_topology(db: Session) -> schemas.TopologyRead:
             continue
         seen_pairs.add(pair)
         middleware = managed_link_middleware(interface) or managed_link_middleware(peer_interface)
-        local_monitor = interface_monitor(db, interface.id)
-        peer_monitor = interface_monitor(db, peer_interface.id)
         edges.append(
             schemas.TopologyEdge(
                 id=f"wg-{pair[0]}-{pair[1]}",
@@ -3759,28 +2582,16 @@ def build_topology(db: Session) -> schemas.TopologyRead:
                 local_status=interface.runtime_status,
                 peer_status=peer_interface.runtime_status,
                 middleware_type=middleware.get("type") if middleware else None,
-                local_monitor=summarize_monitor(db, local_monitor) if local_monitor else None,
-                peer_monitor=summarize_monitor(db, peer_monitor) if peer_monitor else None,
+                local_monitor=summaries.interfaces.get(interface.id),
+                peer_monitor=summaries.interfaces.get(peer_interface.id),
             )
         )
 
-    gre_connections = list(
-        db.scalars(
-            select(models.Connection)
-            .options(
-                selectinload(models.Connection.endpoints).selectinload(models.ConnectionEndpoint.node),
-            )
-            .where(models.Connection.protocol_type == CONNECTION_TYPE_GRE)
-            .order_by(models.Connection.id)
-        )
-    )
     for connection in gre_connections:
         endpoints = sorted(connection.endpoints, key=lambda endpoint: 0 if endpoint.role == "local" else 1)
         if len(endpoints) != 2:
             continue
         local_endpoint, peer_endpoint = endpoints
-        local_monitor = connection_endpoint_monitor(db, local_endpoint.id)
-        peer_monitor = connection_endpoint_monitor(db, peer_endpoint.id)
         edges.append(
             schemas.TopologyEdge(
                 id=f"gre-{connection.id}",
@@ -3796,8 +2607,8 @@ def build_topology(db: Session) -> schemas.TopologyRead:
                 local_status=local_endpoint.runtime_status,
                 peer_status=peer_endpoint.runtime_status,
                 middleware_type=None,
-                local_monitor=summarize_monitor(db, local_monitor) if local_monitor else None,
-                peer_monitor=summarize_monitor(db, peer_monitor) if peer_monitor else None,
+                local_monitor=summaries.endpoints.get(local_endpoint.id),
+                peer_monitor=summaries.endpoints.get(peer_endpoint.id),
             )
         )
 
@@ -3823,65 +2634,23 @@ def build_topology(db: Session) -> schemas.TopologyRead:
     )
 
 
-def monitor_read(db: Session, monitor: models.LinkMonitor, window: timedelta = MONITOR_SUMMARY_WINDOW) -> schemas.LinkMonitorRead:
-    """把监测目标转成带摘要的响应。"""
+def apply_peer_fields(peer: models.WireGuardPeer, payload: schemas.PeerCreate) -> None:
+    """新建和编辑使用相同的对端字段，空密钥仅在编辑时保留原值。"""
 
-    result = schemas.LinkMonitorRead.model_validate(monitor)
-    result.summary = summarize_monitor(db, monitor, window)
-    return result
-
-
-def monitor_read_basic(monitor: models.LinkMonitor) -> schemas.LinkMonitorRead:
-    """把监测目标转成基础响应，保存操作不在同步路径里计算历史摘要。"""
-
-    return schemas.LinkMonitorRead.model_validate(monitor)
-
-
-def suggested_monitor_target(interface: models.WireGuardInterface) -> str:
-    """根据对端 AllowedIPs 和隧道地址推断默认监测 IP。"""
-
-    values = []
-    for peer in interface.peers or []:
-        values.extend(peer.allowed_ips or [])
-    values.extend(interface.primary_peer_allowed_ips)
-    for value in values:
-        try:
-            network = ipaddress.ip_network(value, strict=False)
-        except ValueError:
-            continue
-        if network.num_addresses == 1:
-            return str(network.network_address)
-        return str(network.network_address + 1)
-    return ""
-
-
-def ensure_unique_interface_name(
-    db: Session,
-    node_id: int,
-    name: str,
-    exclude_interface_id: int | None = None,
-    exclude_connection_endpoint_id: int | None = None,
-) -> None:
-    """确保同一节点下本地接口名唯一，避免不同协议生成同名设备。"""
-
-    query = select(models.WireGuardInterface).where(
-        models.WireGuardInterface.node_id == node_id,
-        models.WireGuardInterface.name == name,
-    )
-    if exclude_interface_id is not None:
-        query = query.where(models.WireGuardInterface.id != exclude_interface_id)
-    duplicate = db.scalar(query)
-    if duplicate:
-        raise HTTPException(status_code=409, detail="interface name already exists on node")
-    endpoint_query = select(models.ConnectionEndpoint).where(
-        models.ConnectionEndpoint.node_id == node_id,
-        models.ConnectionEndpoint.interface_name == name,
-    )
-    if exclude_connection_endpoint_id is not None:
-        endpoint_query = endpoint_query.where(models.ConnectionEndpoint.id != exclude_connection_endpoint_id)
-    endpoint_duplicate = db.scalar(endpoint_query)
-    if endpoint_duplicate:
-        raise HTTPException(status_code=409, detail="interface name already exists on node")
+    peer.name = payload.name
+    peer.public_key = payload.public_key
+    if payload.preshared_key:
+        peer.preshared_key_ref = "local-db"
+        peer.preshared_key_value = payload.preshared_key
+    elif payload.clear_preshared_key or peer.id is None:
+        peer.preshared_key_ref = CLEARED_SECRET_REF
+        peer.preshared_key_value = None
+    peer.endpoint_host = payload.endpoint_host
+    peer.endpoint_port = payload.endpoint_port
+    peer.allowed_ips = payload.allowed_ips
+    peer.persistent_keepalive = payload.persistent_keepalive
+    peer.enabled = True
+    set_extra_value(peer, "custom_config", payload.peer_custom_config)
 
 
 def set_unique_peer(
@@ -3889,13 +2658,10 @@ def set_unique_peer(
     payload: schemas.PeerCreate,
     db: Session,
 ) -> models.WireGuardPeer:
-    """创建或更新某个 WireGuard 配置的唯一对端。
-
-    第一版产品规则是“一份 wg-quick 配置只连接一个对端”。如果旧数据里
-    已经存在多条对端记录，这里会保留第一条并删除其余记录。
-    """
+    """保存唯一对端，兼容缺少唯一约束的旧库。"""
 
     config = get_wireguard_config_or_404(config_id, db)
+    require_individual_config(config)
     require_online_node(db, config.node_id)
     existing_peers = list(
         db.scalars(
@@ -3904,40 +2670,10 @@ def set_unique_peer(
             .order_by(models.WireGuardPeer.id)
         )
     )
-    if existing_peers:
-        existing_peer = existing_peers[0]
-        existing_peer.name = payload.name
-        existing_peer.public_key = payload.public_key
-        if payload.preshared_key:
-            existing_peer.preshared_key_ref = "local-db"
-            existing_peer.preshared_key_value = payload.preshared_key
-        elif payload.clear_preshared_key:
-            existing_peer.preshared_key_ref = None
-            existing_peer.preshared_key_value = None
-        existing_peer.endpoint_host = payload.endpoint_host
-        existing_peer.endpoint_port = payload.endpoint_port
-        existing_peer.allowed_ips = payload.allowed_ips
-        existing_peer.persistent_keepalive = payload.persistent_keepalive
-        existing_peer.enabled = True
-        set_extra_value(existing_peer, "custom_config", payload.peer_custom_config)
-        for extra_peer in existing_peers[1:]:
-            db.delete(extra_peer)
-        commit_unique_or_conflict(db, "wireguard peer already exists")
-        db.refresh(existing_peer)
-        return existing_peer
-
-    peer = models.WireGuardPeer(
-        interface_id=config_id,
-        name=payload.name,
-        public_key=payload.public_key,
-        preshared_key_ref="local-db" if payload.preshared_key else None,
-        preshared_key_value=payload.preshared_key,
-        endpoint_host=payload.endpoint_host,
-        endpoint_port=payload.endpoint_port,
-        allowed_ips=payload.allowed_ips,
-        persistent_keepalive=payload.persistent_keepalive,
-    )
-    set_extra_value(peer, "custom_config", payload.peer_custom_config)
+    peer = existing_peers[0] if existing_peers else models.WireGuardPeer(interface_id=config_id)
+    apply_peer_fields(peer, payload)
+    for duplicate in existing_peers[1:]:
+        db.delete(duplicate)
     db.add(peer)
     commit_unique_or_conflict(db, "wireguard peer already exists")
     db.refresh(peer)
@@ -3945,21 +2681,15 @@ def set_unique_peer(
 
 
 def get_unique_peer(config_id: int, db: Session) -> models.WireGuardPeer | None:
-    """读取某个 WireGuard 配置的唯一对端，并清理历史重复记录。"""
+    """按稳定顺序读取唯一对端，查询时不修改历史数据或提交会话。"""
 
     get_wireguard_config_or_404(config_id, db)
-    peers = list(
-        db.scalars(
-            select(models.WireGuardPeer)
-            .where(models.WireGuardPeer.interface_id == config_id)
-            .order_by(models.WireGuardPeer.id)
-        )
+    return db.scalar(
+        select(models.WireGuardPeer)
+        .where(models.WireGuardPeer.interface_id == config_id)
+        .order_by(models.WireGuardPeer.id)
+        .limit(1)
     )
-    if len(peers) > 1:
-        for extra_peer in peers[1:]:
-            db.delete(extra_peer)
-        db.commit()
-    return peers[0] if peers else None
 
 
 def create_interface_task(
@@ -3986,12 +2716,6 @@ def create_interface_task(
     )
 
 
-def interface_task_dedup_key(interface_id: int, task_type: str) -> str:
-    """返回接口任务的数据库级幂等键。"""
-
-    return f"interface:{interface_id}:{task_type}"
-
-
 def get_interface_task(
     db: Session,
     interface_id: int,
@@ -4000,13 +2724,8 @@ def get_interface_task(
 ) -> models.AgentTask | None:
     """读取某接口指定状态的同类型任务。"""
 
-    return db.scalar(
-        select(models.AgentTask).where(
-            models.AgentTask.type == task_type,
-            models.AgentTask.status.in_(statuses),
-            models.AgentTask.payload["interface_id"].as_integer() == interface_id,
-        ).order_by(models.AgentTask.id)
-    )
+    interface = db.get(models.WireGuardInterface, interface_id)
+    return find_config_task(db, interface, [task_type], statuses) if interface is not None else None
 
 
 def has_active_interface_task(db: Session, interface_id: int, task_type: str) -> bool:
@@ -4043,78 +2762,38 @@ def enqueue_interface_task_once_with_task(
     payload_extra: dict | None = None,
     update_pending_payload: bool = False,
     queue_after_running: bool = False,
-) -> tuple[bool, models.AgentTask | None]:
+) -> tuple[bool, models.AgentTask]:
     """幂等创建接口任务，并返回参与排队的任务对象。"""
 
     expire_stale_running_agent_tasks(db, node_id=interface.node_id)
     pending_task = get_interface_task(db, interface.id, task_type, ["pending"])
-    if pending_task is not None:
-        if update_pending_payload:
-            pending_task.payload = create_interface_task(interface, task_type, payload_extra=payload_extra).payload
-            logger.info("更新待执行接口任务 task=%s", summarize_agent_task(pending_task))
-            return True, pending_task
-        logger.debug("复用待执行接口任务 task=%s", summarize_agent_task(pending_task))
-        return False, pending_task
-    running_task = get_interface_task(db, interface.id, task_type, ["running"])
-    if not queue_after_running and running_task is not None:
-        logger.debug("接口已有运行中任务，跳过重复入队 task=%s", summarize_agent_task(running_task))
-        return False, running_task
     node = db.get(models.Node, interface.node_id)
     if node is not None:
         require_task_supported(node, task_type)
-    task = create_interface_task(interface, task_type, payload_extra=payload_extra)
-    # 查询后再插入无法阻止并发请求同时看到空结果；数据库部分唯一索引负责最终仲裁。
-    # 索引仅约束 pending；queue_after_running 允许跟在运行中任务后再排队一次。
-    task.dedup_key = interface_task_dedup_key(interface.id, task_type)
-    try:
-        with db.begin_nested():
-            db.add(task)
-            db.flush()
-    except IntegrityError:
-        # 只有幂等键冲突才应走这里；其它约束错误继续抛出，避免吞掉真实数据错误。
-        if not task.dedup_key:
-            raise
-        existing = get_interface_task(db, interface.id, task_type, ["pending", "running"])
-        if existing is None:
-            raise
-        if update_pending_payload and existing.status == "pending":
-            existing.payload = task.payload
-            return True, existing
-        logger.debug("并发请求复用已创建接口任务 task=%s", summarize_agent_task(existing))
-        return False, existing
-    logger.info("创建接口任务 task=%s", summarize_agent_task(task))
-    return True, task
+    changed, task = enqueue_config_task(
+        db, interface, create_interface_task(interface, task_type, payload_extra=payload_extra), pending_task,
+        update_pending_payload=update_pending_payload,
+        queue_after_running=queue_after_running,
+    )
+    if changed:
+        logger.info("创建或更新接口任务 task=%s", summarize_agent_task(task))
+    return changed, task
 
 
 def cancel_pending_interface_deployment_tasks(db: Session, interface: models.WireGuardInterface) -> int:
     """停止或删除时取消接口尚未领取的 apply/start 任务。"""
 
-    cancelled = 0
-    driver = connection_driver_for_interface(interface)
-    for task_type in [driver.tasks.apply_config, driver.tasks.start]:
-        cancelled += cancel_pending_interface_tasks(
-            db,
-            interface.id,
-            task_type,
-            "interface deployment superseded by stop or delete",
-        )
-    return cancelled
+    tasks = connection_driver_for_interface(interface).tasks
+    return cancel_pending_config_tasks(
+        db, interface, [tasks.apply_config, tasks.start], "interface deployment superseded by stop or delete",
+    )
 
 
 def running_interface_deployment_task_id(db: Session, interface: models.WireGuardInterface) -> int | None:
     """返回接口当前运行中的 apply/start 任务，供停止任务建立依赖。"""
 
     driver = connection_driver_for_interface(interface)
-    task = db.scalar(
-        select(models.AgentTask)
-        .where(
-            models.AgentTask.node_id == interface.node_id,
-            models.AgentTask.type.in_([driver.tasks.apply_config, driver.tasks.start]),
-            models.AgentTask.status == "running",
-            models.AgentTask.payload["interface_id"].as_integer() == interface.id,
-        )
-        .order_by(models.AgentTask.id.desc())
-    )
+    task = find_config_task(db, interface, [driver.tasks.apply_config, driver.tasks.start], ["running"])
     return task.id if task is not None else None
 
 
@@ -4126,59 +2805,36 @@ def cancel_pending_interface_tasks(
 ) -> int:
     """取消指定接口的未执行任务，避免旧 payload 在清理任务之前执行。"""
 
-    now = datetime.utcnow()
-    tasks = list(
-        db.scalars(
-            select(models.AgentTask)
-            .where(
-                models.AgentTask.type == task_type,
-                models.AgentTask.status == "pending",
-                models.AgentTask.payload["interface_id"].as_integer() == interface_id,
-            )
-            .order_by(models.AgentTask.id)
-        )
+    interface = db.get(models.WireGuardInterface, interface_id)
+    if interface is None:
+        return 0
+    return cancel_pending_config_tasks(db, interface, [task_type], reason)
+
+
+def queue_interface_stop(db: Session, interface: models.WireGuardInterface) -> None:
+    """运行状态可能滞后，停止时也要取消未来的部署、等待已领取的部署。"""
+
+    cancel_pending_interface_deployment_tasks(db, interface)
+    running_id = running_interface_deployment_task_id(db, interface)
+    if interface.runtime_status in {"stopped", "stopping"} and running_id is None:
+        return
+    name = interface.name if running_id is not None else active_interface_name(interface)
+    changed, _ = enqueue_interface_task_once_with_task(
+        db, interface, WIREGUARD_TASKS.stop, {"interface_name": name, **_after(running_id, cleanup=True)},
+        update_pending_payload=running_id is not None,
     )
-    cancelled = 0
-    affected_plan_ids: set[int] = set()
-    for task in tasks:
-        updated = db.execute(
-            update(models.AgentTask)
-            .where(models.AgentTask.id == task.id, models.AgentTask.status == "pending")
-            .values(status="cancelled", result={"status": "cancelled", "reason": reason}, finished_at=now)
-            .execution_options(synchronize_session="fetch")
-        )
-        if updated.rowcount:
-            cancelled += int(updated.rowcount)
-            if task.change_plan_id is not None:
-                affected_plan_ids.add(task.change_plan_id)
-    for plan_id in affected_plan_ids:
-        plan = db.get(models.ChangePlan, plan_id)
-        if plan is not None:
-            update_change_plan_task_status(db, plan)
-    if cancelled:
-        logger.info("取消待执行接口任务 interface_id=%s task_type=%s count=%d reason=%s", interface_id, task_type, cancelled, reason)
-    return cancelled
+    if changed:
+        interface.runtime_status = "stopping"
 
 
-def mark_import_candidate_available_for_interface(
-    db: Session,
-    interface: models.WireGuardInterface,
-) -> bool:
-    """删除导入配置时释放原扫描候选，允许用户再次导入同一 wg-quick 文件。"""
+def require_stopped_for_delete(db: Session, interface: models.WireGuardInterface) -> None:
+    """不能在执行中的写入之后遗留一个已无主控记录的服务。"""
 
-    if interface.source != "imported" or not interface.import_path:
-        return False
-    candidate = db.scalar(
-        select(models.ImportCandidate).where(
-            models.ImportCandidate.node_id == interface.node_id,
-            models.ImportCandidate.path == interface.import_path,
-            models.ImportCandidate.imported.is_(True),
-        )
-    )
-    if candidate is None:
-        return False
-    candidate.imported = False
-    return True
+    tasks = [WIREGUARD_TASKS.apply_config, WIREGUARD_TASKS.start, WIREGUARD_TASKS.stop]
+    for plugin in ("udp2raw", "mimic"):
+        tasks.extend(middleware_deployment_types(plugin))
+    if interface.runtime_status != "stopped" or find_config_task(db, interface, tasks, ["running"]):
+        raise HTTPException(status_code=409, detail="wireguard interface must be stopped before delete")
 
 
 def cancel_draft_interface_change_plans(db: Session, interface_id: int) -> None:
@@ -4195,148 +2851,6 @@ def cancel_draft_interface_change_plans(db: Session, interface_id: int) -> None:
     )
 
 
-def existing_interface_names(db: Session, node_id: int) -> set[str]:
-    """返回节点下已存在的 WireGuard 接口名，用于排除重复导入候选。"""
-
-    return set(
-        db.scalars(
-            select(models.WireGuardInterface.name).where(models.WireGuardInterface.node_id == node_id)
-        )
-    )
-
-
-def normalize_import_candidate_parsed(value: Any) -> dict[str, Any] | None:
-    """验证并限制 Agent 返回的导入候选结构。
-
-    Agent 结果经过 token 鉴权仍属于外部输入；导入接口不能假设其中的
-    ``peers``、地址列表或整数始终符合解析器输出，否则一个损坏结果就能
-    让候选导入路径抛出 500 或写入不可渲染的数据。
-    """
-
-    if not isinstance(value, dict):
-        return None
-    try:
-        if not isinstance(value.get("name"), str):
-            return None
-        name = schemas._validate_linux_interface_name(value["name"])
-        private_key = value.get("private_key")
-        if private_key is not None:
-            private_key = schemas._validate_wireguard_key(private_key, "WireGuard private key")
-
-        def text_list(key: str, max_items: int = 128, max_length: int = 4096) -> list[str]:
-            items = value.get(key, [])
-            if not isinstance(items, list) or len(items) > max_items:
-                raise ValueError(f"invalid import candidate {key}")
-            normalized: list[str] = []
-            for item in items:
-                if not isinstance(item, str) or len(item) > max_length or any(ord(char) < 0x20 or ord(char) == 0x7F for char in item):
-                    raise ValueError(f"invalid import candidate {key}")
-                normalized.append(item)
-            return normalized
-
-        addresses = schemas._validate_cidrs(text_list("addresses", max_length=128))
-        dns = text_list("dns", max_length=255)
-        pre_up = text_list("pre_up")
-        post_up = text_list("post_up")
-        pre_down = text_list("pre_down")
-        post_down = text_list("post_down")
-
-        def optional_int(key: str, minimum: int, maximum: int) -> int | None:
-            raw = value.get(key)
-            if raw is None:
-                return None
-            if isinstance(raw, bool) or not isinstance(raw, int) or not minimum <= raw <= maximum:
-                raise ValueError(f"invalid import candidate {key}")
-            return raw
-
-        listen_port = optional_int("listen_port", 1, 65535)
-        mtu = optional_int("mtu", 576, 9000)
-        table = value.get("table")
-        fwmark = value.get("fwmark")
-        if table is not None and (not isinstance(table, str) or len(table) > 64 or any(ord(char) < 0x20 or ord(char) == 0x7F for char in table)):
-            raise ValueError("invalid import candidate table")
-        if fwmark is not None and (not isinstance(fwmark, str) or len(fwmark) > 64 or any(ord(char) < 0x20 or ord(char) == 0x7F for char in fwmark)):
-            raise ValueError("invalid import candidate fwmark")
-
-        peers_value = value.get("peers", [])
-        if not isinstance(peers_value, list) or len(peers_value) > 128:
-            raise ValueError("invalid import candidate peers")
-        peers: list[dict[str, Any]] = []
-        for peer in peers_value:
-            if not isinstance(peer, dict):
-                raise ValueError("invalid import candidate peer")
-            public_key = peer.get("public_key")
-            if public_key is not None:
-                public_key = schemas._validate_wireguard_key(public_key, "WireGuard public key")
-            preshared_key = peer.get("preshared_key")
-            if preshared_key is not None:
-                preshared_key = schemas._validate_wireguard_key(preshared_key, "WireGuard preshared key")
-            allowed_ips_value = peer.get("allowed_ips", [])
-            if not isinstance(allowed_ips_value, list) or len(allowed_ips_value) > 256:
-                raise ValueError("invalid import candidate allowed_ips")
-            if any(not isinstance(item, str) for item in allowed_ips_value):
-                raise ValueError("invalid import candidate allowed_ips")
-            allowed_ips = schemas._validate_cidrs(allowed_ips_value)
-            endpoint = peer.get("endpoint")
-            if endpoint is not None:
-                if not isinstance(endpoint, str) or len(endpoint) > 255 or any(ord(char) < 0x20 or ord(char) == 0x7F for char in endpoint):
-                    raise ValueError("invalid import candidate endpoint")
-                host, port = split_endpoint(endpoint)
-                if host is not None:
-                    schemas._validate_endpoint_host(host)
-                if port is not None and not 1 <= port <= 65535:
-                    raise ValueError("invalid import candidate endpoint port")
-            else:
-                host, port = None, None
-            keepalive = peer.get("persistent_keepalive")
-            if keepalive is not None and (isinstance(keepalive, bool) or not isinstance(keepalive, int) or not 0 <= keepalive <= 65535):
-                raise ValueError("invalid import candidate keepalive")
-            peer_warnings = peer.get("warnings", [])
-            if not isinstance(peer_warnings, list) or any(not isinstance(item, str) or len(item) > 500 for item in peer_warnings[:100]):
-                raise ValueError("invalid import candidate warnings")
-            peers.append({
-                "public_key": public_key,
-                "preshared_key": preshared_key,
-                "allowed_ips": allowed_ips,
-                "endpoint": endpoint,
-                "persistent_keepalive": keepalive,
-                "extras": peer.get("extras") if isinstance(peer.get("extras"), dict) else {},
-                "warnings": peer_warnings[:100],
-            })
-        warnings = value.get("warnings", [])
-        if not isinstance(warnings, list) or any(not isinstance(item, str) or len(item) > 500 for item in warnings[:100]):
-            raise ValueError("invalid import candidate warnings")
-        extras = value.get("extras") if isinstance(value.get("extras"), dict) else {}
-        return {
-            "name": name,
-            "private_key": private_key,
-            "addresses": addresses,
-            "listen_port": listen_port,
-            "dns": dns,
-            "mtu": mtu,
-            "table": table,
-            "fwmark": fwmark,
-            "pre_up": pre_up,
-            "post_up": post_up,
-            "pre_down": pre_down,
-            "post_down": post_down,
-            "extras": extras,
-            "warnings": warnings[:100],
-            "peers": peers,
-        }
-    except (TypeError, ValueError):
-        return None
-
-
-def should_offer_import_candidate(
-    candidate: models.ImportCandidate,
-    existing_names: set[str],
-) -> bool:
-    """判断扫描候选是否仍应展示给用户导入。"""
-
-    return not candidate.imported and candidate.interface_name not in existing_names
-
-
 def should_delete_node_config_file(interface: models.WireGuardInterface) -> bool:
     """判断删除 Link42 配置时是否应同步删除节点上的 wg-quick 文件。"""
 
@@ -4346,11 +2860,16 @@ def should_delete_node_config_file(interface: models.WireGuardInterface) -> bool
 def get_managed_link_bundle(
     db: Session,
     interface_id: int,
+    *,
+    writing: bool = False,
 ) -> tuple[models.WireGuardInterface, models.WireGuardInterface, models.WireGuardPeer, models.WireGuardPeer]:
-    """读取受管节点连接的双端接口和互指 peer。"""
+    """在写入事务内读取双端，避免停止和编辑各自根据过期状态下发任务。"""
 
+    if writing:
+        ensure_sqlite_transaction(db, immediate=True)
     interface = db.scalar(
         select(models.WireGuardInterface)
+        .execution_options(populate_existing=writing)
         .options(selectinload(models.WireGuardInterface.peers))
         .where(models.WireGuardInterface.id == interface_id)
     )
@@ -4365,6 +2884,7 @@ def get_managed_link_bundle(
 
     peer_interface = db.scalar(
         select(models.WireGuardInterface)
+        .execution_options(populate_existing=writing)
         .options(selectinload(models.WireGuardInterface.peers))
         .where(models.WireGuardInterface.id == local_peer.peer_interface_id)
     )
@@ -4383,6 +2903,8 @@ def enqueue_apply_config(
     db: Session,
     interface: models.WireGuardInterface,
     enable_on_boot: bool = True,
+    *,
+    after: int | None = None,
 ) -> bool:
     """幂等下发某个受管接口配置。"""
 
@@ -4402,7 +2924,7 @@ def enqueue_apply_config(
             driver.tasks.apply_config,
             "interface rename cleanup must run before apply_config",
         )
-        previous_payload = {"interface_name": previous_interface_name}
+        previous_payload = {"interface_name": previous_interface_name, **_after(after)}
         _, stop_task = enqueue_interface_task_once_with_task(
             db,
             interface,
@@ -4436,7 +2958,7 @@ def enqueue_apply_config(
         db,
         interface,
         driver.tasks.apply_config,
-        payload_extra=driver.build_apply_payload(interface, enable_on_boot=enable_on_boot),
+        payload_extra={**driver.build_apply_payload(interface, enable_on_boot=enable_on_boot), **_after(after)},
         update_pending_payload=True,
         queue_after_running=True,
     )
@@ -4456,6 +2978,7 @@ def get_replace_interface(
         raise HTTPException(status_code=404, detail="replace interface not found")
     if interface.source != "imported" or interface.managed:
         raise HTTPException(status_code=400, detail="replace interface must be unmanaged imported config")
+    require_single_peer_import(interface)
     return interface
 
 
@@ -4465,7 +2988,7 @@ def endpoint_points_to_node(endpoint_host: str | None, node: models.Node) -> boo
     return bool(endpoint_host and endpoint_host in node_endpoint_hosts(node))
 
 
-def queue_replace_interface(db: Session, interface: models.WireGuardInterface) -> None:
+def queue_replace_interface(db: Session, interface: models.WireGuardInterface) -> models.AgentTask:
     """替换旧配置时先请求 Agent 停止并删除节点文件，再删除数据库记录。"""
 
     driver = connection_driver_for_interface(interface)
@@ -4486,7 +3009,7 @@ def queue_replace_interface(db: Session, interface: models.WireGuardInterface) -
     # Replacement explicitly takes ownership; cleanup must precede the new
     # deployment even when the old interface was observation-only.
     delete_payload = {"depends_on_task_id": stop_task.id} if stop_task is not None else None
-    enqueue_interface_task_once(
+    _, cleanup = enqueue_interface_task_once_with_task(
         db,
         interface,
         driver.tasks.delete_config,
@@ -4497,6 +3020,7 @@ def queue_replace_interface(db: Session, interface: models.WireGuardInterface) -
     delete_link_monitors_where(db, models.LinkMonitor.interface_id == interface.id)
     cancel_draft_interface_change_plans(db, interface.id)
     db.delete(interface)
+    return cleanup
 
 
 def node_endpoint_hosts(node: models.Node) -> list[str]:
@@ -4544,6 +3068,7 @@ def require_managed_link_endpoints(
     peer_node: models.Node,
     local_endpoint_host: str | None,
     peer_endpoint_host: str | None,
+    middleware: dict | None = None,
 ) -> tuple[str | None, str | None]:
     """校验受管连接入口地址；至少一端可拨入，另一端可因 NAT 或不对称出入口留空。"""
 
@@ -4557,7 +3082,8 @@ def require_managed_link_endpoints(
         peer_endpoint_host,
         "peer endpoint address is not registered on node",
     )
-    if not local_endpoint and not peer_endpoint:
+    proxy_host = middleware and middleware.get("type") == "udp2raw" and middleware.get("server_connect_host")
+    if not local_endpoint and not peer_endpoint and not proxy_host:
         raise HTTPException(status_code=400, detail="at least one endpoint address is required")
     return local_endpoint, peer_endpoint
 
@@ -4661,11 +3187,10 @@ def login_endpoint(
 
 
 @app.post("/api/auth/logout")
-def logout(response: Response, db: Session = Depends(get_db)) -> dict[str, str]:
+def logout(request: Request, response: Response, db: Session = Depends(get_db)) -> dict[str, str]:
     """退出当前 Web 管理端会话。"""
 
-    clear_web_session(db)
-    db.commit()
+    end_web_session(request, db)
     clear_web_session_cookie(response)
     return {"status": "logged out"}
 
@@ -4951,7 +3476,7 @@ def request_agent_upgrade(
         },
     )
     try:
-        with db.begin_nested():
+        with transaction_savepoint(db):
             db.add(task)
             db.flush()
     except IntegrityError:
@@ -5019,22 +3544,14 @@ def update_node(
     node = db.get(models.Node, node_id)
     if node is None:
         raise HTTPException(status_code=404, detail="node not found")
-    duplicate = db.scalar(
-        select(models.Node).where(models.Node.name == payload.name, models.Node.id != node_id)
-    )
-    if duplicate:
-        raise HTTPException(status_code=409, detail="node name already exists")
-
-    node.name = payload.name
-    node.hostname = payload.hostname
-    node.region = (payload.region or "").strip() or None
-    node.management_ip = payload.management_ip
-    node.public_ip = payload.public_ip
-    node.endpoint_ips = payload.endpoint_ips
-    node.topology_endpoint = (payload.topology_endpoint or "").strip() or (payload.endpoint_ips[0] if payload.endpoint_ips else None)
-    node.github_proxy_url = payload.github_proxy_url
-    if "internal_ipv4s" in payload.model_fields_set:
-        node.internal_ipv4s = payload.internal_ipv4s
+    values = payload.model_dump(exclude_unset=True)
+    if "region" in values:
+        values["region"] = values["region"] or None
+    if "topology_endpoint" in values and not values["topology_endpoint"]:
+        endpoints = values.get("endpoint_ips", node.endpoint_ips) or []
+        values["topology_endpoint"] = endpoints[0] if endpoints else None
+    for key, value in values.items():
+        setattr(node, key, value)
     commit_unique_or_conflict(db, "node name already exists")
     db.refresh(node)
     logger.info("更新节点 node_id=%s name=%s region=%s endpoint_count=%d", node.id, node.name, node.region, len(node.endpoint_ips or []))
@@ -5045,8 +3562,10 @@ def update_node(
 def list_nodes(db: Session = Depends(get_db)) -> list[schemas.NodeRead]:
     """列出所有节点。"""
 
-    nodes = list(db.scalars(select(models.Node).order_by(models.Node.id)))
-    now = datetime.utcnow()
+    nodes = list(db.scalars(
+        select(models.Node).options(selectinload(models.Node.ipv4_addresses)).order_by(models.Node.id)
+    ))
+    now = utc_now()
     return [node_read_with_runtime_status(node, now=now) for node in nodes]
 
 
@@ -5128,8 +3647,25 @@ def list_node_connections(node_id: int, db: Session = Depends(get_db)) -> list[s
             .order_by(models.Connection.id)
         )
     )
-    connections = [wireguard_connection_read(db, interface) for interface in wireguard_interfaces]
-    connections.extend(gre_connection_read(db, connection) for connection in gre_connections)
+    peer_ids = {
+        p.peer_interface_id for interface in wireguard_interfaces for p in interface.peers
+        if p.source == "managed-node" and p.peer_interface_id
+    }
+    peers = {
+        item.id: item for item in db.scalars(
+            select(models.WireGuardInterface)
+            .options(selectinload(models.WireGuardInterface.node), selectinload(models.WireGuardInterface.peers))
+            .where(models.WireGuardInterface.id.in_(peer_ids))
+        )
+    } if peer_ids else {}
+    summaries = load_monitor_summaries(
+        db, interface_ids=[interface.id for interface in wireguard_interfaces] + list(peers),
+        endpoint_ids=[ep.id for link in gre_connections for ep in link.endpoints],
+    )
+    connections = [
+        wireguard_connection_read(db, interface, summaries, peers) for interface in wireguard_interfaces
+    ]
+    connections.extend(gre_connection_read(db, connection, summaries) for connection in gre_connections)
     return connections
 
 
@@ -5286,8 +3822,8 @@ def update_connection(
         payload.peer_interface_name,
         exclude_connection_endpoint_id=peer_endpoint.id,
     )
-    record_endpoint_rename(local_endpoint, payload.local_interface_name)
-    record_endpoint_rename(peer_endpoint, payload.peer_interface_name)
+    record_rename(db, local_endpoint, payload.local_interface_name)
+    record_rename(db, peer_endpoint, payload.peer_interface_name)
     local_endpoint.interface_name = payload.local_interface_name
     local_endpoint.tunnel_ips = payload.local_tunnel_ips
     local_endpoint.mtu = mtu
@@ -5333,7 +3869,7 @@ def update_manual_connection(
         payload.interface_name,
         exclude_connection_endpoint_id=endpoint.id,
     )
-    record_endpoint_rename(endpoint, payload.interface_name)
+    record_rename(db, endpoint, payload.interface_name)
     endpoint.interface_name = payload.interface_name
     endpoint.tunnel_ips = payload.tunnel_ips
     endpoint.mtu = gre_effective_mtu(payload.mtu, outer_ip_version)
@@ -5362,6 +3898,7 @@ def start_connection(raw_connection_ref: str, db: Session = Depends(get_db)) -> 
         outer_local_ip = str(json_object(endpoint.protocol_config).get("outer_local_ip") or "").strip()
         outer_ip_version = ipaddress.ip_address(outer_local_ip).version if outer_local_ip else 4
         require_gre_supported(node, outer_ip_version)
+        require_not_stopping(db, endpoint)
         create_connection_endpoint_task(db, endpoint, GRE_TASKS.start)
         endpoint.runtime_status = "starting"
     connection.status = "starting"
@@ -5476,140 +4013,7 @@ def list_node_plugins_for_node(node_id: int, db: Session = Depends(get_db)) -> l
     ]
 
 
-def port_inventory_setting_for_node(node_id: int, db: Session) -> models.PortInventorySetting:
-    """读取节点端口台账设置，不存在时创建空设置记录。"""
-
-    setting = db.scalar(select(models.PortInventorySetting).where(models.PortInventorySetting.node_id == node_id))
-    if setting is None:
-        setting = models.PortInventorySetting(node_id=node_id)
-        db.add(setting)
-        flush_unique_or_conflict(db, "port inventory setting already exists")
-    return setting
-
-
-def validate_port_inventory_range(range_start: int | None, range_end: int | None) -> None:
-    """校验端口台账范围起止顺序。"""
-
-    if range_start is None or range_end is None:
-        return
-    if range_start > range_end:
-        raise HTTPException(status_code=400, detail="range_start must be less than or equal to range_end")
-
-
-def validate_port_inventory_entry(node_id: int, protocol: str, port: int, db: Session, exclude_id: int | None = None) -> None:
-    """校验端口台账条目是否在范围内且不与现有条目重复。"""
-
-    setting = db.scalar(select(models.PortInventorySetting).where(models.PortInventorySetting.node_id == node_id))
-    if setting and setting.range_start is not None and setting.range_end is not None:
-        if not setting.range_start <= port <= setting.range_end:
-            raise HTTPException(status_code=400, detail="port is outside configured range")
-    duplicate_query = select(models.PortInventoryEntry).where(
-        models.PortInventoryEntry.node_id == node_id,
-        models.PortInventoryEntry.protocol == protocol,
-        models.PortInventoryEntry.port == port,
-    )
-    if exclude_id is not None:
-        duplicate_query = duplicate_query.where(models.PortInventoryEntry.id != exclude_id)
-    duplicate = db.scalar(duplicate_query)
-    if duplicate is not None:
-        raise HTTPException(status_code=409, detail="port entry already exists")
-
-
-@app.get("/api/nodes/{node_id}/port-inventory", response_model=schemas.PortInventoryRead)
-def get_port_inventory(node_id: int, q: str | None = None, db: Session = Depends(get_db)) -> schemas.PortInventoryRead:
-    """读取节点端口台账。"""
-
-    node = db.get(models.Node, node_id)
-    if node is None:
-        raise HTTPException(status_code=404, detail="node not found")
-    setting = port_inventory_setting_for_node(node_id, db)
-    query = select(models.PortInventoryEntry).where(models.PortInventoryEntry.node_id == node_id)
-    if q:
-        text = f"%{q.strip()}%"
-        query = query.where(
-            (models.PortInventoryEntry.purpose.like(text))
-            | (models.PortInventoryEntry.protocol.like(text))
-            | (models.PortInventoryEntry.detected_process.like(text))
-            | (models.PortInventoryEntry.detected_source.like(text))
-            | (models.PortInventoryEntry.port.cast(String).like(text))
-        )
-    entries = list(db.scalars(query.order_by(models.PortInventoryEntry.port, models.PortInventoryEntry.protocol)))
-    db.commit()
-    return schemas.PortInventoryRead(
-        setting=schemas.PortInventorySettingRead(range_start=setting.range_start, range_end=setting.range_end),
-        entries=entries,
-    )
-
-
-@app.put("/api/nodes/{node_id}/port-inventory/range", response_model=schemas.PortInventorySettingRead)
-def update_port_inventory_range(
-    node_id: int,
-    payload: schemas.PortInventorySettingUpdate,
-    db: Session = Depends(get_db),
-) -> schemas.PortInventorySettingRead:
-    """保存节点端口台账范围。"""
-
-    if db.get(models.Node, node_id) is None:
-        raise HTTPException(status_code=404, detail="node not found")
-    validate_port_inventory_range(payload.range_start, payload.range_end)
-    setting = port_inventory_setting_for_node(node_id, db)
-    setting.range_start = payload.range_start
-    setting.range_end = payload.range_end
-    db.commit()
-    return schemas.PortInventorySettingRead(range_start=setting.range_start, range_end=setting.range_end)
-
-
-@app.post("/api/nodes/{node_id}/port-inventory/entries", response_model=schemas.PortInventoryEntryRead)
-def create_port_inventory_entry(
-    node_id: int,
-    payload: schemas.PortInventoryEntryCreate,
-    db: Session = Depends(get_db),
-) -> models.PortInventoryEntry:
-    """新增端口台账条目。"""
-
-    if db.get(models.Node, node_id) is None:
-        raise HTTPException(status_code=404, detail="node not found")
-    validate_port_inventory_entry(node_id, payload.protocol, payload.port, db)
-    entry = models.PortInventoryEntry(node_id=node_id, **payload.model_dump())
-    db.add(entry)
-    commit_unique_or_conflict(db, "port inventory entry already exists")
-    db.refresh(entry)
-    return entry
-
-
-@app.patch("/api/nodes/{node_id}/port-inventory/entries/{entry_id}", response_model=schemas.PortInventoryEntryRead)
-def update_port_inventory_entry(
-    node_id: int,
-    entry_id: int,
-    payload: schemas.PortInventoryEntryUpdate,
-    db: Session = Depends(get_db),
-) -> models.PortInventoryEntry:
-    """修改端口台账条目。"""
-
-    entry = db.get(models.PortInventoryEntry, entry_id)
-    if entry is None or entry.node_id != node_id:
-        raise HTTPException(status_code=404, detail="port entry not found")
-    data = payload.model_dump(exclude_unset=True)
-    protocol = data.get("protocol", entry.protocol)
-    port = data.get("port", entry.port)
-    validate_port_inventory_entry(node_id, protocol, port, db, exclude_id=entry.id)
-    for key, value in data.items():
-        setattr(entry, key, value)
-    commit_unique_or_conflict(db, "port inventory entry already exists")
-    db.refresh(entry)
-    return entry
-
-
-@app.delete("/api/nodes/{node_id}/port-inventory/entries/{entry_id}")
-def delete_port_inventory_entry(node_id: int, entry_id: int, db: Session = Depends(get_db)) -> dict[str, str]:
-    """删除端口台账条目。"""
-
-    entry = db.get(models.PortInventoryEntry, entry_id)
-    if entry is None or entry.node_id != node_id:
-        raise HTTPException(status_code=404, detail="port entry not found")
-    db.delete(entry)
-    db.commit()
-    return {"status": "deleted"}
+app.include_router(port_inventory_router)
 
 
 @app.post("/api/nodes/{node_id}/plugins/{plugin_type}/{action}", response_model=schemas.NodePluginActionResult)
@@ -5657,7 +4061,7 @@ def request_node_plugin_action(
         dedup_key=dedup_key,
     )
     try:
-        with db.begin_nested():
+        with transaction_savepoint(db):
             db.add(task)
             db.flush()
     except IntegrityError:
@@ -5775,6 +4179,12 @@ def delete_node(node_id: int, db: Session = Depends(get_db)) -> dict[str, str]:
         delete(models.LookingGlassQuery).where(models.LookingGlassQuery.node_id == node_id),
         execution_options={"synchronize_session": False},
     )
+    # 首次写入后再核对队列，此时 SQLite 已串行化本事务和并发的入队请求。
+    try:
+        require_node_cleanup_finished(db, node_id)
+    except HTTPException:
+        db.rollback()
+        raise
     for model in [
         models.NodeIPv4Address,
         models.ImportCandidate,
@@ -5862,7 +4272,7 @@ def install_node_middleware(
         },
     )
     try:
-        with db.begin_nested():
+        with transaction_savepoint(db):
             db.add(task)
             db.flush()
     except IntegrityError:
@@ -5911,6 +4321,10 @@ def create_interface(
         managed=True,
     )
     set_extra_value(interface, "custom_config", payload.interface_custom_config)
+    if payload.peer is not None:
+        peer = models.WireGuardPeer()
+        apply_peer_fields(peer, payload.peer)
+        interface.peers.append(peer)
     db.add(interface)
     commit_unique_or_conflict(db, "interface name already exists on node")
     db.refresh(interface)
@@ -5947,6 +4361,7 @@ def create_managed_link(
         peer_node,
         payload.local_endpoint_host,
         payload.peer_endpoint_host,
+        middleware,
     )
 
     peer_interface_name = payload.peer_interface_name or payload.local_interface_name
@@ -5972,11 +4387,8 @@ def create_managed_link(
     cleanup_by_node: dict[int, int] = {}
     for replaced in [replace_local, replace_peer]:
         if replaced is not None:
-            replaced_node_id, replaced_id = replaced.node_id, replaced.id
-            queue_replace_interface(db, replaced)
-            cleanup_task = get_interface_task(db, replaced_id, WIREGUARD_TASKS.delete_config, ["pending", "running"])
-            if cleanup_task is not None:
-                cleanup_by_node[replaced_node_id] = cleanup_task.id
+            cleanup_task = queue_replace_interface(db, replaced)
+            cleanup_by_node[replaced.node_id] = cleanup_task.id
     if replace_local or replace_peer:
         db.flush()
 
@@ -6010,6 +4422,10 @@ def create_managed_link(
     )
     db.add_all([local_interface, peer_interface])
     flush_unique_or_conflict(db, "interface name already exists on node")
+    # 双端共用一个与自增主键无关的实例名，避免复用已删连接的中间层服务。
+    instance = f"link42-{local_interface.extras['config_instance']}"
+    for interface in (local_interface, peer_interface):
+        set_extra_value(interface, "middleware_instance", instance)
     local_peer = models.WireGuardPeer(
         interface=local_interface,
         peer_node_id=payload.peer_node_id,
@@ -6038,8 +4454,8 @@ def create_managed_link(
     set_extra_value(peer_interface, "custom_config", payload.peer_interface_custom_config)
     set_extra_value(local_peer, "custom_config", payload.local_peer_custom_config)
     set_extra_value(peer_peer, "custom_config", payload.peer_peer_custom_config)
-    set_extra_object(local_interface, "middleware", middleware)
-    set_extra_object(peer_interface, "middleware", middleware)
+    store_link_settings(local_interface, middleware, local_endpoint, payload.local_endpoint_port)
+    store_link_settings(peer_interface, reverse_middleware(middleware), peer_endpoint, payload.peer_endpoint_port)
     apply_middleware_to_peers(
         middleware,
         local_interface,
@@ -6053,23 +4469,10 @@ def create_managed_link(
     )
     db.add_all([local_peer, peer_peer])
     flush_unique_or_conflict(db, "wireguard peer already exists")
-    enqueue_middleware_tasks(
-        db,
-        middleware,
-        local_interface,
-        peer_interface,
-        local_endpoint,
-        peer_endpoint,
-        payload.local_endpoint_port,
-        payload.peer_endpoint_port,
+    enqueue_managed_deployment(
+        db, middleware, local_interface, peer_interface, local_endpoint, peer_endpoint,
+        payload.local_endpoint_port, payload.peer_endpoint_port, cleanup_by_node,
     )
-    for target in [local_interface, peer_interface]:
-        enqueue_apply_config(db, target)
-        cleanup_id = cleanup_by_node.get(target.node_id)
-        if cleanup_id:
-            apply_task = get_interface_task(db, target.id, WIREGUARD_TASKS.apply_config, ["pending"])
-            if apply_task is not None:
-                apply_task.payload = {**json_object(apply_task.payload), "depends_on_task_id": cleanup_id}
     commit_unique_or_conflict(db, "interface name already exists on node")
     db.refresh(local_interface)
     db.refresh(peer_interface)
@@ -6098,7 +4501,8 @@ def list_interfaces(node_id: int, db: Session = Depends(get_db)) -> list[schemas
             .order_by(models.WireGuardInterface.name)
         )
     )
-    return [interface_read(db, interface) for interface in interfaces]
+    summaries = load_monitor_summaries(db, interface_ids=[interface.id for interface in interfaces])
+    return [interface_read(db, interface, summaries) for interface in interfaces]
 
 
 @app.get("/api/wireguard/interfaces/{interface_id}", response_model=schemas.InterfaceRead)
@@ -6132,36 +4536,12 @@ def upsert_interface_link_monitor(
 ) -> schemas.LinkMonitorRead:
     """创建或覆盖配置的链路监测目标。"""
 
-    interface = db.scalar(
-        select(models.WireGuardInterface)
-        .options(selectinload(models.WireGuardInterface.peers))
-        .where(models.WireGuardInterface.id == interface_id)
-    )
-    if interface is None:
-        raise HTTPException(status_code=404, detail="interface not found")
+    interface = get_wireguard_config_or_404(interface_id, db)
     require_online_node(db, interface.node_id)
-    monitor = interface_monitor(db, interface_id)
-    now = datetime.utcnow()
-    name = (payload.name or f"{interface.name} latency").strip()
-    if monitor is None:
-        monitor = models.LinkMonitor(
-            node_id=interface.node_id,
-            interface_id=interface.id,
-            name=name,
-            target_host=payload.target_host,
-            interval_seconds=payload.interval_seconds,
-            retention_days=payload.retention_days,
-            enabled=payload.enabled,
-            next_due_at=now if payload.enabled else None,
-        )
-        db.add(monitor)
-    else:
-        monitor.name = name
-        monitor.target_host = payload.target_host
-        monitor.interval_seconds = payload.interval_seconds
-        monitor.retention_days = payload.retention_days
-        monitor.enabled = payload.enabled
-        monitor.next_due_at = now if payload.enabled else None
+    monitor = configure_monitor(
+        db, interface_monitor(db, interface_id), payload, node_id=interface.node_id,
+        default_name=f"{interface.name} latency", interface_id=interface.id,
+    )
     commit_unique_or_conflict(db, "link monitor already exists for this interface")
     db.refresh(monitor)
     return monitor_read_basic(monitor)
@@ -6190,28 +4570,10 @@ def upsert_connection_endpoint_link_monitor(
     if endpoint is None:
         raise HTTPException(status_code=404, detail="connection endpoint not found")
     require_online_node(db, endpoint.node_id)
-    monitor = connection_endpoint_monitor(db, endpoint_id)
-    now = datetime.utcnow()
-    name = (payload.name or f"{endpoint.interface_name} latency").strip()
-    if monitor is None:
-        monitor = models.LinkMonitor(
-            node_id=endpoint.node_id,
-            connection_endpoint_id=endpoint.id,
-            name=name,
-            target_host=payload.target_host,
-            interval_seconds=payload.interval_seconds,
-            retention_days=payload.retention_days,
-            enabled=payload.enabled,
-            next_due_at=now if payload.enabled else None,
-        )
-        db.add(monitor)
-    else:
-        monitor.name = name
-        monitor.target_host = payload.target_host
-        monitor.interval_seconds = payload.interval_seconds
-        monitor.retention_days = payload.retention_days
-        monitor.enabled = payload.enabled
-        monitor.next_due_at = now if payload.enabled else None
+    monitor = configure_monitor(
+        db, connection_endpoint_monitor(db, endpoint_id), payload, node_id=endpoint.node_id,
+        default_name=f"{endpoint.interface_name} latency", endpoint_id=endpoint.id,
+    )
     commit_unique_or_conflict(db, "link monitor already exists for this endpoint")
     db.refresh(monitor)
     return monitor_read_basic(monitor)
@@ -6229,12 +4591,7 @@ def update_link_monitor(
     if monitor is None:
         raise HTTPException(status_code=404, detail="link monitor not found")
     require_online_node(db, monitor.node_id)
-    monitor.name = (payload.name or monitor.name).strip()
-    monitor.target_host = payload.target_host
-    monitor.interval_seconds = payload.interval_seconds
-    monitor.retention_days = payload.retention_days
-    monitor.enabled = payload.enabled
-    monitor.next_due_at = datetime.utcnow() if payload.enabled else None
+    configure_monitor(db, monitor, payload, node_id=monitor.node_id, default_name=monitor.name)
     db.commit()
     db.refresh(monitor)
     return monitor_read_basic(monitor)
@@ -6264,17 +4621,8 @@ def get_link_monitor_samples(
     if monitor is None:
         raise HTTPException(status_code=404, detail="link monitor not found")
     parsed_window = parse_monitor_window(window)
-    since = datetime.utcnow() - parsed_window
-    samples = list(
-        db.scalars(
-            select(models.LinkMonitorSample)
-            .where(models.LinkMonitorSample.monitor_id == monitor_id, models.LinkMonitorSample.checked_at >= since)
-            .order_by(models.LinkMonitorSample.checked_at.desc())
-            .limit(LINK_MONITOR_SAMPLE_LIMIT)
-        )
-    )
-    samples.sort(key=lambda sample: sample.checked_at)
-    summary = summarize_monitor(db, monitor, parsed_window)
+    samples = recent_samples(db, monitor_id, parsed_window, LINK_MONITOR_SAMPLE_LIMIT)
+    summary = summarize_samples(monitor, samples)
     monitor_data = schemas.LinkMonitorRead.model_validate(monitor)
     monitor_data.summary = summary
     return schemas.LinkMonitorSamplesResponse(
@@ -6289,13 +4637,7 @@ def get_managed_link(interface_id: int, db: Session = Depends(get_db)) -> dict[s
     """读取受管节点连接的双端配置。"""
 
     local_interface, peer_interface, local_peer, peer_peer = get_managed_link_bundle(db, interface_id)
-    return {
-        "local_interface": local_interface,
-        "peer_interface": peer_interface,
-        "local_peer": local_peer,
-        "peer_peer": peer_peer,
-        "middleware": managed_link_middleware(local_interface),
-    }
+    return managed_link_view(db, local_interface, peer_interface, local_peer, peer_peer)
 
 
 @app.patch("/api/wireguard/configs/{interface_id}/managed-link", response_model=schemas.ManagedLinkRead)
@@ -6307,23 +4649,27 @@ def update_managed_link(
     """编辑受管节点连接，并直接下发双方配置。"""
 
     validate_wireguard_ipv6_mtu(payload.mtu, payload.local_tunnel_ips, payload.peer_tunnel_ips)
-    local_interface, peer_interface, local_peer, peer_peer = get_managed_link_bundle(db, interface_id)
-    old_middleware = managed_link_middleware(local_interface)
+    local_interface, peer_interface, local_peer, peer_peer = get_managed_link_bundle(db, interface_id, writing=True)
+    for interface in (local_interface, peer_interface):
+        if interface.runtime_status == "stopping":
+            require_not_stopping(db, interface)
+    old_middleware = oriented_middleware(db, local_interface, peer_interface)
     local_node = require_online_node(db, local_interface.node_id)
     peer_node = require_online_node(db, peer_interface.node_id)
-    middleware = normalize_middleware_config(payload.udp2raw, payload.mimic)
+    middleware = normalize_middleware_config(payload.udp2raw, payload.mimic, old_middleware)
     validate_udp2raw_port_conflicts(middleware, payload.local_listen_port, payload.peer_listen_port)
     local_endpoint, peer_endpoint = require_managed_link_endpoints(
         local_node,
         peer_node,
         payload.local_endpoint_host,
         payload.peer_endpoint_host,
+        middleware,
     )
     ensure_unique_interface_name(db, local_interface.node_id, payload.local_interface_name, local_interface.id)
     ensure_unique_interface_name(db, peer_interface.node_id, payload.peer_interface_name, peer_interface.id)
 
-    record_interface_rename(local_interface, payload.local_interface_name)
-    record_interface_rename(peer_interface, payload.peer_interface_name)
+    record_rename(db, local_interface, payload.local_interface_name)
+    record_rename(db, peer_interface, payload.peer_interface_name)
     local_interface.name = payload.local_interface_name
     local_interface.tunnel_ips = payload.local_tunnel_ips
     local_interface.listen_port = payload.local_listen_port
@@ -6349,8 +4695,8 @@ def update_managed_link(
     set_extra_value(peer_interface, "custom_config", payload.peer_interface_custom_config)
     set_extra_value(local_peer, "custom_config", payload.local_peer_custom_config)
     set_extra_value(peer_peer, "custom_config", payload.peer_peer_custom_config)
-    set_extra_object(local_interface, "middleware", middleware)
-    set_extra_object(peer_interface, "middleware", middleware)
+    store_link_settings(local_interface, middleware, local_endpoint, payload.local_endpoint_port)
+    store_link_settings(peer_interface, reverse_middleware(middleware), peer_endpoint, payload.peer_endpoint_port)
     apply_middleware_to_peers(
         middleware,
         local_interface,
@@ -6363,21 +4709,11 @@ def update_managed_link(
         payload.peer_endpoint_port,
     )
 
-    enqueue_middleware_cleanup_tasks(db, old_middleware, middleware, local_interface, peer_interface)
-    enqueue_middleware_tasks(
-        db,
-        middleware,
-        local_interface,
-        peer_interface,
-        local_endpoint,
-        peer_endpoint,
-        payload.local_endpoint_port,
-        payload.peer_endpoint_port,
+    cleanup_by_node = enqueue_middleware_cleanup_tasks(db, old_middleware, middleware, local_interface, peer_interface)
+    enqueue_managed_deployment(
+        db, middleware, local_interface, peer_interface, local_endpoint, peer_endpoint,
+        payload.local_endpoint_port, payload.peer_endpoint_port, cleanup_by_node,
     )
-    if enqueue_apply_config(db, local_interface):
-        local_interface.runtime_status = "starting"
-    if enqueue_apply_config(db, peer_interface):
-        peer_interface.runtime_status = "starting"
     commit_unique_or_conflict(db, "interface name already exists on node")
     db.refresh(local_interface)
     db.refresh(peer_interface)
@@ -6389,74 +4725,66 @@ def update_managed_link(
         peer_interface.id,
         (middleware or {}).get("type"),
     )
-    return {
-        "local_interface": local_interface,
-        "peer_interface": peer_interface,
-        "local_peer": local_peer,
-        "peer_peer": peer_peer,
-        "middleware": managed_link_middleware(local_interface),
-    }
+    return managed_link_view(db, local_interface, peer_interface, local_peer, peer_peer)
 
 
 @app.post("/api/wireguard/configs/{interface_id}/managed-link/start", response_model=schemas.ManagedLinkRead)
 def start_managed_link(interface_id: int, db: Session = Depends(get_db)) -> dict[str, object]:
     """同时启动受管连接双方。"""
 
-    local_interface, peer_interface, local_peer, peer_peer = get_managed_link_bundle(db, interface_id)
+    local_interface, peer_interface, local_peer, peer_peer = get_managed_link_bundle(db, interface_id, writing=True)
     require_online_node(db, local_interface.node_id)
     require_online_node(db, peer_interface.node_id)
-    middleware = managed_link_middleware(local_interface)
-    if middleware:
-        for interface, task_type, task_payload in middleware_task_payloads(middleware, local_interface, peer_interface, "start"):
-            enqueue_interface_task_once(db, interface, task_type, task_payload)
-    for interface in [local_interface, peer_interface]:
-        if interface.runtime_status not in ["running", "starting"]:
-            driver = connection_driver_for_interface(interface)
-            if enqueue_interface_task_once(db, interface, driver.tasks.start):
+    middleware = oriented_middleware(db, local_interface, peer_interface)
+    restart = set()
+    redeploy = set()
+    for interface in (local_interface, peer_interface):
+        require_not_stopping(db, interface)
+        if interface.runtime_status in {"running", "starting"}:
+            continue
+        latest = find_config_task(
+            db, interface, [WIREGUARD_TASKS.apply_config], ["pending", "running", "succeeded", "failed", "cancelled"],
+        )
+        if latest is not None and latest.status in {"cancelled", "failed"}:
+            # 上次部署中断时，节点可能没有文件，或仍保留旧端口和代理配置。
+            redeploy.add(interface.node_id)
+        elif latest is None or latest.status == "succeeded":
+            restart.add(interface.node_id)
+    if redeploy:
+        local_host, local_port = managed_endpoint(local_interface, peer_peer, middleware, "local")
+        peer_host, peer_port = managed_endpoint(peer_interface, local_peer, middleware, "peer")
+        enqueue_managed_deployment(
+            db, middleware, local_interface, peer_interface, local_host, peer_host,
+            local_port, peer_port, {}, only_nodes=redeploy,
+        )
+
+    before_start = {}
+    for interface, task_type, task_payload in middleware_task_payloads(middleware, local_interface, peer_interface, "start"):
+        if interface.node_id in restart:
+            _, task = enqueue_interface_task_once_with_task(db, interface, task_type, task_payload)
+            before_start[interface.id] = task.id
+    for interface in (local_interface, peer_interface):
+        if interface.node_id in restart:
+            if enqueue_interface_task_once(db, interface, WIREGUARD_TASKS.start, _after(before_start.get(interface.id))):
                 interface.runtime_status = "starting"
     db.commit()
-    return {
-        "local_interface": local_interface,
-        "peer_interface": peer_interface,
-        "local_peer": local_peer,
-        "peer_peer": peer_peer,
-        "middleware": middleware,
-    }
+    return managed_link_view(db, local_interface, peer_interface, local_peer, peer_peer)
 
 
 @app.post("/api/wireguard/configs/{interface_id}/managed-link/stop", response_model=schemas.ManagedLinkRead)
 def stop_managed_link(interface_id: int, db: Session = Depends(get_db)) -> dict[str, object]:
     """同时断开受管连接双方。"""
 
-    local_interface, peer_interface, local_peer, peer_peer = get_managed_link_bundle(db, interface_id)
+    local_interface, peer_interface, local_peer, peer_peer = get_managed_link_bundle(db, interface_id, writing=True)
     require_online_node(db, local_interface.node_id)
     require_online_node(db, peer_interface.node_id)
-    middleware = managed_link_middleware(local_interface)
-    for interface in [local_interface, peer_interface]:
-        if interface.runtime_status not in ["stopped", "stopping"]:
-            driver = connection_driver_for_interface(interface)
-            cancel_pending_interface_deployment_tasks(db, interface)
-            running_id = running_interface_deployment_task_id(db, interface)
-            changed, _ = enqueue_interface_task_once_with_task(
-                db,
-                interface,
-                driver.tasks.stop,
-                payload_extra={"depends_on_task_id": running_id, "continue_after_dependency_failure": True} if running_id is not None else None,
-                update_pending_payload=True,
-            )
-            if changed:
-                interface.runtime_status = "stopping"
+    middleware = oriented_middleware(db, local_interface, peer_interface)
+    for interface in (local_interface, peer_interface):
+        queue_interface_stop(db, interface)
     if middleware:
-        for interface, task_type, task_payload in middleware_task_payloads(middleware, local_interface, peer_interface, "stop"):
-            enqueue_interface_task_once(db, interface, task_type, task_payload)
+        enqueue_middleware_stops(db, middleware, local_interface, peer_interface)
     db.commit()
-    return {
-        "local_interface": local_interface,
-        "peer_interface": peer_interface,
-        "local_peer": local_peer,
-        "peer_peer": peer_peer,
-        "middleware": middleware,
-    }
+    return managed_link_view(db, local_interface, peer_interface, local_peer, peer_peer)
 
 
 @app.delete("/api/wireguard/configs/{interface_id}/managed-link")
@@ -6467,53 +4795,27 @@ def delete_managed_link(
 ) -> dict[str, str]:
     """同时删除受管连接双方；必须先断开双方接口。"""
 
-    local_interface, peer_interface, local_peer, peer_peer = get_managed_link_bundle(db, interface_id)
+    local_interface, peer_interface, local_peer, peer_peer = get_managed_link_bundle(db, interface_id, writing=True)
     require_online_node(db, local_interface.node_id)
     require_online_node(db, peer_interface.node_id)
-    if any(interface.runtime_status in ["running", "starting", "stopping"] for interface in [local_interface, peer_interface]):
-        raise HTTPException(status_code=409, detail="wireguard interface must be stopped before delete")
-    middleware = managed_link_middleware(local_interface)
+    for interface in (local_interface, peer_interface):
+        require_stopped_for_delete(db, interface)
+    middleware = oriented_middleware(db, local_interface, peer_interface)
+    prerequisites = {}
     if middleware and delete_node_config:
-        middleware_stop_tasks: dict[int, models.AgentTask] = {}
-        for target_interface, stop_type, stop_payload in middleware_task_payloads(
-            middleware,
-            local_interface,
-            peer_interface,
-            "stop",
-        ):
-            _, stop_task = enqueue_interface_task_once_with_task(
-                db,
-                target_interface,
-                stop_type,
-                stop_payload,
-                update_pending_payload=True,
-            )
-            if stop_task is not None:
-                middleware_stop_tasks[target_interface.id] = stop_task
-        for target_interface, task_type, task_payload in middleware_task_payloads(
-            middleware,
-            local_interface,
-            peer_interface,
-            "delete",
-        ):
-            dependency = middleware_stop_tasks.get(target_interface.id)
-            payload = {**task_payload}
-            if dependency is not None:
-                payload["depends_on_task_id"] = dependency.id
-                payload["continue_after_dependency_failure"] = True
-            enqueue_interface_task_once(
-                db,
-                target_interface,
-                task_type,
-                payload,
-                update_pending_payload=True,
-            )
-    for interface in [local_interface, peer_interface]:
+        prerequisites = enqueue_middleware_cleanup_tasks(db, middleware, None, local_interface, peer_interface)
+    for interface in (local_interface, peer_interface):
         cancel_pending_interface_deployment_tasks(db, interface)
+        if middleware and not delete_node_config:
+            cancel_pending_config_tasks(
+                db, interface, middleware_deployment_types(middleware["type"]), "managed link deleted",
+            )
         mark_import_candidate_available_for_interface(db, interface)
         if delete_node_config and should_delete_node_config_file(interface):
-            driver = connection_driver_for_interface(interface)
-            enqueue_interface_task_once(db, interface, driver.tasks.delete_config)
+            enqueue_interface_task_once(
+                db, interface, WIREGUARD_TASKS.delete_config,
+                {"interface_name": active_interface_name(interface), **_after(prerequisites.get(interface.node_id))},
+            )
 
     delete_link_monitors_where(
         db,
@@ -6541,28 +4843,29 @@ def update_interface(
 ) -> models.WireGuardInterface:
     """修改已有 WireGuard 点对点配置的期望状态。"""
 
-    validate_wireguard_ipv6_mtu(payload.mtu, payload.tunnel_ips)
-    interface = db.get(models.WireGuardInterface, interface_id)
-    if interface is None:
-        raise HTTPException(status_code=404, detail="interface not found")
+    interface = get_wireguard_config_or_404(interface_id, db)
+    require_individual_config(interface)
     require_online_node(db, interface.node_id)
+    fields = payload.model_fields_set
+    validate_wireguard_ipv6_mtu(
+        payload.mtu if "mtu" in fields else interface.mtu,
+        payload.tunnel_ips if "tunnel_ips" in fields else interface.tunnel_ips,
+    )
     ensure_unique_interface_name(db, interface.node_id, payload.name, exclude_interface_id=interface.id)
 
-    record_interface_rename(interface, payload.name)
+    record_rename(db, interface, payload.name)
     interface.name = payload.name
-    interface.tunnel_ips = payload.tunnel_ips
-    interface.listen_port = payload.listen_port
+    for field in ("tunnel_ips", "listen_port", "public_key", "mtu", "table_name", "dns"):
+        if field in fields:
+            setattr(interface, field, getattr(payload, field))
     if payload.private_key:
         interface.private_key_ref = "local-db"
         interface.private_key_value = payload.private_key
     elif payload.clear_private_key:
-        interface.private_key_ref = None
+        interface.private_key_ref = CLEARED_SECRET_REF
         interface.private_key_value = None
-    interface.public_key = payload.public_key
-    interface.mtu = payload.mtu
-    interface.table_name = payload.table_name
-    interface.dns = payload.dns
-    set_extra_value(interface, "custom_config", payload.interface_custom_config)
+    if "interface_custom_config" in fields:
+        set_extra_value(interface, "custom_config", payload.interface_custom_config)
     commit_unique_or_conflict(db, "interface name already exists on node")
     db.refresh(interface)
     return interface
@@ -6601,10 +4904,11 @@ def get_config_peer(config_id: int, db: Session = Depends(get_db)) -> models.Wir
 def delete_config_peer(config_id: int, db: Session = Depends(get_db)) -> dict[str, str]:
     """删除 WireGuard 点对点配置的唯一对端。"""
 
-    peer = get_unique_peer(config_id, db)
-    if peer is not None:
-        db.delete(peer)
-        db.commit()
+    interface = get_wireguard_config_or_404(config_id, db)
+    require_individual_config(interface)
+    require_online_node(db, interface.node_id)
+    db.execute(delete(models.WireGuardPeer).where(models.WireGuardPeer.interface_id == config_id))
+    db.commit()
     return {"status": "deleted"}
 
 
@@ -6629,6 +4933,7 @@ def plan_apply(interface_id: int, db: Session = Depends(get_db)) -> models.Chang
     require_online_node(db, interface.node_id)
     if interface.source == "managed-node":
         raise HTTPException(status_code=400, detail="managed node links are deployed directly")
+    require_individual_config(interface)
     enabled_peer_count = count_enabled_peers(interface)
     if enabled_peer_count != 1:
         raise HTTPException(
@@ -6636,23 +4941,14 @@ def plan_apply(interface_id: int, db: Session = Depends(get_db)) -> models.Chang
             detail="deployable wireguard config must have exactly one enabled peer",
         )
 
-    if interface.source == "imported" and not interface.managed and interface.deployed_config:
-        # 未接管的导入配置表示“观察现有 wg-quick 文件”，直接使用现有文件作为目标。
-        # 否则脱敏密钥会被错误渲染进 diff。
-        new_config = interface.deployed_config
-    else:
-        new_config = render_interface_config(interface)
-    old_config = interface.deployed_config or ""
-    config_diff = build_diff(old_config, new_config, fromfile=f"{interface.name}.current", tofile=f"{interface.name}.link42")
-    rename_diff = build_interface_rename_diff(interface)
-    diff = config_diff + ("\n" if config_diff and rename_diff else "") + rename_diff
+    task_payload, diff = deployment_preview(interface)
     driver = connection_driver_for_interface(interface)
     plan = models.ChangePlan(
         title=f"Apply WireGuard interface {interface.name}",
         summary=f"Deploy WireGuard config for node {interface.node_id} interface {interface.name}",
         affected_node_ids=[interface.node_id],
         diff=diff,
-        payload={"task_type": driver.tasks.apply_config, "task_payload": build_apply_plan(interface)},
+        payload={"task_type": driver.tasks.apply_config, "task_payload": task_payload},
     )
     db.add(plan)
     db.commit()
@@ -6675,7 +4971,7 @@ def refresh_deployed_config(interface_id: int, db: Session = Depends(get_db)) ->
     interface = get_wireguard_config_or_404(interface_id, db)
     require_online_node(db, interface.node_id)
     driver = connection_driver_for_interface(interface)
-    enqueue_interface_task_once(db, interface, driver.tasks.read_config)
+    enqueue_interface_task_once(db, interface, driver.tasks.read_config, {"interface_name": active_interface_name(interface)})
     db.commit()
     db.refresh(interface)
     return interface
@@ -6688,7 +4984,7 @@ def refresh_interface_status(interface_id: int, db: Session = Depends(get_db)) -
     interface = get_wireguard_config_or_404(interface_id, db)
     require_online_node(db, interface.node_id)
     driver = connection_driver_for_interface(interface)
-    enqueue_interface_task_once(db, interface, driver.tasks.status)
+    enqueue_interface_task_once(db, interface, driver.tasks.status, {"interface_name": active_interface_name(interface)})
     db.commit()
     db.refresh(interface)
     return interface
@@ -6700,14 +4996,14 @@ def start_interface(interface_id: int, db: Session = Depends(get_db)) -> models.
 
     interface = get_wireguard_config_or_404(interface_id, db)
     node = require_online_node(db, interface.node_id)
-    if interface.source == "managed-node":
-        raise HTTPException(status_code=400, detail="use managed link operation")
+    require_individual_config(interface)
+    require_not_stopping(db, interface)
     if not interface.deployed_config and not node_uses_openwrt_uci(node):
         raise HTTPException(status_code=400, detail="wireguard config must be deployed before start")
     if interface.runtime_status in ["running", "starting"]:
         return interface
     driver = connection_driver_for_interface(interface)
-    if enqueue_interface_task_once(db, interface, driver.tasks.start):
+    if enqueue_interface_task_once(db, interface, driver.tasks.start, {"interface_name": active_interface_name(interface)}):
         interface.runtime_status = "starting"
     db.commit()
     db.refresh(interface)
@@ -6720,22 +5016,8 @@ def stop_interface(interface_id: int, db: Session = Depends(get_db)) -> models.W
 
     interface = get_wireguard_config_or_404(interface_id, db)
     require_online_node(db, interface.node_id)
-    if interface.source == "managed-node":
-        raise HTTPException(status_code=400, detail="use managed link operation")
-    if interface.runtime_status in ["stopped", "stopping"]:
-        return interface
-    driver = connection_driver_for_interface(interface)
-    cancel_pending_interface_deployment_tasks(db, interface)
-    running_id = running_interface_deployment_task_id(db, interface)
-    changed, _ = enqueue_interface_task_once_with_task(
-        db,
-        interface,
-        driver.tasks.stop,
-        payload_extra={"depends_on_task_id": running_id, "continue_after_dependency_failure": True} if running_id is not None else None,
-        update_pending_payload=True,
-    )
-    if changed:
-        interface.runtime_status = "stopping"
+    require_individual_config(interface)
+    queue_interface_stop(db, interface)
     db.commit()
     db.refresh(interface)
     return interface
@@ -6758,14 +5040,16 @@ def delete_interface(
         db.commit()
         return {"status": "deleted"}
 
+    require_individual_config(interface)
     require_online_node(db, interface.node_id)
-    if interface.runtime_status in ["running", "starting", "stopping"]:
-        raise HTTPException(status_code=409, detail="wireguard interface must be stopped before delete")
+    require_stopped_for_delete(db, interface)
     cancel_pending_interface_deployment_tasks(db, interface)
     mark_import_candidate_available_for_interface(db, interface)
     if delete_node_config and should_delete_node_config_file(interface):
         driver = connection_driver_for_interface(interface)
-        enqueue_interface_task_once(db, interface, driver.tasks.delete_config)
+        enqueue_interface_task_once(
+            db, interface, driver.tasks.delete_config, {"interface_name": active_interface_name(interface)},
+        )
     delete_link_monitors_where(db, models.LinkMonitor.interface_id == interface.id)
     cancel_draft_interface_change_plans(db, interface.id)
     db.delete(interface)
@@ -6856,19 +5140,8 @@ def confirm_change_plan(plan_id: int, db: Session = Depends(get_db)) -> models.C
         raise HTTPException(status_code=400, detail="change plan task payload has invalid node id")
     node = require_online_node(db, task_payload["node_id"])
     require_task_supported(node, task_type)
-    if "interface_id" in task_payload:
-        interface_id = task_payload["interface_id"]
-        if not isinstance(interface_id, int) or isinstance(interface_id, bool):
-            raise HTTPException(status_code=400, detail="change plan task payload has invalid interface id")
-        interface = db.get(models.WireGuardInterface, interface_id)
-        if (
-            interface is None
-            or interface.node_id != task_payload["node_id"]
-            or interface.name != task_payload.get("interface_name")
-        ):
-            raise HTTPException(status_code=409, detail="change plan interface has changed or been deleted; generate a new plan")
 
-    confirmed_at = datetime.utcnow()
+    confirmed_at = utc_now()
     claimed_plan = db.execute(
         update(models.ChangePlan)
         .where(models.ChangePlan.id == plan.id, models.ChangePlan.status == "draft")
@@ -6878,18 +5151,21 @@ def confirm_change_plan(plan_id: int, db: Session = Depends(get_db)) -> models.C
     if claimed_plan.rowcount != 1:
         db.refresh(plan)
         raise HTTPException(status_code=409, detail="change plan is no longer draft")
-    db.refresh(plan)
-    post_confirm = plan_payload.get("post_confirm")
-    if not isinstance(post_confirm, dict):
-        post_confirm = {}
-    managed_interface_id = post_confirm.get("set_interface_managed")
-    if managed_interface_id:
-        # 接管导入配置必须等用户确认后才改变归属，避免草稿计划影响真实状态。
-        interface = db.get(models.WireGuardInterface, managed_interface_id)
+    try:
+        takeover_id = json_object(plan_payload.get("post_confirm")).get("set_interface_managed")
+        interface = validate_deployment_snapshot(db, plan, task_type, task_payload, takeover_id)
         if interface is not None:
-            interface.managed = True
-    created_tasks = create_change_plan_agent_tasks(db, plan, task_type, task_payload)
-    db.flush()
+            require_not_stopping(db, interface)
+            if has_active_interface_task(db, interface.id, task_type):
+                raise HTTPException(status_code=409, detail="a deployment is already active for this interface")
+            if takeover_id is not None:
+                # 校验目标后再改变归属，失败时与计划认领一起回滚。
+                interface.managed = True
+        created_tasks = create_change_plan_agent_tasks(db, plan, task_type, task_payload)
+        db.flush()
+    except HTTPException:
+        db.rollback()
+        raise
     logger.info(
         "确认部署计划 plan_id=%s node_id=%s task_type=%s tasks=%s",
         plan.id,
@@ -6944,7 +5220,7 @@ def request_import_scan(node_id: int, db: Session = Depends(get_db)) -> schemas.
         payload={"node_id": node_id},
     )
     try:
-        with db.begin_nested():
+        with transaction_savepoint(db):
             db.add(task)
             db.flush()
     except IntegrityError:
@@ -7037,6 +5313,10 @@ def list_import_candidates(node_id: int, db: Session = Depends(get_db)) -> list[
     candidates = list(
         db.scalars(
             select(models.ImportCandidate)
+            .options(load_only(
+                models.ImportCandidate.id, models.ImportCandidate.node_id, models.ImportCandidate.path,
+                models.ImportCandidate.interface_name, models.ImportCandidate.warnings, models.ImportCandidate.imported,
+            ))
             .where(
                 models.ImportCandidate.node_id == node_id,
                 models.ImportCandidate.imported.is_(False),
@@ -7044,7 +5324,7 @@ def list_import_candidates(node_id: int, db: Session = Depends(get_db)) -> list[
             .order_by(models.ImportCandidate.id.desc())
         )
     )
-    return [candidate for candidate in candidates if should_offer_import_candidate(candidate, existing_names)]
+    return [candidate for candidate in candidates if candidate.interface_name not in existing_names]
 
 
 @app.post("/api/nodes/{node_id}/wireguard/import", response_model=schemas.InterfaceRead)
@@ -7063,6 +5343,7 @@ def import_candidate(
     parsed = normalize_import_candidate_parsed(candidate.parsed)
     if parsed is None:
         raise HTTPException(status_code=409, detail="import candidate data is invalid")
+    ensure_unique_interface_name(db, node_id, parsed["name"])
     import_warnings = list(parsed.get("warnings", []))
     if len(parsed.get("peers", [])) > 1:
         import_warnings.append(
@@ -7087,7 +5368,7 @@ def import_candidate(
         managed=False,
         deployed_config=candidate.parsed.get("raw_config"),
         import_path=candidate.path,
-        extras=parsed.get("extras", {}),
+        extras=imported_extras(parsed),
         warnings=import_warnings,
     )
 
@@ -7108,7 +5389,7 @@ def import_candidate(
     candidate.imported = True
 
     db.add(interface)
-    db.flush()
+    flush_unique_or_conflict(db, "interface name already exists on node")
     for peer_data in parsed.get("peers", [])[:1]:
         # 第一版只管理点对点配置；多 Peer 导入时只保留第一条用于观察，接管会被校验拦住。
         endpoint_host, endpoint_port = split_endpoint(peer_data.get("endpoint"))
@@ -7123,7 +5404,7 @@ def import_candidate(
                 allowed_ips=peer_data.get("allowed_ips", []),
                 persistent_keepalive=peer_data.get("persistent_keepalive"),
                 source="imported",
-                extras=peer_data.get("extras", {}),
+                extras=imported_extras(peer_data),
                 warnings=peer_data.get("warnings", []),
             )
         )
@@ -7146,11 +5427,7 @@ def take_over_imported_interface(interface_id: int, db: Session = Depends(get_db
     require_online_node(db, interface.node_id)
     if interface.source != "imported":
         raise HTTPException(status_code=400, detail="only imported interfaces need takeover")
-    if any("多个 Peer" in warning for warning in interface.warnings):
-        raise HTTPException(
-            status_code=400,
-            detail="imported config contains multiple peers and must be split before takeover",
-        )
+    require_single_peer_import(interface)
     enabled_peer_count = count_enabled_peers(interface)
     if enabled_peer_count != 1:
         raise HTTPException(
@@ -7170,15 +5447,14 @@ def take_over_imported_interface(interface_id: int, db: Session = Depends(get_db
             affected_node_ids=[interface.node_id],
             diff="",
             payload={},
-            confirmed_at=datetime.utcnow(),
+            confirmed_at=utc_now(),
         )
         db.add(plan)
         db.commit()
         db.refresh(plan)
         return plan
 
-    new_config = render_interface_config(interface)
-    diff = build_diff("", new_config, fromfile=f"{interface.name}.imported", tofile=f"{interface.name}.link42")
+    task_payload, diff = deployment_preview(interface, takeover=True)
     driver = connection_driver_for_interface(interface)
     plan = models.ChangePlan(
         title=f"Take over WireGuard interface {interface.name}",
@@ -7187,7 +5463,7 @@ def take_over_imported_interface(interface_id: int, db: Session = Depends(get_db
         diff=diff,
         payload={
             "task_type": driver.tasks.apply_config,
-            "task_payload": build_apply_payload_from_config(interface, new_config),
+            "task_payload": task_payload,
             "post_confirm": {"set_interface_managed": interface.id},
         },
     )
@@ -7254,69 +5530,19 @@ def agent_poll(payload: schemas.AgentPollRequest, db: Session = Depends(get_db))
     """Agent 轮询待执行任务，并把任务标记为 running。"""
     node = require_agent(db, payload.node_id, payload.token)
     update_agent_metadata(node, payload.agent_version, payload.protocol_version, payload.capabilities, payload.platform)
-    now = datetime.utcnow()
+    now = utc_now()
     touch_node_heartbeat(node, now)
     expired_count = expire_stale_running_agent_tasks(db, node_id=payload.node_id, now=now)
     expired_pending_count = expire_overdue_pending_agent_tasks(db, node_id=payload.node_id, now=now)
-    candidate_tasks = list(
-        db.scalars(
-            select(models.AgentTask)
-            .where(models.AgentTask.node_id == payload.node_id, models.AgentTask.status == "pending")
-            .order_by(models.AgentTask.queue == "query", models.AgentTask.priority, models.AgentTask.id)
-            .limit(AGENT_TASK_POLL_SCAN_LIMIT)
-        )
+    tasks = claim_ready_tasks(
+        db, node, now, agent_satisfies_task,
+        batch_size=AGENT_TASK_POLL_BATCH_SIZE, page_size=AGENT_TASK_POLL_SCAN_LIMIT,
     )
-    tasks = []
-    failed_plan_ids: set[int] = set()
-    for task in candidate_tasks:
-        if not agent_satisfies_task(node, task.type):
-            continue
-        if not isinstance(task.payload, dict):
-            task.status = "failed"
-            task.finished_at = now
-            task.result = {"error": "agent task payload must be an object"}
-            if task.change_plan_id is not None:
-                failed_plan_ids.add(task.change_plan_id)
-            logger.warning("Agent 任务 payload 类型异常 task_id=%s", task.id)
-            continue
-        if not is_task_ready_for_poll(db, task, now):
-            continue
-        try:
-            payload_size = len(json.dumps(task.payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
-        except (TypeError, ValueError, OverflowError, RecursionError):
-            payload_size = MAX_AGENT_TASK_PAYLOAD_BYTES + 1
-        if payload_size > MAX_AGENT_TASK_PAYLOAD_BYTES:
-            task.status = "failed"
-            task.finished_at = now
-            task.result = {
-                "error": "agent task payload exceeds response size limit",
-                "max_bytes": MAX_AGENT_TASK_PAYLOAD_BYTES,
-            }
-            if task.change_plan_id is not None:
-                failed_plan_ids.add(task.change_plan_id)
-            logger.warning("Agent 任务 payload 过大 task_id=%s bytes=%s", task.id, payload_size)
-            continue
-        # The SELECT may be shared by concurrent polls. Claim only rows that
-        # are still pending at the database write, so exactly one poll owns
-        # each task (including across controller worker processes).
-        db.flush()
-        claimed = db.execute(
-            update(models.AgentTask)
-            .where(models.AgentTask.id == task.id, models.AgentTask.status == "pending")
-            .values(status="running", started_at=now)
-            .execution_options(synchronize_session="fetch")
-        )
-        if claimed.rowcount != 1:
-            continue
-        tasks.append(task)
-        if len(tasks) >= AGENT_TASK_POLL_BATCH_SIZE:
-            break
-    if failed_plan_ids:
-        db.flush()
-        for plan_id in failed_plan_ids:
-            plan = db.get(models.ChangePlan, plan_id)
-            if plan is not None:
-                update_change_plan_task_status(db, plan)
+    # 提交后 ORM 对象会过期；在同一事务中固定本轮领取的正文和日志摘要。
+    response = schemas.AgentPollResponse(tasks=[
+        schemas.AgentTaskRead(id=task.id, type=task.type, payload=task.payload) for task in tasks
+    ])
+    summaries = [summarize_agent_task(task) for task in tasks]
     db.commit()
     if tasks:
         logger.info(
@@ -7324,7 +5550,7 @@ def agent_poll(payload: schemas.AgentPollRequest, db: Session = Depends(get_db))
             payload.node_id,
             len(tasks),
             expired_count + expired_pending_count,
-            [summarize_agent_task(task) for task in tasks],
+            summaries,
         )
     elif expired_count or expired_pending_count:
         logger.info(
@@ -7335,7 +5561,7 @@ def agent_poll(payload: schemas.AgentPollRequest, db: Session = Depends(get_db))
         )
     else:
         logger.debug("Agent 本轮无任务 node_id=%s", payload.node_id)
-    return schemas.AgentPollResponse(tasks=[schemas.AgentTaskRead(id=t.id, type=t.type, payload=t.payload) for t in tasks])
+    return response
 
 
 @app.post("/api/agent/tasks/{task_id}/result")
@@ -7355,24 +5581,14 @@ def agent_task_result(
         # 结果已经无法被安全持久化；若任务仍在执行，立即收敛为失败，
         # 否则 Agent 会因持续重试同一无效结果而让任务长期保持 running。
         if task.status == "running":
-            recorded = db.execute(
-                update(models.AgentTask)
-                .where(models.AgentTask.id == task.id, models.AgentTask.status == "running")
-                .values(status="failed", finished_at=datetime.utcnow(), result={"error": str(exc)})
-                .execution_options(synchronize_session="fetch")
-            )
-            if recorded.rowcount == 1 and task.change_plan_id is not None:
-                plan = db.get(models.ChangePlan, task.change_plan_id)
-                if plan is not None:
-                    update_change_plan_task_status(db, plan)
+            fail_active_task(db, task, utc_now(), {"error": str(exc)}, expected_status="running")
             db.commit()
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     # 旧库可能保存合法 JSON 数组/字符串作为任务 payload。结果上报仍应
     # 幂等完成并返回稳定错误，而不是在业务分支中因 `.get()`/`.items()` 触发 500。
-    task_payload = task.payload if isinstance(task.payload, dict) else {}
     if task.payload is not None and not isinstance(task.payload, dict):
         logger.warning("Agent 任务 payload 类型异常 task_id=%s type=%s", task.id, type(task.payload).__name__)
-    reported_status, reported_result = normalize_agent_task_report(db, task, payload.status, payload.result)
+    reported_status, reported_result = normalize_agent_task_report(task, payload.status, payload.result)
     # 任务只能由实际领取它的 Agent 完成；过期任务的迟到结果不能覆盖
     # 主控已经记录的失败状态。相同终态的重试保持幂等，避免网络重传造成 409。
     if task.status != "running":
@@ -7383,7 +5599,7 @@ def agent_task_result(
     recorded = db.execute(
         update(models.AgentTask)
         .where(models.AgentTask.id == task.id, models.AgentTask.status == "running")
-        .values(status=reported_status, result=reported_result, finished_at=datetime.utcnow())
+        .values(status=reported_status, result=reported_result, finished_at=utc_now())
         .execution_options(synchronize_session="fetch")
     )
     if recorded.rowcount != 1:
@@ -7392,7 +5608,6 @@ def agent_task_result(
         if task.status == reported_status:
             return {"status": "recorded"}
         raise HTTPException(status_code=409, detail=f"task is not running: {task.status}")
-    node = db.get(models.Node, payload.node_id)
     log_message = "Agent 上报任务结果 task=%s result=%s"
     log_args = (summarize_agent_task(task), summarize_task_result(reported_result))
     if reported_status == "succeeded":
@@ -7400,184 +5615,13 @@ def agent_task_result(
     else:
         logger.warning(log_message, *log_args)
 
-    if task.type == "agent.self_upgrade" and node is not None:
-        upgrade_status = str(reported_result.get("status") or reported_status)
-        node.agent_update_status = upgrade_status
-        if reported_status == "failed" or upgrade_status in {"failed", "rolled_back"}:
-            node.agent_last_error = str(reported_result.get("error") or reported_result)
-        else:
-            node.agent_last_error = None
-
-    if task.type == "middleware.install" and node is not None and task_payload.get("plugin") == "mimic":
-        if reported_status == "succeeded":
-            if reported_result.get("reboot_required"):
-                node.middleware_install_status = "mimic_reboot_required"
-                platform = json_object(node.agent_platform).copy()
-                platform["mimic_reboot_required"] = True
-                node.agent_platform = platform
-            else:
-                node.middleware_install_status = "mimic_ready"
-                platform = json_object(node.agent_platform).copy()
-                platform.pop("mimic_reboot_required", None)
-                node.agent_platform = platform
-        elif reported_status == "failed":
-            node.middleware_install_status = "mimic_failed"
-
-    if task.change_plan_id:
-        plan = db.get(models.ChangePlan, task.change_plan_id)
-        if plan is not None:
-            previous_plan_status = plan.status
-            update_change_plan_task_status(db, plan)
-            if previous_plan_status != plan.status:
-                logger.info(
-                    "部署计划状态变化 plan_id=%s previous=%s current=%s task_id=%s",
-                    plan.id,
-                    previous_plan_status,
-                    plan.status,
-                    task.id,
-                )
-
     # import_scan 的结果由 Agent 返回候选配置，API 在这里转存为 ImportCandidate。
     if task.type == WIREGUARD_TASKS.import_scan and reported_status == "succeeded":
-        raw_candidates = reported_result.get("candidates", [])
-        candidates = raw_candidates if isinstance(raw_candidates, list) else []
-        # Agent results are authenticated but still treated as untrusted input:
-        # a corrupt or outdated agent must not turn a result upload into a 500
-        # or create an import candidate that the later import endpoint cannot
-        # safely consume.
-        valid_candidates: list[dict[str, Any]] = []
-        for candidate in candidates[:1000]:
-            if not isinstance(candidate, dict):
-                continue
-            path = candidate.get("path")
-            parsed = candidate.get("parsed")
-            normalized_parsed = normalize_import_candidate_parsed(parsed)
-            interface_name = normalized_parsed.get("name") if normalized_parsed else None
-            content = candidate.get("content")
-            if (
-                not isinstance(path, str)
-                or not path
-                or len(path) > 512
-                or not isinstance(content, str)
-                or len(content.encode("utf-8")) > 512 * 1024
-                or normalized_parsed is None
-                or not isinstance(interface_name, str)
-            ):
-                continue
-            valid_candidates.append({**candidate, "parsed": normalized_parsed, "content": content, "warnings": normalized_parsed["warnings"]})
-        candidates = valid_candidates
-        scanned_paths = {candidate["path"] for candidate in candidates}
-        imported_interface_names = existing_interface_names(db, payload.node_id)
-        stale_candidates = db.scalars(
-            select(models.ImportCandidate).where(
-                models.ImportCandidate.node_id == payload.node_id,
-                models.ImportCandidate.imported.is_(False),
-                models.ImportCandidate.path.not_in(scanned_paths),
-            )
-        )
-        for stale_candidate in stale_candidates:
-            db.delete(stale_candidate)
-        for candidate in candidates:
-            parsed = candidate.get("parsed")
-            if not isinstance(parsed, dict) or not candidate.get("path"):
-                continue
-            parsed["raw_config"] = candidate.get("content") or parsed.get("raw_config") or ""
-            interface_name = parsed["name"]
-            existing_candidate = db.scalar(
-                select(models.ImportCandidate).where(
-                    models.ImportCandidate.node_id == payload.node_id,
-                    models.ImportCandidate.path == candidate["path"],
-                )
-            )
-            if interface_name in imported_interface_names:
-                if existing_candidate and not existing_candidate.imported:
-                    db.delete(existing_candidate)
-                continue
-            if existing_candidate:
-                if existing_candidate.imported:
-                    continue
-                # 重复扫描同一路径时更新候选，避免前端出现多条相同导入项。
-                existing_candidate.interface_name = interface_name
-                existing_candidate.parsed = parsed
-                existing_candidate.warnings = candidate.get("warnings", [])
-                continue
-            db.add(
-                models.ImportCandidate(
-                    node_id=payload.node_id,
-                    path=candidate["path"],
-                    interface_name=interface_name,
-                    parsed=parsed,
-                    warnings=candidate.get("warnings", []),
-                )
-            )
+        partial = merge_import_scan(db, payload.node_id, reported_result)
+        if partial and reported_result.get("partial") is not True:
+            task.result = {**reported_result, "partial": True}
 
-    interface_id = task_payload.get("interface_id")
-    if interface_id and reported_status == "succeeded":
-        interface = db.get(models.WireGuardInterface, interface_id)
-        if task_targets(task, interface):
-            driver = connection_driver_for_interface(interface)
-            if task.type == driver.tasks.apply_config:
-                # 部署成功后记录节点上的已部署配置，后续 Change Plan diff 才能对比真实基线。
-                interface.deployed_config = task_payload.get("config")
-                interface.runtime_status = "running"
-                if should_clear_previous_interface_name(db, task, reported_result):
-                    set_extra_value(interface, "previous_interface_name", None)
-            elif task.type == driver.tasks.read_config:
-                if not (
-                    reported_result.get("config_backend") == "openwrt-uci"
-                    and reported_result.get("exists") is False
-                    and not reported_result.get("config")
-                ):
-                    interface.deployed_config = reported_result.get("config") or ""
-            elif task.type == driver.tasks.start:
-                interface.runtime_status = "running"
-            elif task.type == driver.tasks.stop:
-                interface.runtime_status = "stopped"
-            elif task.type == driver.tasks.status:
-                # status 查询可能在 start/stop 前已被领取；迟到结果不能覆盖
-                # 后面已经排队或完成的真实状态变更。
-                if not has_newer_interface_state_task(db, interface.id, task.id, driver):
-                    interface.runtime_status = reported_result.get("runtime_status") or interface.runtime_status
-
-    connection_endpoint_id = task_payload.get("connection_endpoint_id")
-    if connection_endpoint_id and reported_status == "failed":
-        endpoint = db.get(models.ConnectionEndpoint, connection_endpoint_id)
-        if task_targets(task, endpoint) and endpoint.connection.protocol_type == CONNECTION_TYPE_GRE:
-            endpoint.runtime_status = "failed"
-            set_endpoint_extra_value(endpoint, "last_error", agent_task_error_summary(reported_result) or "Agent 任务执行失败")
-            endpoint.connection.status = gre_connection_status(endpoint.connection)
-    if connection_endpoint_id and reported_status == "succeeded":
-        endpoint = db.get(models.ConnectionEndpoint, connection_endpoint_id)
-        if task_targets(task, endpoint) and endpoint.connection.protocol_type == CONNECTION_TYPE_GRE:
-            if task.type == GRE_TASKS.apply_config:
-                # 部署基线来自实际执行的任务快照，而非任务执行期间可能被编辑的端点。
-                deployed_payload = {key: value for key, value in task_payload.items() if key != "depends_on_task_id"}
-                endpoint.deployed_config = json.dumps(deployed_payload, ensure_ascii=False, sort_keys=True)
-            elif task.type == GRE_TASKS.start:
-                endpoint.runtime_status = "running"
-                set_endpoint_extra_value(endpoint, "last_error", None)
-                if (
-                    task_payload.get("interface_name") == endpoint.interface_name
-                    and task_payload.get("previous_interface_name") == json_object(endpoint.extras).get("previous_interface_name")
-                    and gre_previous_config_cleanup_confirmed(task, reported_result)
-                ):
-                    set_endpoint_extra_value(endpoint, "previous_interface_name", None)
-            elif task.type == GRE_TASKS.stop:
-                endpoint.runtime_status = "stopped"
-                set_endpoint_extra_value(endpoint, "last_error", None)
-            elif task.type == GRE_TASKS.status:
-                if not has_newer_endpoint_state_task(db, endpoint.id, task.id):
-                    endpoint.runtime_status = reported_result.get("runtime_status") or endpoint.runtime_status
-            elif task.type == GRE_TASKS.read_config:
-                endpoint.deployed_config = json.dumps(reported_result.get("config") or {}, ensure_ascii=False, sort_keys=True)
-            endpoint.connection.status = gre_connection_status(endpoint.connection)
-
-    looking_glass_query = db.scalar(
-        select(models.LookingGlassQuery).where(models.LookingGlassQuery.agent_task_id == task.id)
-    )
-    if looking_glass_query is not None:
-        refresh_looking_glass_query_from_task(looking_glass_query)
-
+    apply_task_outcome(db, task)
     db.commit()
     return {"status": "recorded"}
 
@@ -7591,35 +5635,9 @@ def agent_link_monitor_poll(
 
     node = require_agent(db, payload.node_id, payload.token)
     update_agent_metadata(node, payload.agent_version, payload.protocol_version, payload.capabilities, payload.platform)
-    now = datetime.utcnow()
+    now = utc_now()
     touch_node_heartbeat(node, now)
-    candidates = list(
-        db.scalars(
-            select(models.LinkMonitor)
-            .where(
-                models.LinkMonitor.node_id == payload.node_id,
-                models.LinkMonitor.enabled.is_(True),
-                or_(models.LinkMonitor.next_due_at.is_(None), models.LinkMonitor.next_due_at <= now),
-            )
-            .order_by(models.LinkMonitor.id)
-            .limit(10)
-        )
-    )
-    monitors: list[models.LinkMonitor] = []
-    for monitor in candidates:
-        next_due = now + timedelta(seconds=monitor.interval_seconds)
-        claimed = db.execute(
-            update(models.LinkMonitor)
-            .where(
-                models.LinkMonitor.id == monitor.id,
-                models.LinkMonitor.enabled.is_(True),
-                or_(models.LinkMonitor.next_due_at.is_(None), models.LinkMonitor.next_due_at <= now),
-            )
-            .values(next_due_at=next_due)
-            .execution_options(synchronize_session="fetch")
-        )
-        if claimed.rowcount == 1:
-            monitors.append(monitor)
+    monitors = claim_due_monitors(db, payload.node_id, now)
     db.commit()
     if monitors:
         logger.info(
@@ -7630,16 +5648,7 @@ def agent_link_monitor_poll(
         )
     else:
         logger.debug("Agent 本轮无链路监测目标 node_id=%s", payload.node_id)
-    return schemas.AgentLinkMonitorPollResponse(
-        monitors=[
-            schemas.AgentLinkMonitorRead(
-                id=monitor.id,
-                target_host=monitor.target_host,
-                timeout_seconds=max(1.0, min(3.0, float(monitor.interval_seconds) * 0.8)),
-            )
-            for monitor in monitors
-        ]
-    )
+    return schemas.AgentLinkMonitorPollResponse(monitors=monitors)
 
 
 @app.post("/api/agent/link-monitors/result")
@@ -7650,73 +5659,7 @@ def agent_link_monitor_result(
     """Agent 上报链路监测结果。"""
 
     require_agent(db, payload.node_id, payload.token)
-    now = datetime.utcnow()
-    recorded_count = 0
-    failed_count = 0
-    cleanup_cutoffs: dict[int, datetime] = {}
-    last_checked_by_monitor: dict[int, datetime] = {}
-    seen_checked_samples: set[tuple[int, datetime]] = set()
-    generated_sequence = 0
-    generated_base = now - timedelta(microseconds=len(payload.results) + 1)
-    for item in payload.results:
-        monitor = db.get(models.LinkMonitor, item.monitor_id)
-        if monitor is None or monitor.node_id != payload.node_id:
-            logger.warning("忽略未知链路监测结果 node_id=%s monitor_id=%s", payload.node_id, item.monitor_id)
-            continue
-        # Agent clocks can drift, but a future timestamp must not move the
-        # dashboard's last-check time or keep a sample in every summary window.
-        checked_at = item.checked_at or now
-        if checked_at.tzinfo is not None:
-            checked_at = checked_at.astimezone(timezone.utc).replace(tzinfo=None)
-        if checked_at > now:
-            checked_at = now
-        if item.checked_at is None:
-            # Agent 可能一次上报多个未带时间戳的结果；预留一个小的过去
-            # 时间段并按输入顺序递增，让批次内的最后结果保持稳定顺序，
-            # 也不会把 dashboard 的 last_checked_at 推到未来。
-            checked_at = generated_base + timedelta(microseconds=generated_sequence)
-            generated_sequence += 1
-        if item.checked_at is not None:
-            sample_key = (monitor.id, checked_at)
-            if sample_key in seen_checked_samples:
-                continue
-            duplicate = db.scalar(
-                select(models.LinkMonitorSample.id).where(
-                    models.LinkMonitorSample.monitor_id == monitor.id,
-                    models.LinkMonitorSample.checked_at == checked_at,
-                )
-            )
-            if duplicate is not None:
-                continue
-            seen_checked_samples.add(sample_key)
-        db.add(
-            models.LinkMonitorSample(
-                monitor_id=monitor.id,
-                checked_at=checked_at,
-                success=item.success,
-                latency_ms=item.latency_ms if item.success else None,
-                error=item.error,
-            )
-        )
-        previous_checked_at = last_checked_by_monitor.get(monitor.id)
-        if previous_checked_at is None or checked_at > previous_checked_at:
-            last_checked_by_monitor[monitor.id] = checked_at
-        cleanup_cutoffs[monitor.id] = now - timedelta(days=monitor.retention_days)
-        recorded_count += 1
-        if not item.success:
-            failed_count += 1
-    for monitor_id, checked_at in last_checked_by_monitor.items():
-        monitor = db.get(models.LinkMonitor, monitor_id)
-        if monitor is not None:
-            if monitor.last_checked_at is None or checked_at > monitor.last_checked_at:
-                monitor.last_checked_at = checked_at
-    for monitor_id, cutoff in cleanup_cutoffs.items():
-        db.execute(
-            delete(models.LinkMonitorSample).where(
-                models.LinkMonitorSample.monitor_id == monitor_id,
-                models.LinkMonitorSample.checked_at < cutoff,
-            )
-        )
+    recorded_count, failed_count = record_monitor_results(db, payload.node_id, payload.results, utc_now())
     db.commit()
     if failed_count:
         logger.warning(

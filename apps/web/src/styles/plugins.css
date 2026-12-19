@@ -1,0 +1,423 @@
+.modalPanel.nodePluginModal { width: min(1180px, 100%); }
+.nodePluginModal .modalHeader { align-items: center; margin-bottom: 14px; padding-block: 15px; }
+.nodePluginModal .modalHeader > div { display: flex; align-items: center; gap: 12px; }
+.nodePluginModal .modalHeader h2 { flex-shrink: 0; }
+.nodePluginModal .modalHeader p { margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.nodePluginModal .modalHeader > .iconButton { margin-top: 0; }
+.nodePluginTabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  width: fit-content;
+  margin-bottom: 16px;
+  padding: 4px;
+  border-radius: 11px;
+  background: var(--surface-subtle);
+}
+.nodePluginTab {
+  gap: 10px;
+  min-height: 34px;
+  padding: 6px 17px;
+  color: var(--muted-strong);
+  background: transparent;
+  border: 0;
+}
+.nodePluginTab:enabled:hover { color: var(--accent); background: var(--surface-muted); }
+.nodePluginTab.active { background: var(--surface); color: var(--accent); box-shadow: 0 1px 4px var(--shadow-strong); }
+.nodePluginTab small { color: var(--muted); font-size: 11px; font-weight: 500; }
+.nodePluginTab small.available { color: var(--success); }
+.nodePluginTab small::before { content: ""; display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: currentColor; margin: 0 4px 1px 0; }
+
+.portInventoryPlugin,
+.portInventoryPanel { display: grid; gap: 16px; }
+.portInventoryPanel {
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 18px;
+  min-width: 0;
+}
+.portInventoryPanelHeader {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  align-items: center;
+}
+.portInventoryPanelHeader h3 { display: flex; align-items: center; gap: 8px; margin: 0; font-size: 15px; }
+.portInventoryPanelHeader h3 svg { color: var(--accent); }
+.portInventoryPanelHeader p { margin: 4px 0 0; color: var(--muted); font-size: 12px; }
+.portInventoryRange, .portInventoryEntryForm {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr)) auto;
+  align-items: end;
+  gap: 12px;
+  min-width: 0;
+}
+.portInventoryActions { display: flex; gap: 8px; }
+.portInventoryEntryForm { grid-template-columns: 96px 134px minmax(0, 1fr) auto; }
+.portInventorySearch { width: min(320px, 40%); }
+.portInventoryState,
+.portInventoryCount {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  border-radius: 20px;
+  background: var(--surface-subtle);
+  color: var(--muted-strong);
+  padding: 3px 9px;
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+.portInventoryState.ready { background: var(--success-soft); color: var(--success); }
+.portInventoryList { min-width: 0; }
+.portInventoryListHead,
+.portInventoryRow,
+.portInventoryScanRow {
+  display: grid;
+  grid-template-columns: 114px minmax(0, 1fr) minmax(136px, 28%) 40px;
+  gap: 10px;
+  align-items: center;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--border);
+}
+.portInventoryScanRow { grid-template-columns: 114px minmax(0, 1fr) auto; }
+.portInventoryListHead {
+  color: var(--muted);
+  font-size: 12px;
+  padding-block: 9px;
+  background: var(--surface-muted);
+  border-radius: 8px 8px 0 0;
+}
+.portInventoryListHead span:nth-child(2) { padding-left: 9px; }
+.portInventoryRow:last-child, .portInventoryScanRow:last-child { border-bottom: 0; }
+.portInventoryRow:hover, .portInventoryScanRow:hover { background: var(--surface-muted); }
+.portInventoryRow input { min-height: 34px; padding: 5px 8px; }
+.portInventoryRow:not(:hover) input:not(:focus) { border-color: transparent; background: transparent; }
+.portInventoryPort { display: inline-flex; align-items: center; gap: 7px; min-width: 0; }
+.portInventoryPort span {
+  border-radius: 5px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  padding: 2px 6px;
+  font-size: 11px;
+  font-weight: 650;
+}
+.portInventoryPort strong { font-family: var(--mono); font-size: 14px; color: var(--text-strong); }
+.portInventoryMeta { display: grid; gap: 2px; min-width: 0; }
+.portInventoryMeta strong,
+.portInventoryMeta small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.portInventoryMeta strong { font-size: 13px; color: var(--muted-strong); font-weight: 500; }
+.portInventoryMeta small { color: var(--muted); font-size: 12px; }
+.portInventoryRow .portDelete:enabled:hover,
+.portDelete[aria-expanded=true] { color: var(--danger); background: var(--danger-soft); }
+.portDeleteConfirm {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 9px;
+  font-size: 13px;
+  color: var(--danger);
+  padding: 10px;
+  background: var(--danger-soft);
+  border-radius: 8px;
+}
+.portDeleteConfirm span { margin-right: auto; }
+.portInventoryPagination {
+  display: flex;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  align-items: center;
+  border-top: 1px solid var(--border);
+  padding-top: 12px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.portInventoryPagination > div { display: flex; gap: 8px; }
+.portInventoryPagination button { min-height: 34px; padding: 6px 10px; }
+
+.nodePluginBird { display: grid; gap: 14px; }
+.birdActions { margin: 0; }
+.birdActions > button:first-child { margin-right: auto; }
+.birdEditor {
+  display: grid;
+  grid-template-columns: minmax(222px, 28%) minmax(0, 1fr);
+  gap: 14px;
+  height: clamp(332px, 100dvh - 303px, 760px);
+  grid-template-rows: minmax(0, 1fr);
+}
+.birdFileManager, .birdEditorPane {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+  min-width: 0;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  overflow: hidden;
+}
+.birdFileManagerHeader, .birdEditorToolbar {
+  display: flex;
+  min-height: 49px;
+  align-items: center;
+  padding: 7px 12px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-muted);
+  gap: 10px;
+}
+.birdFileManagerHeader { justify-content: space-between; }
+.birdFileManagerHeader small { color: var(--muted); }
+.birdFileTree { padding: 6px; min-width: 0; overflow: hidden; }
+
+.birdTreeNode {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  border-radius: 6px;
+  padding: 0 8px;
+  cursor: pointer;
+  height: 38px;
+  color: var(--text);
+}
+
+.birdTreeNode.directory {
+  color: var(--muted-strong);
+  cursor: pointer;
+  font-size: 14px;
+  font-weight: 700;
+}
+
+.birdTreeNode.file {
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.birdTreeNode.locked {
+  cursor: wait;
+  opacity: 0.68;
+}
+
+.birdTreeNode.loading {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.birdTreeNode:hover {
+  background: var(--surface-muted);
+}
+
+.birdTreeNode.selected {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.birdTreeNode.dirty {
+  border-color: color-mix(in srgb, var(--warning) 70%, var(--border));
+  background: color-mix(in srgb, var(--warning) 12%, var(--surface-elevated));
+}
+
+.birdTreeNode.dirty strong {
+  color: var(--warning);
+}
+
+.birdTreeNode span {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.birdTreeNode strong,
+.birdTreeNode small {
+  display: block;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.birdTreeNode small {
+  color: var(--muted);
+  font-weight: 400;
+}
+
+.birdEditorToolbar { flex-wrap: wrap; gap: 8px 14px; }
+.birdPath {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  flex: 1 1 136px;
+  gap: 8px;
+  color: var(--muted-strong);
+  font: 13px var(--mono);
+}
+.birdPath svg { color: var(--accent); flex-shrink: 0; }
+.birdPath span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; direction: rtl; text-align: left; }
+.birdEditorToolbar label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--muted-strong);
+  font-size: 12px;
+  cursor: pointer;
+}
+.birdEditorToolbar input[type=checkbox] { margin: 0; width: 14px; height: 14px; }
+.birdEditorToolbar select { min-height: 32px; font-size: 12px; width: auto; padding: 4px 8px; }
+.birdEditorBody { min-height: 0; min-width: 0; }
+.birdConfigEditor { height: 100%; }
+.birdConfigEditor .cm-editor {
+  font-family: var(--mono);
+  font-size: 13px;
+  line-height: 1.6;
+  background: var(--surface-solid);
+  color: var(--text);
+  cursor: text;
+}
+
+.birdConfigEditor .cm-scroller {
+  font-family: var(--mono);
+  cursor: text;
+}
+
+.birdConfigEditor .cm-content,
+.birdConfigEditor .cm-line {
+  cursor: text;
+}
+
+.birdConfigEditor .cm-gutters {
+  background: var(--surface-muted);
+  color: var(--muted);
+  border-right-color: var(--border);
+}
+
+.birdConfigEditor .cm-activeLine,
+.birdConfigEditor .cm-activeLineGutter {
+  background: var(--surface-subtle);
+}
+
+.birdConfigEditor .cm-focused {
+  outline: none;
+}
+
+.birdConfigEditor .cm-panel {
+  background: var(--surface-muted);
+  color: var(--text);
+  border-color: var(--border);
+}
+
+.birdConfigEditor .cm-panel.cm-search {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+}
+
+.birdConfigEditor .cm-panel.cm-search input {
+  width: auto;
+  min-width: 160px;
+  min-height: 26px;
+  padding: 3px 7px;
+  border-radius: 5px;
+  font: inherit;
+}
+
+.birdConfigEditor .cm-panel.cm-search input[type="checkbox"] {
+  min-width: 0;
+  width: auto;
+  min-height: auto;
+  padding: 0;
+}
+
+.birdConfigEditor .cm-panel.cm-search button {
+  min-height: 26px;
+  padding: 3px 8px;
+  border-radius: 5px;
+  font-size: 12px;
+}
+
+.birdConfigEditor .cm-panel.cm-search label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin: 0;
+  white-space: nowrap;
+}
+
+.birdSelectHint {
+  grid-row: 1 / -1;
+  display: grid;
+  place-items: center;
+}
+
+.pluginStatus {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-muted);
+  padding: 12px;
+}
+
+.pluginStatus p {
+  margin: 4px 0 8px;
+}
+
+.pluginStatus small {
+  color: var(--muted);
+}
+
+@media (max-width: 990px) {
+  .birdPath { flex-basis: 100%; }
+}
+@media (max-width: 760px) {
+  .nodePluginModal .modalHeader { padding-block: 12px; }
+  .nodePluginTabs { width: 100%; margin-bottom: 14px; }
+  .nodePluginTab { flex: 1; padding: 6px; gap: 7px; }
+  .birdEditor {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: 220px clamp(365px, 55svh, 580px);
+    height: auto;
+  }
+  .birdFileManagerHeader { min-height: 36px; }
+  .birdEditorToolbar { gap: 10px; }
+  .birdActions button { font-size: 12px; padding: 6px 8px; }
+  .portInventoryPlugin, .portInventoryPanel { gap: 13px; }
+  .portInventoryPanel { padding: 14px; }
+  .portInventoryPanelHeader { align-items: flex-start; gap: 9px; }
+  .portInventoryPanelHeader:has(.portInventorySearch) { flex-direction: column; }
+  .portInventorySearch { width: 100%; }
+  .portInventoryRange, .portInventoryEntryForm { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+  .portInventoryActions { grid-column: 1 / -1; }
+  .portInventoryActions button { flex: 1; }
+  .portInventoryEntryForm { grid-template-columns: minmax(90px, .75fr) minmax(0, 1fr); }
+  .portInventoryEntryForm input[name=purpose] { grid-column: 1 / -1; }
+  .portInventoryEntryForm button { grid-column: 1 / -1; }
+  .portInventoryListHead { display: none; }
+  .portInventoryRow, .portInventoryScanRow {
+    grid-template-columns: 99px minmax(0, 1fr) auto;
+    gap: 6px;
+    padding: 10px 0;
+    border-top: 1px solid var(--border);
+    border-bottom: 0;
+  }
+  .portInventoryRow input { grid-column: 1 / -1; grid-row: 2; }
+  .portInventoryRow:not(:hover) input:not(:focus) { border-color: var(--border); background: var(--surface-muted); }
+  .portInventoryRow .portDelete { grid-row: 1; grid-column: 3; }
+  .portInventoryMeta { grid-row: 1; grid-column: 2; }
+  .portInventoryScanRow button { padding: 5px 9px; }
+  .portInventoryPagination > div { flex: 1; }
+  .portInventoryPagination button { flex: 1; white-space: nowrap; }
+}
+@media (max-width: 540px) {
+  .portInventoryPanel { padding: 0; border-radius: 0; border: 0; }
+  .portInventoryPanel + .portInventoryPanel { border-top: 1px solid var(--border); padding-top: 16px; }
+  .birdActions button { padding-inline: 5px; }
+  .portDeleteConfirm span { flex-basis: 100%; }
+  .birdEditorToolbar { padding: 10px; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .birdPath { grid-column: 1 / 3; }
+  .birdEditorToolbar label:has(select) { grid-column: 3 / -1; justify-self: end; }
+}
+@media (max-width: 420px) {
+  .birdActions button svg { display: none; }
+}

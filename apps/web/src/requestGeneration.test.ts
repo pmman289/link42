@@ -58,3 +58,17 @@ describe("request ownership", () => {
     await rejected;
   });
 });
+
+it("只提交最新查询的结果，保留空数据并丢弃旧错误", async () => {
+  const scope = new RequestGeneration();
+  const one = deferred<string>();
+  const two = deferred<string>();
+  const first = scope.latest(() => one.promise);
+  const second = scope.latest(() => two.promise);
+  expect(await scope.latest(async () => null)).toBeNull();
+  two.reject(new Error("旧响应失败"));
+  one.resolve("旧数据");
+  expect(await first).toBeUndefined();
+  expect(await second).toBeUndefined();
+  await expect(scope.latest(async () => { throw new Error("当前请求失败"); })).rejects.toThrow("当前请求失败");
+});

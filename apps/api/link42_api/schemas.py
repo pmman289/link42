@@ -4,10 +4,10 @@ from datetime import datetime, timezone
 import ipaddress
 import math
 import re
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 from urllib.parse import urlparse
 
-from pydantic import BaseModel, Field, field_serializer, field_validator
+from pydantic import AfterValidator, BaseModel, Field, field_serializer, field_validator, model_validator
 
 
 LOOKING_GLASS_TARGET_HOSTNAME_RE = re.compile(
@@ -426,8 +426,8 @@ def _validate_internal_ipv4s(values: list[str]) -> list[str]:
     return result
 
 
-class NodeCreate(BaseModel):
-    """创建节点请求。"""
+class _NodeFields(BaseModel):
+    """新建节点和局部编辑共用地址、显示文本和代理地址校验。"""
 
     internal_ipv4s: list[str] = Field(default_factory=list, max_length=128)
     _internal_ipv4s_validator = field_validator("internal_ipv4s")(_validate_internal_ipv4s)
@@ -472,50 +472,22 @@ class NodeCreate(BaseModel):
         return _validate_optional_http_url(value)
 
 
-class NodeUpdate(BaseModel):
-    """更新节点基础信息请求。"""
+class NodeCreate(_NodeFields):
+    """创建节点请求。"""
 
-    internal_ipv4s: list[str] = Field(default_factory=list, max_length=128)
-    _internal_ipv4s_validator = field_validator("internal_ipv4s")(_validate_internal_ipv4s)
 
-    name: str = Field(min_length=1, max_length=80)
-    endpoint_ips: list[str] = Field(min_length=1, max_length=32)
-    hostname: str | None = Field(default=None, max_length=255)
-    region: str | None = Field(default=None, max_length=80)
-    management_ip: str | None = Field(default=None, max_length=64)
-    public_ip: str | None = Field(default=None, max_length=64)
-    topology_endpoint: str | None = Field(default=None, max_length=255)
-    github_proxy_url: str | None = Field(default=None, max_length=500)
+class NodeUpdate(_NodeFields):
+    """仅更新已提交的字段。名称和地址列表可省略，但不能清空。"""
 
-    @field_validator("name")
+    name: str | None = Field(default=None, min_length=1, max_length=80)
+    endpoint_ips: list[str] | None = Field(default=None, min_length=1, max_length=32)
+
+    @field_validator("name", "endpoint_ips", mode="before")
     @classmethod
-    def validate_name(cls, value: str) -> str:
-        cleaned = _validate_display_text(value, "node name") or ""
-        if not cleaned:
-            raise ValueError("node name is required")
-        return cleaned
-
-    @field_validator("hostname", "region", "management_ip", "public_ip", "topology_endpoint")
-    @classmethod
-    def validate_display_fields(cls, value: str | None) -> str | None:
-        return _validate_display_text(value, "node field")
-
-    @field_validator("endpoint_ips")
-    @classmethod
-    def validate_endpoint_ips(cls, values: list[str]) -> list[str]:
-        """清洗节点更新入口地址。"""
-
-        normalized = [_validate_endpoint_host(value) for value in values]
-        if any(value is None for value in normalized):
-            raise ValueError("endpoint address is required")
-        return [value for value in normalized if value is not None]
-
-    @field_validator("github_proxy_url")
-    @classmethod
-    def validate_github_proxy_url(cls, value: str | None) -> str | None:
-        """校验节点 GitHub 代理地址。"""
-
-        return _validate_optional_http_url(value)
+    def reject_required_field_null(cls, value: Any) -> Any:
+        if value is None:
+            raise ValueError("field must not be null")
+        return value
 
 
 class NodeRead(BaseModel):
@@ -746,18 +718,107 @@ class ControllerSettingsUpdate(BaseModel):
         return _validate_optional_asset_url(value)
 
 
-class InterfaceCreate(BaseModel):
-    """创建单个 WireGuard 接口请求。"""
+def _wireguard_line(value: str) -> str:
+    """单值字段只能占据一行，防止输入改变 wg-quick 文件结构。"""
+
+    if any(ord(char) < 32 or ord(char) == 127 for char in value) or len(value.splitlines()) > 1:
+        raise ValueError("WireGuard value must be a single line")
+    return value
+
+
+def _wireguard_options(value: str) -> str:
+    """允许高级选项和注释，段落和密钥统一由结构化字段管理。"""
+
+    if "\x00" in value:
+        raise ValueError("WireGuard custom options must not contain NUL")
+    for line in value.splitlines():
+        option = line.strip()
+        name = option.partition("=")[0].strip().lower()
+        if option.startswith("[") or name in {"privatekey", "presharedkey", "publickey"}:
+            raise ValueError("WireGuard custom options must not contain sections or keys")
+    return value
+
+
+WireGuardLine = Annotated[str, AfterValidator(_wireguard_line)]
+WireGuardOptions = Annotated[str, Field(max_length=65536), AfterValidator(_wireguard_options)]
+
+
+class _WireGuardSettings(BaseModel):
+    """手动接口和托管连接共用的基础设置。"""
+
+    mtu: int | None = Field(default=1420, ge=576, le=9000)
+    table_name: WireGuardLine | None = Field(default=None, max_length=64)
+
+
+class PeerCreate(BaseModel):
+    """创建 WireGuard Peer 请求。"""
+
+    name: str | None = Field(default=None, max_length=80)
+    public_key: str = Field(min_length=1)
+    preshared_key: str | None = None
+    clear_preshared_key: bool = False
+    endpoint_host: str | None = None
+    endpoint_port: int | None = None
+    allowed_ips: list[str] = Field(default_factory=list, max_length=256)
+    persistent_keepalive: int | None = None
+    peer_custom_config: WireGuardOptions | None = None
+
+    @field_validator("endpoint_port")
+    @classmethod
+    def validate_endpoint_port(cls, value: int | None) -> int | None:
+        """校验 Endpoint 端口范围。"""
+
+        return _validate_port(value)
+
+    @field_validator("public_key", "preshared_key")
+    @classmethod
+    def validate_keys(cls, value: str | None) -> str | None:
+        """校验 Peer 密钥不会注入额外配置行。"""
+
+        return _validate_wireguard_key(value, "WireGuard key")
+
+    @field_validator("endpoint_host")
+    @classmethod
+    def validate_endpoint_host(cls, value: str | None) -> str | None:
+        """校验 WireGuard Endpoint 主机。"""
+
+        return _validate_endpoint_host(value)
+
+    @field_validator("persistent_keepalive")
+    @classmethod
+    def validate_keepalive(cls, value: int | None) -> int | None:
+        """校验 keepalive 范围。"""
+
+        if value is not None and not 0 <= value <= 65535:
+            raise ValueError("persistent_keepalive must be between 0 and 65535")
+        return value
+
+    @field_validator("allowed_ips")
+    @classmethod
+    def validate_allowed_ips(cls, values: list[str]) -> list[str]:
+        """校验 AllowedIPs 应包含 CIDR 前缀。"""
+
+        return _validate_cidrs(values)
+
+    @model_validator(mode="after")
+    def validate_endpoint(self) -> PeerCreate:
+        """手动对端的入口地址和端口需成对出现，避免渲染时静默丢弃。"""
+
+        if (self.endpoint_host is None) != (self.endpoint_port is None):
+            raise ValueError("endpoint host and port must be supplied together")
+        return self
+
+
+class _InterfaceFields(_WireGuardSettings):
+    """手动创建和修改单个 WireGuard 接口共用的字段。"""
 
     name: str = Field(min_length=1, max_length=32)
     tunnel_ips: list[str] = Field(default_factory=list, max_length=128)
     listen_port: int | None = None
     private_key: str | None = None
     public_key: str | None = None
-    mtu: int | None = 1420
-    table_name: str | None = "off"
-    dns: list[str] = Field(default_factory=list, max_length=64)
-    interface_custom_config: str | None = Field(default=None, max_length=65536)
+    dns: list[WireGuardLine] = Field(default_factory=list, max_length=64)
+    interface_custom_config: WireGuardOptions | None = None
 
     @field_validator("name")
     @classmethod
@@ -788,10 +849,22 @@ class InterfaceCreate(BaseModel):
         return _validate_wireguard_key(value, "WireGuard key")
 
 
-class ManagedLinkCreate(BaseModel):
-    """创建双端受管 WireGuard 连接请求。"""
+class InterfaceCreate(_InterfaceFields):
+    """创建接口时可选地在同一事务内写入唯一对端。"""
 
-    peer_node_id: int
+    table_name: WireGuardLine | None = Field(default="off", max_length=64)
+    peer: PeerCreate | None = None
+
+
+class InterfaceUpdate(_InterfaceFields):
+    """更新已有的单个 WireGuard 接口。"""
+
+    clear_private_key: bool = False
+
+
+class _ManagedLinkFields(_WireGuardSettings):
+    """双端受管 WireGuard 连接共用的参数和校验。"""
+
     local_interface_name: str = Field(min_length=1, max_length=32)
     peer_interface_name: str | None = Field(default=None, min_length=1, max_length=32)
     local_tunnel_ips: list[str] = Field(min_length=1, max_length=128)
@@ -804,16 +877,11 @@ class ManagedLinkCreate(BaseModel):
     peer_endpoint_port: int | None = None
     local_listen_port: int | None = None
     peer_listen_port: int | None = None
-    mtu: int | None = 1420
-    table_name: str | None = "off"
     persistent_keepalive: int | None = 25
-    local_interface_custom_config: str | None = Field(default=None, max_length=65536)
-    local_peer_custom_config: str | None = Field(default=None, max_length=65536)
-    peer_interface_custom_config: str | None = Field(default=None, max_length=65536)
-    peer_peer_custom_config: str | None = Field(default=None, max_length=65536)
-    replace_local_interface_id: int | None = None
-    replace_peer_interface_id: int | None = None
-    force_endpoint_mismatch: bool = False
+    local_interface_custom_config: WireGuardOptions | None = None
+    local_peer_custom_config: WireGuardOptions | None = None
+    peer_interface_custom_config: WireGuardOptions | None = None
+    peer_peer_custom_config: WireGuardOptions | None = None
     udp2raw: Udp2RawMiddlewareConfig | None = None
     mimic: MimicMiddlewareConfig | None = None
 
@@ -862,47 +930,20 @@ class ManagedLinkCreate(BaseModel):
         return _validate_cidrs(values or []) if values is not None else None
 
 
-class InterfaceUpdate(BaseModel):
-    """更新单个 WireGuard 接口请求。"""
+class ManagedLinkCreate(_ManagedLinkFields):
+    """创建受管连接，允许自动命名对端接口或替换已导入配置。"""
 
-    name: str = Field(min_length=1, max_length=32)
-    tunnel_ips: list[str] = Field(default_factory=list, max_length=128)
-    listen_port: int | None = None
-    private_key: str | None = None
-    clear_private_key: bool = False
-    public_key: str | None = None
-    mtu: int | None = 1420
-    table_name: str | None = None
-    dns: list[str] = Field(default_factory=list, max_length=64)
-    interface_custom_config: str | None = Field(default=None, max_length=65536)
+    peer_node_id: int
+    table_name: WireGuardLine | None = Field(default="off", max_length=64)
+    replace_local_interface_id: int | None = None
+    replace_peer_interface_id: int | None = None
+    force_endpoint_mismatch: bool = False
 
-    @field_validator("name")
-    @classmethod
-    def validate_name(cls, value: str) -> str:
-        """校验更新后的 WireGuard 接口名。"""
 
-        return _validate_linux_interface_name(value)
+class ManagedLinkUpdate(_ManagedLinkFields):
+    """更新受管连接时必须明确对端接口名。"""
 
-    @field_validator("listen_port")
-    @classmethod
-    def validate_listen_port(cls, value: int | None) -> int | None:
-        """校验监听端口范围。"""
-
-        return _validate_port(value)
-
-    @field_validator("tunnel_ips")
-    @classmethod
-    def validate_tunnel_ips(cls, values: list[str]) -> list[str]:
-        """校验接口地址应包含 CIDR 前缀。"""
-
-        return _validate_cidrs(values)
-
-    @field_validator("private_key", "public_key")
-    @classmethod
-    def validate_keys(cls, value: str | None) -> str | None:
-        """校验接口密钥不会注入额外配置行。"""
-
-        return _validate_wireguard_key(value, "WireGuard key")
+    peer_interface_name: str = Field(min_length=1, max_length=32)
 
 
 class LinkMonitorSummary(BaseModel):
@@ -1485,57 +1526,6 @@ class InterfaceRead(BaseModel):
         return _read_string_list(value)
 
 
-class PeerCreate(BaseModel):
-    """创建 WireGuard Peer 请求。"""
-
-    name: str | None = None
-    public_key: str = Field(min_length=1)
-    preshared_key: str | None = None
-    clear_preshared_key: bool = False
-    endpoint_host: str | None = None
-    endpoint_port: int | None = None
-    allowed_ips: list[str] = Field(default_factory=list, max_length=256)
-    persistent_keepalive: int | None = None
-    peer_custom_config: str | None = Field(default=None, max_length=65536)
-
-    @field_validator("endpoint_port")
-    @classmethod
-    def validate_endpoint_port(cls, value: int | None) -> int | None:
-        """校验 Endpoint 端口范围。"""
-
-        return _validate_port(value)
-
-    @field_validator("public_key", "preshared_key")
-    @classmethod
-    def validate_keys(cls, value: str | None) -> str | None:
-        """校验 Peer 密钥不会注入额外配置行。"""
-
-        return _validate_wireguard_key(value, "WireGuard key")
-
-    @field_validator("endpoint_host")
-    @classmethod
-    def validate_endpoint_host(cls, value: str | None) -> str | None:
-        """校验 WireGuard Endpoint 主机。"""
-
-        return _validate_endpoint_host(value)
-
-    @field_validator("persistent_keepalive")
-    @classmethod
-    def validate_keepalive(cls, value: int | None) -> int | None:
-        """校验 keepalive 范围。"""
-
-        if value is not None and not 0 <= value <= 65535:
-            raise ValueError("persistent_keepalive must be between 0 and 65535")
-        return value
-
-    @field_validator("allowed_ips")
-    @classmethod
-    def validate_allowed_ips(cls, values: list[str]) -> list[str]:
-        """校验 AllowedIPs 应包含 CIDR 前缀。"""
-
-        return _validate_cidrs(values)
-
-
 class PeerRead(BaseModel):
     """WireGuard Peer 详情响应。"""
 
@@ -1716,79 +1706,13 @@ class ManagedLinkRead(BaseModel):
     peer_interface: InterfaceRead
     local_peer: PeerRead
     peer_peer: PeerRead
+    local_endpoint_host: str | None = None
+    local_endpoint_port: int | None = None
+    peer_endpoint_host: str | None = None
+    peer_endpoint_port: int | None = None
     middleware: dict[str, Any] | None = None
 
     model_config = {"from_attributes": True}
-
-
-class ManagedLinkUpdate(BaseModel):
-    """更新双端受管 WireGuard 连接请求。"""
-
-    local_interface_name: str = Field(min_length=1, max_length=32)
-    peer_interface_name: str = Field(min_length=1, max_length=32)
-    local_tunnel_ips: list[str] = Field(min_length=1, max_length=128)
-    peer_tunnel_ips: list[str] = Field(min_length=1, max_length=128)
-    local_allowed_ips: list[str] | None = Field(default=None, max_length=256)
-    peer_allowed_ips: list[str] | None = Field(default=None, max_length=256)
-    local_endpoint_host: str | None = Field(default=None, max_length=255)
-    local_endpoint_port: int | None = None
-    peer_endpoint_host: str | None = Field(default=None, max_length=255)
-    peer_endpoint_port: int | None = None
-    local_listen_port: int | None = None
-    peer_listen_port: int | None = None
-    mtu: int | None = 1420
-    table_name: str | None = None
-    persistent_keepalive: int | None = 25
-    local_interface_custom_config: str | None = Field(default=None, max_length=65536)
-    local_peer_custom_config: str | None = Field(default=None, max_length=65536)
-    peer_interface_custom_config: str | None = Field(default=None, max_length=65536)
-    peer_peer_custom_config: str | None = Field(default=None, max_length=65536)
-    udp2raw: Udp2RawMiddlewareConfig | None = None
-    mimic: MimicMiddlewareConfig | None = None
-
-    @field_validator("local_interface_name", "peer_interface_name")
-    @classmethod
-    def validate_interface_names(cls, value: str) -> str:
-        """校验受管 WireGuard 改名请求。"""
-
-        return _validate_linux_interface_name(value)
-
-    @field_validator("local_endpoint_host", "peer_endpoint_host")
-    @classmethod
-    def validate_endpoint_hosts(cls, value: str | None) -> str | None:
-        """校验受管连接更新的 Endpoint 主机。"""
-
-        return _validate_endpoint_host(value)
-
-    @field_validator("local_endpoint_port", "peer_endpoint_port", "local_listen_port", "peer_listen_port")
-    @classmethod
-    def validate_listen_port(cls, value: int | None) -> int | None:
-        """校验双方 Endpoint 和监听端口范围。"""
-
-        return _validate_port(value)
-
-    @field_validator("persistent_keepalive")
-    @classmethod
-    def validate_keepalive(cls, value: int | None) -> int | None:
-        """校验 keepalive 范围。"""
-
-        if value is not None and not 0 <= value <= 65535:
-            raise ValueError("persistent_keepalive must be between 0 and 65535")
-        return value
-
-    @field_validator("local_tunnel_ips", "peer_tunnel_ips")
-    @classmethod
-    def validate_tunnel_ips(cls, values: list[str]) -> list[str]:
-        """校验双方接口地址应包含 CIDR 前缀。"""
-
-        return _validate_cidrs(values)
-
-    @field_validator("local_allowed_ips", "peer_allowed_ips")
-    @classmethod
-    def validate_allowed_ips(cls, values: list[str] | None) -> list[str] | None:
-        """校验双方 Peer AllowedIPs 应包含 CIDR 前缀。"""
-
-        return _validate_cidrs(values or []) if values is not None else None
 
 
 class ImportCandidateRead(BaseModel):

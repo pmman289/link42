@@ -8,13 +8,13 @@ import subprocess
 import time
 from typing import Any
 
-from .commands import run_bounded_command
+from .commands import MAX_COMMAND_OUTPUT_BYTES, run_bounded_command
 
 
 DEFAULT_BIRD_COMMAND_TIMEOUT_SECONDS = 8.0
 DEFAULT_PING_COMMAND_TIMEOUT_SECONDS = 12.0
 DEFAULT_TRACEROUTE_COMMAND_TIMEOUT_SECONDS = 20.0
-DEFAULT_OUTPUT_LIMIT_BYTES = 256 * 1024
+DEFAULT_OUTPUT_LIMIT_BYTES = MAX_COMMAND_OUTPUT_BYTES
 TARGET_HOSTNAME_RE = re.compile(
     r"^(?=.{1,253}\.?$)(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)*"
     r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.?$"
@@ -95,7 +95,7 @@ def truncate_text(value: str, limit_bytes: int) -> tuple[str, bool]:
     encoded = value.encode("utf-8", errors="replace")
     if len(encoded) <= limit_bytes:
         return value, False
-    truncated = encoded[:limit_bytes].decode("utf-8", errors="replace")
+    truncated = encoded[:limit_bytes].decode("utf-8", errors="ignore")
     return truncated, True
 
 
@@ -144,65 +144,27 @@ def run_fixed_command(command: list[str], timeout: float, output_limit: int, tim
     """执行固定参数命令，统一裁剪输出并返回原始 stdout/stderr。"""
 
     started_at = time.monotonic()
-    # 生产路径持续排空管道，避免 birdc/ping 等命令通过大量输出耗尽
-    # Agent 内存；测试替身继续使用 subprocess.run 兼容路径。
-    if getattr(subprocess.run, "__module__", None) == "subprocess":
-        try:
-            completed = run_bounded_command(command, timeout=timeout, output_limit=output_limit)
-        except subprocess.TimeoutExpired as exc:
-            stdout, stdout_truncated = truncate_text(coerce_text(exc.stdout), output_limit)
-            stderr, stderr_truncated = truncate_text(coerce_text(exc.stderr), output_limit)
-            return {
-                "command": " ".join(command[1:]),
-                "exit_code": None,
-                "stdout": stdout,
-                "stderr": stderr or f"command timed out after {timeout:g}s",
-                "truncated": stdout_truncated or stderr_truncated or True,
-                "duration_ms": int((time.monotonic() - started_at) * 1000),
-                "error_code": "timeout",
-                "error": timeout_message,
-            }
-        result = {
-            "command": " ".join(command[1:]),
-            "exit_code": completed.returncode,
-            "stdout": completed.stdout,
-            "stderr": completed.stderr,
-            "truncated": completed.truncated,
-            "duration_ms": int((time.monotonic() - started_at) * 1000),
-        }
-        if completed.returncode != 0:
-            result["error_code"] = "command_failed"
-            result["error"] = "命令执行失败"
-        return result
     try:
-        completed = subprocess.run(
-            command,
-            text=True,
-            capture_output=True,
-            timeout=timeout,
-            check=False,
-        )
+        completed = run_bounded_command(command, timeout=timeout, output_limit=output_limit)
     except subprocess.TimeoutExpired as exc:
-        stdout, stdout_truncated = truncate_text(coerce_text(exc.stdout), output_limit)
-        stderr, stderr_truncated = truncate_text(coerce_text(exc.stderr), output_limit)
+        stdout, _ = truncate_text(coerce_text(exc.stdout), output_limit)
+        stderr, _ = truncate_text(coerce_text(exc.stderr), output_limit)
         return {
             "command": " ".join(command[1:]),
             "exit_code": None,
             "stdout": stdout,
             "stderr": stderr or f"command timed out after {timeout:g}s",
-            "truncated": stdout_truncated or stderr_truncated,
+            "truncated": True,
             "duration_ms": int((time.monotonic() - started_at) * 1000),
             "error_code": "timeout",
             "error": timeout_message,
         }
-    stdout, stdout_truncated = truncate_text(completed.stdout or "", output_limit)
-    stderr, stderr_truncated = truncate_text(completed.stderr or "", output_limit)
     result = {
         "command": " ".join(command[1:]),
         "exit_code": completed.returncode,
-        "stdout": stdout,
-        "stderr": stderr,
-        "truncated": stdout_truncated or stderr_truncated,
+        "stdout": completed.stdout,
+        "stderr": completed.stderr,
+        "truncated": completed.truncated,
         "duration_ms": int((time.monotonic() - started_at) * 1000),
     }
     if completed.returncode != 0:

@@ -22,6 +22,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy.pool import StaticPool
 
 from link42_api.database import Base
+from link42_common.time import utc_now
 from link42_api import models
 from link42_api.connection_drivers import connection_driver_for_interface
 from link42_api.node_plugins.base import NodePluginContext
@@ -212,6 +213,9 @@ def test_wireguard_connection_driver_exposes_standard_tasks() -> None:
 
     assert driver.type == "wireguard"
     assert driver.tasks == WIREGUARD_TASKS
+    assert driver.tasks.apply_config in TASK_REQUIREMENTS
+    assert payload["interface_name"] == "wg0"
+    assert "PublicKey = peer-public" in payload["config"]
 
 
 def test_node_plugin_status_reports_missing_capability() -> None:
@@ -231,7 +235,7 @@ def test_node_plugin_status_reports_missing_capability() -> None:
             agent_token_hash="hash",
             agent_capabilities=["wireguard"],
             agent_version="0.5.9",
-            last_seen_at=datetime.utcnow(),
+            last_seen_at=utc_now(),
         )
         session.add(node)
         session.commit()
@@ -260,7 +264,7 @@ def test_node_plugin_status_checks_agent_version() -> None:
             agent_token_hash="hash",
             agent_version="0.5.7",
             agent_capabilities=["node_plugin.port_inventory"],
-            last_seen_at=datetime.utcnow(),
+            last_seen_at=utc_now(),
         )
         session.add(node)
         session.commit()
@@ -286,7 +290,7 @@ def test_node_plugin_action_creates_agent_task() -> None:
             agent_token_hash="hash",
             agent_version="0.6.0",
             agent_capabilities=["node_plugin.port_inventory"],
-            last_seen_at=datetime.utcnow(),
+            last_seen_at=utc_now(),
         )
         session.add(node)
         session.commit()
@@ -320,7 +324,7 @@ def test_node_plugin_action_reuses_identical_pending_task() -> None:
             agent_token_hash="hash",
             agent_version="0.6.0",
             agent_capabilities=["node_plugin.port_inventory"],
-            last_seen_at=datetime.utcnow(),
+            last_seen_at=utc_now(),
         )
         session.add(node)
         session.commit()
@@ -378,7 +382,7 @@ def test_bird_node_plugin_action_creates_agent_task() -> None:
             agent_token_hash="hash",
             agent_version="0.5.9",
             agent_capabilities=["node_plugin.bird"],
-            last_seen_at=datetime.utcnow(),
+            last_seen_at=utc_now(),
         )
         session.add(node)
         session.commit()
@@ -778,7 +782,7 @@ def test_openwrt_read_config_keeps_deployed_baseline_and_allows_start(monkeypatc
             agent_token_hash="hash",
             status="online",
             endpoint_ips=["10.0.0.1"],
-            last_seen_at=datetime.utcnow(),
+            last_seen_at=utc_now(),
             agent_version="0.2.0",
             agent_capabilities=["wireguard", "wg_quick_import", "service:openwrt-uci"],
             agent_platform={"service_manager": "openwrt-uci"},
@@ -843,21 +847,21 @@ def test_topology_returns_nodes_and_single_managed_edge() -> None:
             region="广州",
             endpoint_ips=["198.51.100.10"],
             topology_endpoint="10.42.0.1",
-            last_seen_at=datetime.utcnow(),
+            last_seen_at=utc_now(),
         )
         node_b = models.Node(
             name="node-b",
             agent_token_hash="hash",
             status="online",
             endpoint_ips=["198.51.100.20"],
-            last_seen_at=datetime.utcnow(),
+            last_seen_at=utc_now(),
         )
         node_c = models.Node(
             name="node-c",
             agent_token_hash="hash",
             status="online",
             endpoint_ips=["198.51.100.30"],
-            last_seen_at=datetime.utcnow(),
+            last_seen_at=utc_now(),
         )
         session.add_all([node_a, node_b, node_c])
         session.flush()
@@ -931,7 +935,7 @@ def test_topology_reports_stale_node_offline_without_persisting_status() -> None
             name="node-a",
             agent_token_hash="hash",
             status="online",
-            last_seen_at=datetime.utcnow() - timedelta(seconds=120),
+            last_seen_at=utc_now() - timedelta(seconds=120),
         )
         session.add(node)
         session.commit()
@@ -953,7 +957,7 @@ def test_list_nodes_reports_stale_node_offline_without_dirtying_session() -> Non
             name="node-a",
             agent_token_hash="hash",
             status="online",
-            last_seen_at=datetime.utcnow() - timedelta(seconds=120),
+            last_seen_at=utc_now() - timedelta(seconds=120),
         )
         session.add(node)
         session.commit()
@@ -1066,7 +1070,7 @@ def test_set_unique_peer_replaces_existing_duplicates() -> None:
     engine = create_engine("sqlite:///:memory:")
     Base.metadata.create_all(bind=engine)
     with Session(engine) as session:
-        node = models.Node(name="node-a", agent_token_hash="hash", status="online", last_seen_at=datetime.utcnow())
+        node = models.Node(name="node-a", agent_token_hash="hash", status="online", last_seen_at=utc_now())
         session.add(node)
         session.flush()
         interface = models.WireGuardInterface(name="wg0", node_id=node.id)
@@ -1094,13 +1098,13 @@ def test_node_online_requires_recent_heartbeat() -> None:
         name="fresh",
         agent_token_hash="hash",
         status="online",
-        last_seen_at=datetime.utcnow(),
+        last_seen_at=utc_now(),
     )
     stale_node = models.Node(
         name="stale",
         agent_token_hash="hash",
         status="online",
-        last_seen_at=datetime.utcnow() - timedelta(seconds=120),
+        last_seen_at=utc_now() - timedelta(seconds=120),
     )
 
     assert is_node_online(fresh_node)
@@ -1130,7 +1134,7 @@ def test_interface_name_unique_check_can_exclude_current_interface() -> None:
     engine = create_engine("sqlite:///:memory:")
     Base.metadata.create_all(bind=engine)
     with Session(engine) as session:
-        node = models.Node(name="node-a", agent_token_hash="hash", status="online", last_seen_at=datetime.utcnow())
+        node = models.Node(name="node-a", agent_token_hash="hash", status="online", last_seen_at=utc_now())
         session.add(node)
         session.flush()
         first = models.WireGuardInterface(name="wg0", node_id=node.id)
@@ -1151,7 +1155,7 @@ def test_interface_rename_is_included_in_next_apply_payload() -> None:
     engine = create_engine("sqlite:///:memory:")
     Base.metadata.create_all(bind=engine)
     with Session(engine) as session:
-        node = models.Node(name="node-a", agent_token_hash="hash", status="online", last_seen_at=datetime.utcnow())
+        node = models.Node(name="node-a", agent_token_hash="hash", status="online", last_seen_at=utc_now())
         session.add(node)
         session.flush()
         interface = models.WireGuardInterface(
@@ -1193,7 +1197,7 @@ def test_interface_rename_plan_can_be_confirmed_without_config_diff() -> None:
     engine = create_engine("sqlite:///:memory:")
     Base.metadata.create_all(bind=engine)
     with Session(engine) as session:
-        node = models.Node(name="node-a", agent_token_hash="hash", status="online", last_seen_at=datetime.utcnow())
+        node = models.Node(name="node-a", agent_token_hash="hash", status="online", last_seen_at=utc_now())
         session.add(node)
         session.flush()
         interface = models.WireGuardInterface(
@@ -1266,7 +1270,7 @@ def test_enqueue_interface_task_once_is_idempotent() -> None:
     engine = create_engine("sqlite:///:memory:")
     Base.metadata.create_all(bind=engine)
     with Session(engine) as session:
-        node = models.Node(name="node-a", agent_token_hash="hash", status="online", last_seen_at=datetime.utcnow())
+        node = models.Node(name="node-a", agent_token_hash="hash", status="online", last_seen_at=utc_now())
         session.add(node)
         session.flush()
         interface = models.WireGuardInterface(name="wg0", node_id=node.id)
@@ -1289,7 +1293,7 @@ def test_deleting_imported_config_makes_candidate_importable_again() -> None:
     engine = create_engine("sqlite:///:memory:")
     Base.metadata.create_all(bind=engine)
     with Session(engine) as session:
-        node = models.Node(name="node-a", agent_token_hash="hash", status="online", last_seen_at=datetime.utcnow())
+        node = models.Node(name="node-a", agent_token_hash="hash", status="online", last_seen_at=utc_now())
         session.add(node)
         session.flush()
         candidate = models.ImportCandidate(
@@ -1322,7 +1326,7 @@ def test_deleting_created_config_does_not_reset_import_candidate() -> None:
     engine = create_engine("sqlite:///:memory:")
     Base.metadata.create_all(bind=engine)
     with Session(engine) as session:
-        node = models.Node(name="node-a", agent_token_hash="hash", status="online", last_seen_at=datetime.utcnow())
+        node = models.Node(name="node-a", agent_token_hash="hash", status="online", last_seen_at=utc_now())
         session.add(node)
         session.flush()
         candidate = models.ImportCandidate(
@@ -1456,7 +1460,7 @@ def test_delete_node_removes_empty_node_related_tasks_and_candidates() -> None:
         session.add(
             models.LinkMonitorSample(
                 monitor_id=monitor.id,
-                checked_at=datetime.utcnow(),
+                checked_at=utc_now(),
                 success=True,
                 latency_ms=1.0,
             )
@@ -1727,7 +1731,7 @@ def test_delete_managed_config_preserves_node_file_by_default() -> None:
     engine = create_engine("sqlite:///:memory:")
     Base.metadata.create_all(bind=engine)
     with Session(engine) as session:
-        node = models.Node(name="node-a", agent_token_hash="hash", status="online", last_seen_at=datetime.utcnow())
+        node = models.Node(name="node-a", agent_token_hash="hash", status="online", last_seen_at=utc_now())
         interface = models.WireGuardInterface(
             node=node,
             name="wg0",
@@ -1754,7 +1758,7 @@ def test_delete_managed_config_removes_node_file_when_requested() -> None:
     engine = create_engine("sqlite:///:memory:")
     Base.metadata.create_all(bind=engine)
     with Session(engine) as session:
-        node = models.Node(name="node-a", agent_token_hash="hash", status="online", last_seen_at=datetime.utcnow())
+        node = models.Node(name="node-a", agent_token_hash="hash", status="online", last_seen_at=utc_now())
         interface = models.WireGuardInterface(
             node=node,
             name="wg0",
@@ -1807,7 +1811,7 @@ def test_confirm_change_plan_rejects_empty_diff() -> None:
     engine = create_engine("sqlite:///:memory:")
     Base.metadata.create_all(bind=engine)
     with Session(engine) as session:
-        node = models.Node(name="node-a", agent_token_hash="hash", status="online", last_seen_at=datetime.utcnow())
+        node = models.Node(name="node-a", agent_token_hash="hash", status="online", last_seen_at=utc_now())
         session.add(node)
         session.flush()
         plan = models.ChangePlan(
@@ -1872,7 +1876,7 @@ def test_mimic_install_task_uses_github_latest_and_node_proxy() -> None:
             name="node-a",
             agent_token_hash="hash",
             status="online",
-            last_seen_at=datetime.utcnow(),
+            last_seen_at=utc_now(),
             github_proxy_url="https://gh.example.com/",
             agent_version="0.5.2",
             agent_capabilities=[
@@ -1919,7 +1923,7 @@ def test_mimic_install_reboot_required_is_persisted_across_heartbeat() -> None:
             name="node-a",
             agent_token_hash=hash_token("token"),
             status="online",
-            last_seen_at=datetime.utcnow(),
+            last_seen_at=utc_now(),
             agent_version="0.5.8",
             agent_capabilities=["wireguard", "middleware.install.mimic", "service:systemd"],
             agent_platform={"os": "linux", "service_manager": "systemd", "kernel_version": "6.12.85"},
@@ -2017,14 +2021,14 @@ def test_create_managed_link_creates_both_sides_with_generated_keys(monkeypatch)
             agent_token_hash="hash",
             status="online",
             endpoint_ips=["198.51.100.10", "10.0.0.10"],
-            last_seen_at=datetime.utcnow(),
+            last_seen_at=utc_now(),
         )
         node_b = models.Node(
             name="node-b",
             agent_token_hash="hash",
             status="online",
             endpoint_ips=["198.51.100.20", "10.0.0.20"],
-            last_seen_at=datetime.utcnow(),
+            last_seen_at=utc_now(),
         )
         session.add_all([node_a, node_b])
         session.commit()
@@ -2081,7 +2085,7 @@ def test_create_managed_link_creates_both_sides_with_generated_keys(monkeypatch)
     assert remote_peer.endpoint_port == 30020
     assert remote_peer.allowed_ips == ["10.99.0.0/24"]
     assert len(tasks) == 2
-    assert {task.node_id for task in tasks} == {result.local_interface.node_id, result.peer_interface.node_id}
+    assert {task.node_id for task in tasks} == {result.local_interface.node_id, result.peer_interface.node_id} == node_ids
     assert {task.payload["interface_id"] for task in tasks} == {result.local_interface.id, result.peer_interface.id}
     assert all(task.type == "wireguard.apply_config" for task in tasks)
     assert all(task.payload["enable_on_boot"] is True for task in tasks)
@@ -2108,7 +2112,7 @@ def test_create_gre_managed_connection_creates_endpoints_and_tasks() -> None:
             agent_token_hash="hash",
             status="online",
             endpoint_ips=["203.0.113.10"],
-            last_seen_at=datetime.utcnow(),
+            last_seen_at=utc_now(),
             agent_version="0.6.0",
             agent_capabilities=["wireguard", "gre"],
         )
@@ -2117,7 +2121,7 @@ def test_create_gre_managed_connection_creates_endpoints_and_tasks() -> None:
             agent_token_hash="hash",
             status="online",
             endpoint_ips=["198.51.100.20"],
-            last_seen_at=datetime.utcnow(),
+            last_seen_at=utc_now(),
             agent_version="0.6.0",
             agent_capabilities=["wireguard", "gre"],
         )
@@ -2185,7 +2189,7 @@ def test_create_manual_gre_connection_creates_one_endpoint_and_local_tasks() -> 
             agent_token_hash="hash",
             status="online",
             endpoint_ips=["203.0.113.10"],
-            last_seen_at=datetime.utcnow(),
+            last_seen_at=utc_now(),
             agent_version="0.6.0",
             agent_capabilities=["wireguard", "gre"],
         )
@@ -2240,7 +2244,7 @@ def test_create_manual_gre_over_ipv6_uses_ipv6_default_mtu() -> None:
             name="node-a",
             agent_token_hash="hash",
             status="online",
-            last_seen_at=datetime.utcnow(),
+            last_seen_at=utc_now(),
             agent_version="0.6.10",
             agent_capabilities=["gre", "gre.ipv6", "gre.ipv6.encaplimit"],
         )
@@ -2279,7 +2283,7 @@ def test_create_managed_gre_over_ipv6_requires_capability_and_rejects_mixed_fami
             name="node-a",
             agent_token_hash="hash",
             status="online",
-            last_seen_at=datetime.utcnow(),
+            last_seen_at=utc_now(),
             agent_version="0.6.10",
             agent_capabilities=["gre", "gre.ipv6", "gre.ipv6.encaplimit"],
         )
@@ -2287,7 +2291,7 @@ def test_create_managed_gre_over_ipv6_requires_capability_and_rejects_mixed_fami
             name="node-b",
             agent_token_hash="hash",
             status="online",
-            last_seen_at=datetime.utcnow(),
+            last_seen_at=utc_now(),
             agent_version="0.6.10",
             agent_capabilities=["gre"],
         )
@@ -2370,7 +2374,7 @@ def test_update_manual_gre_connection_renames_local_endpoint() -> None:
             name="node-a",
             agent_token_hash="hash",
             status="online",
-            last_seen_at=datetime.utcnow(),
+            last_seen_at=utc_now(),
             agent_version="0.6.0",
             agent_capabilities=["gre"],
         )
@@ -2426,7 +2430,7 @@ def test_create_gre_managed_connection_supports_nat_outer_mapping() -> None:
             agent_token_hash="hash",
             status="online",
             endpoint_ips=["1.14.226.49", "10.1.0.6"],
-            last_seen_at=datetime.utcnow(),
+            last_seen_at=utc_now(),
             agent_version="0.6.0",
             agent_capabilities=["wireguard", "gre"],
         )
@@ -2435,7 +2439,7 @@ def test_create_gre_managed_connection_supports_nat_outer_mapping() -> None:
             agent_token_hash="hash",
             status="online",
             endpoint_ips=["38.76.191.46"],
-            last_seen_at=datetime.utcnow(),
+            last_seen_at=utc_now(),
             agent_version="0.6.0",
             agent_capabilities=["wireguard", "gre"],
         )
@@ -2521,7 +2525,7 @@ def test_create_gre_managed_connection_rejects_same_endpoint_outer_mapping() -> 
             agent_token_hash="hash",
             status="online",
             endpoint_ips=["203.0.113.10"],
-            last_seen_at=datetime.utcnow(),
+            last_seen_at=utc_now(),
             agent_version="0.6.0",
             agent_capabilities=["wireguard", "gre"],
         )
@@ -2530,7 +2534,7 @@ def test_create_gre_managed_connection_rejects_same_endpoint_outer_mapping() -> 
             agent_token_hash="hash",
             status="online",
             endpoint_ips=["198.51.100.20"],
-            last_seen_at=datetime.utcnow(),
+            last_seen_at=utc_now(),
             agent_version="0.6.0",
             agent_capabilities=["wireguard", "gre"],
         )
@@ -2569,7 +2573,7 @@ def test_create_gre_managed_connection_rejects_missing_capability() -> None:
             agent_token_hash="hash",
             status="online",
             endpoint_ips=["203.0.113.10"],
-            last_seen_at=datetime.utcnow(),
+            last_seen_at=utc_now(),
             agent_version="0.6.0",
             agent_capabilities=["wireguard"],
         )
@@ -2578,7 +2582,7 @@ def test_create_gre_managed_connection_rejects_missing_capability() -> None:
             agent_token_hash="hash",
             status="online",
             endpoint_ips=["198.51.100.20"],
-            last_seen_at=datetime.utcnow(),
+            last_seen_at=utc_now(),
             agent_version="0.6.0",
             agent_capabilities=["wireguard", "gre"],
         )
@@ -2616,7 +2620,7 @@ def test_create_gre_managed_connection_rejects_ttl_without_pmtu_discovery() -> N
             agent_token_hash="hash",
             status="online",
             endpoint_ips=["203.0.113.10"],
-            last_seen_at=datetime.utcnow(),
+            last_seen_at=utc_now(),
             agent_version="0.6.0",
             agent_capabilities=["wireguard", "gre"],
         )
@@ -2625,7 +2629,7 @@ def test_create_gre_managed_connection_rejects_ttl_without_pmtu_discovery() -> N
             agent_token_hash="hash",
             status="online",
             endpoint_ips=["198.51.100.20"],
-            last_seen_at=datetime.utcnow(),
+            last_seen_at=utc_now(),
             agent_version="0.6.0",
             agent_capabilities=["wireguard", "gre"],
         )
@@ -2668,7 +2672,7 @@ def test_gre_apply_keeps_previous_name_until_start_cleanup(monkeypatch) -> None:
             name="node-a",
             agent_token_hash="hash",
             status="online",
-            last_seen_at=datetime.utcnow(),
+            last_seen_at=utc_now(),
             agent_version="0.6.0",
             agent_capabilities=["gre"],
         )
@@ -2764,7 +2768,7 @@ def test_gre_start_failure_marks_endpoint_and_connection_failed(monkeypatch) -> 
             name="node-a",
             agent_token_hash="hash",
             status="online",
-            last_seen_at=datetime.utcnow(),
+            last_seen_at=utc_now(),
             agent_version="0.6.0",
             agent_capabilities=["gre"],
         )
@@ -2846,14 +2850,14 @@ def test_create_managed_link_allows_one_side_without_endpoint(monkeypatch) -> No
             agent_token_hash="hash",
             status="online",
             endpoint_ips=[],
-            last_seen_at=datetime.utcnow(),
+            last_seen_at=utc_now(),
         )
         node_b = models.Node(
             name="node-b",
             agent_token_hash="hash",
             status="online",
             endpoint_ips=["198.51.100.20"],
-            last_seen_at=datetime.utcnow(),
+            last_seen_at=utc_now(),
         )
         session.add_all([node_a, node_b])
         session.commit()
@@ -2894,8 +2898,8 @@ def test_delete_managed_link_preserves_node_configs_by_default() -> None:
     engine = create_engine("sqlite:///:memory:")
     Base.metadata.create_all(bind=engine)
     with Session(engine) as session:
-        node_a = models.Node(name="node-a", agent_token_hash="hash", status="online", last_seen_at=datetime.utcnow())
-        node_b = models.Node(name="node-b", agent_token_hash="hash", status="online", last_seen_at=datetime.utcnow())
+        node_a = models.Node(name="node-a", agent_token_hash="hash", status="online", last_seen_at=utc_now())
+        node_b = models.Node(name="node-b", agent_token_hash="hash", status="online", last_seen_at=utc_now())
         local = models.WireGuardInterface(node=node_a, name="wg-a", source="managed-node", managed=True, runtime_status="stopped")
         peer = models.WireGuardInterface(node=node_b, name="wg-b", source="managed-node", managed=True, runtime_status="stopped")
         session.add_all([node_a, node_b, local, peer])
@@ -2934,8 +2938,8 @@ def test_delete_managed_link_removes_node_configs_when_requested() -> None:
     engine = create_engine("sqlite:///:memory:")
     Base.metadata.create_all(bind=engine)
     with Session(engine) as session:
-        node_a = models.Node(name="node-a", agent_token_hash="hash", status="online", last_seen_at=datetime.utcnow())
-        node_b = models.Node(name="node-b", agent_token_hash="hash", status="online", last_seen_at=datetime.utcnow())
+        node_a = models.Node(name="node-a", agent_token_hash="hash", status="online", last_seen_at=utc_now())
+        node_b = models.Node(name="node-b", agent_token_hash="hash", status="online", last_seen_at=utc_now())
         local = models.WireGuardInterface(node=node_a, name="wg-a", source="managed-node", managed=True, runtime_status="stopped")
         peer = models.WireGuardInterface(node=node_b, name="wg-b", source="managed-node", managed=True, runtime_status="stopped")
         session.add_all([node_a, node_b, local, peer])
@@ -2971,8 +2975,8 @@ def test_delete_managed_link_from_reloaded_peer_side_removes_monitors() -> None:
     engine = create_engine("sqlite:///:memory:")
     Base.metadata.create_all(bind=engine)
     with Session(engine) as session:
-        node_a = models.Node(name="node-a", agent_token_hash="hash", status="online", last_seen_at=datetime.utcnow())
-        node_b = models.Node(name="node-b", agent_token_hash="hash", status="online", last_seen_at=datetime.utcnow())
+        node_a = models.Node(name="node-a", agent_token_hash="hash", status="online", last_seen_at=utc_now())
+        node_b = models.Node(name="node-b", agent_token_hash="hash", status="online", last_seen_at=utc_now())
         local = models.WireGuardInterface(node=node_a, name="wg-a", source="managed-node", managed=True, runtime_status="stopped")
         peer = models.WireGuardInterface(node=node_b, name="wg-b", source="managed-node", managed=True, runtime_status="stopped")
         session.add_all([node_a, node_b, local, peer])
@@ -3007,7 +3011,7 @@ def test_delete_managed_link_from_reloaded_peer_side_removes_monitors() -> None:
         )
         session.add_all([local_monitor, peer_monitor])
         session.flush()
-        checked_at = datetime.utcnow()
+        checked_at = utc_now()
         session.add_all(
             [
                 models.LinkMonitorSample(
@@ -3154,7 +3158,7 @@ def test_existing_looking_glass_token_accesses_nodes_created_later() -> None:
             region="华东",
             agent_token_hash="hash-b",
             status="online",
-            last_seen_at=datetime.utcnow(),
+            last_seen_at=utc_now(),
             agent_capabilities=["looking_glass.ping"],
         )
         session.add(added_node)
@@ -3238,7 +3242,7 @@ def test_purge_deleted_looking_glass_tokens_removes_legacy_soft_deleted_rows() -
             scopes=["looking_glass.bird.route"],
             allowed_node_ids=[node.id],
             enabled=False,
-            revoked_at=datetime.utcnow(),
+            revoked_at=utc_now(),
         )
         active_key = models.IntegrationApiKey(
             name="active-lg",
@@ -3320,9 +3324,14 @@ def test_looking_glass_token_last_used_ip_uses_forwarded_header(monkeypatch) -> 
 
             yield session
 
+        async def from_local_proxy(scope, receive, send):
+            """通过 ASGI 指定直连代理，兼容尚未提供 client 参数的 Starlette。"""
+
+            await app({**scope, "client": ("127.0.0.1", 50000)}, receive, send)
+
         app.dependency_overrides[get_db] = override_db
         try:
-            response = TestClient(app, client=("127.0.0.1", 50000)).get(
+            response = TestClient(from_local_proxy).get(
                 "/third-party-api/looking-glass/v1/nodes",
                 headers={
                     "Authorization": f"Bearer {token}",
@@ -3352,7 +3361,7 @@ def test_looking_glass_route_lookup_creates_query_task() -> None:
             endpoint_ips=["203.0.113.1"],
             agent_token_hash="hash",
             status="online",
-            last_seen_at=datetime.utcnow(),
+            last_seen_at=utc_now(),
             agent_version="0.6.0",
             agent_capabilities=["looking_glass.bird.route_lookup"],
         )
@@ -3400,7 +3409,7 @@ def test_looking_glass_routes_by_origin_as_creates_query_task() -> None:
             name="node-a",
             agent_token_hash="hash",
             status="online",
-            last_seen_at=datetime.utcnow(),
+            last_seen_at=utc_now(),
             agent_version="0.6.6",
             agent_capabilities=["looking_glass.bird.routes_by_origin_as"],
         )
@@ -3446,7 +3455,7 @@ def test_looking_glass_bird_protocol_queries_create_query_tasks() -> None:
             name="node-a",
             agent_token_hash="hash",
             status="online",
-            last_seen_at=datetime.utcnow(),
+            last_seen_at=utc_now(),
             agent_version="0.6.6",
             agent_capabilities=["looking_glass.bird.protocols"],
         )
@@ -3500,7 +3509,7 @@ def test_looking_glass_ping_and_traceroute_create_query_tasks() -> None:
             name="node-a",
             agent_token_hash="hash",
             status="online",
-            last_seen_at=datetime.utcnow(),
+            last_seen_at=utc_now(),
             agent_version="0.6.4",
             agent_capabilities=["looking_glass.ping", "looking_glass.traceroute"],
         )
@@ -3745,8 +3754,8 @@ def test_looking_glass_query_returns_raw_agent_result() -> None:
                 "stderr": "",
                 "truncated": False,
             },
-            started_at=datetime.utcnow(),
-            finished_at=datetime.utcnow(),
+            started_at=utc_now(),
+            finished_at=utc_now(),
         )
         session.add_all([api_key, task])
         session.flush()
@@ -3759,7 +3768,7 @@ def test_looking_glass_query_returns_raw_agent_result() -> None:
             request_fingerprint="fp",
             status="running",
             agent_task_id=task.id,
-            expires_at=datetime.utcnow() + timedelta(minutes=10),
+            expires_at=utc_now() + timedelta(minutes=10),
         )
         session.add(query)
         session.commit()
@@ -3806,7 +3815,7 @@ def test_looking_glass_agent_result_updates_query_status() -> None:
             queue="query",
             status="running",
             payload={"ip": "1.1.1.1"},
-            started_at=datetime.utcnow(),
+            started_at=utc_now(),
         )
         session.add(task)
         session.flush()
@@ -3819,8 +3828,8 @@ def test_looking_glass_agent_result_updates_query_status() -> None:
             request_fingerprint="fp",
             status="running",
             agent_task_id=task.id,
-            deadline_at=datetime.utcnow() + timedelta(seconds=60),
-            expires_at=datetime.utcnow() + timedelta(minutes=10),
+            deadline_at=utc_now() + timedelta(seconds=60),
+            expires_at=utc_now() + timedelta(minutes=10),
         )
         session.add(query)
         session.commit()
@@ -3862,7 +3871,7 @@ def test_agent_poll_honors_task_dependencies(monkeypatch) -> None:
             name="node-a",
             agent_token_hash="hash",
             status="online",
-            last_seen_at=datetime.utcnow(),
+            last_seen_at=utc_now(),
             agent_version="0.5.11",
             agent_capabilities=["wireguard"],
         )
@@ -3944,7 +3953,7 @@ def test_stale_running_agent_tasks_are_expired() -> None:
     engine = create_engine("sqlite:///:memory:")
     Base.metadata.create_all(bind=engine)
     with Session(engine) as session:
-        node = models.Node(name="node-a", agent_token_hash="hash", status="online", last_seen_at=datetime.utcnow())
+        node = models.Node(name="node-a", agent_token_hash="hash", status="online", last_seen_at=utc_now())
         session.add(node)
         session.flush()
         task = models.AgentTask(
@@ -3952,7 +3961,7 @@ def test_stale_running_agent_tasks_are_expired() -> None:
             type="wireguard.import_scan",
             status="running",
             payload={"node_id": node.id},
-            started_at=datetime.utcnow() - timedelta(hours=2, minutes=1),
+            started_at=utc_now() - timedelta(hours=2, minutes=1),
         )
         session.add(task)
         session.commit()
@@ -3975,7 +3984,7 @@ def test_apply_result_keeps_previous_name_without_cleanup_evidence(monkeypatch) 
     engine = create_engine("sqlite:///:memory:")
     Base.metadata.create_all(bind=engine)
     with Session(engine) as session:
-        node = models.Node(name="node-a", agent_token_hash="hash", status="online", last_seen_at=datetime.utcnow())
+        node = models.Node(name="node-a", agent_token_hash="hash", status="online", last_seen_at=utc_now())
         session.add(node)
         session.flush()
         interface = models.WireGuardInterface(
@@ -4021,7 +4030,7 @@ def test_link_monitor_agent_poll_and_result_updates_summary(monkeypatch) -> None
     engine = create_engine("sqlite:///:memory:")
     Base.metadata.create_all(bind=engine)
     with Session(engine) as session:
-        node = models.Node(name="node-a", agent_token_hash="hash", status="online", last_seen_at=datetime.utcnow())
+        node = models.Node(name="node-a", agent_token_hash="hash", status="online", last_seen_at=utc_now())
         session.add(node)
         session.flush()
         interface = models.WireGuardInterface(
@@ -4070,8 +4079,8 @@ def test_connection_endpoint_link_monitor_is_listed() -> None:
     engine = create_engine("sqlite:///:memory:")
     Base.metadata.create_all(bind=engine)
     with Session(engine) as session:
-        node_a = models.Node(name="node-a", agent_token_hash=hash_token("token"), status="online", last_seen_at=datetime.utcnow())
-        node_b = models.Node(name="node-b", agent_token_hash="hash-b", status="online", last_seen_at=datetime.utcnow())
+        node_a = models.Node(name="node-a", agent_token_hash=hash_token("token"), status="online", last_seen_at=utc_now())
+        node_b = models.Node(name="node-b", agent_token_hash="hash-b", status="online", last_seen_at=utc_now())
         session.add_all([node_a, node_b])
         session.flush()
         connection = models.Connection(protocol_type="gre", name="gre_a_b", source="managed-node", managed=True)
@@ -4159,7 +4168,7 @@ def test_link_monitor_samples_are_bounded(monkeypatch) -> None:
         )
         session.add(monitor)
         session.flush()
-        base = datetime.utcnow() - timedelta(minutes=5)
+        base = utc_now() - timedelta(minutes=5)
         session.add_all([
             models.LinkMonitorSample(monitor_id=monitor.id, checked_at=base + timedelta(seconds=index), success=True, latency_ms=index)
             for index in range(5)
@@ -4283,7 +4292,7 @@ def test_create_managed_link_with_mimic_enqueues_mimic_tasks(monkeypatch) -> Non
             agent_token_hash="hash",
             status="online",
             endpoint_ips=["198.51.100.10"],
-            last_seen_at=datetime.utcnow(),
+            last_seen_at=utc_now(),
             agent_version="0.5.2",
             agent_capabilities=["wireguard", "middleware.mimic", "service:systemd"],
             agent_platform={"os": "linux", "service_manager": "systemd", "kernel_version": "6.6.12", "is_openwrt": False},
@@ -4293,7 +4302,7 @@ def test_create_managed_link_with_mimic_enqueues_mimic_tasks(monkeypatch) -> Non
             agent_token_hash="hash",
             status="online",
             endpoint_ips=["198.51.100.20"],
-            last_seen_at=datetime.utcnow(),
+            last_seen_at=utc_now(),
             agent_version="0.5.2",
             agent_capabilities=["wireguard", "middleware.mimic", "service:systemd"],
             agent_platform={"os": "linux", "service_manager": "systemd", "kernel_version": "6.6.12", "is_openwrt": False},
@@ -4356,7 +4365,7 @@ def test_create_managed_link_with_mimic_requires_both_endpoints(monkeypatch) -> 
             agent_token_hash="hash",
             status="online",
             endpoint_ips=[],
-            last_seen_at=datetime.utcnow(),
+            last_seen_at=utc_now(),
             agent_version="0.5.2",
             agent_capabilities=["wireguard", "middleware.mimic", "service:systemd"],
             agent_platform={"os": "linux", "service_manager": "systemd", "kernel_version": "6.6.12", "is_openwrt": False},
@@ -4366,7 +4375,7 @@ def test_create_managed_link_with_mimic_requires_both_endpoints(monkeypatch) -> 
             agent_token_hash="hash",
             status="online",
             endpoint_ips=["198.51.100.20"],
-            last_seen_at=datetime.utcnow(),
+            last_seen_at=utc_now(),
             agent_version="0.5.2",
             agent_capabilities=["wireguard", "middleware.mimic", "service:systemd"],
             agent_platform={"os": "linux", "service_manager": "systemd", "kernel_version": "6.6.12", "is_openwrt": False},
@@ -4419,7 +4428,7 @@ def test_update_managed_link_disabling_mimic_enqueues_cleanup_tasks(monkeypatch)
             agent_token_hash="hash",
             status="online",
             endpoint_ips=["198.51.100.10"],
-            last_seen_at=datetime.utcnow(),
+            last_seen_at=utc_now(),
             agent_version="0.5.2",
             agent_capabilities=["wireguard", "middleware.mimic", "service:systemd"],
             agent_platform={"os": "linux", "service_manager": "systemd", "kernel_version": "6.6.12", "is_openwrt": False},
@@ -4429,7 +4438,7 @@ def test_update_managed_link_disabling_mimic_enqueues_cleanup_tasks(monkeypatch)
             agent_token_hash="hash",
             status="online",
             endpoint_ips=["198.51.100.20"],
-            last_seen_at=datetime.utcnow(),
+            last_seen_at=utc_now(),
             agent_version="0.5.2",
             agent_capabilities=["wireguard", "middleware.mimic", "service:systemd"],
             agent_platform={"os": "linux", "service_manager": "systemd", "kernel_version": "6.6.12", "is_openwrt": False},
@@ -4546,7 +4555,7 @@ def test_import_scan_request_rejects_openwrt_uci_node(monkeypatch) -> None:
             name="owrt",
             agent_token_hash="hash",
             status="online",
-            last_seen_at=datetime.utcnow(),
+            last_seen_at=utc_now(),
             agent_version="0.2.0",
             agent_capabilities=["wireguard", "service:openwrt-uci"],
             agent_platform={"service_manager": "openwrt-uci"},
@@ -4579,7 +4588,7 @@ def test_openwrt_udp2raw_capability_allows_middleware_tasks() -> None:
             "middleware.udp2raw.openwrt-procd",
         ],
         agent_platform={"service_manager": "openwrt-uci"},
-        last_seen_at=datetime.utcnow(),
+        last_seen_at=utc_now(),
     )
 
     require_udp2raw_supported(node)
@@ -4594,7 +4603,7 @@ def test_openwrt_without_udp2raw_capability_rejects_middleware_tasks() -> None:
         agent_version="0.2.0",
         agent_capabilities=["wireguard", "service:openwrt-uci"],
         agent_platform={"service_manager": "openwrt-uci"},
-        last_seen_at=datetime.utcnow(),
+        last_seen_at=utc_now(),
     )
 
     with pytest.raises(HTTPException) as exc_info:
@@ -4628,7 +4637,7 @@ def test_agent_upgrade_plan_falls_back_to_manual_for_old_agent(monkeypatch, tmp_
             agent_version="0.1.0",
             agent_capabilities=["wireguard", "wg_quick_import", "service:systemd"],
             agent_platform={"os": "linux", "arch": "x86_64", "service_manager": "systemd", "glibc": "2.31"},
-            last_seen_at=datetime.utcnow(),
+            last_seen_at=utc_now(),
         )
         session.add(node)
         set_setting(session, SETTING_CONTROLLER_URL, "http://controller:8000")
@@ -4685,7 +4694,7 @@ def test_request_agent_upgrade_creates_self_upgrade_task(monkeypatch, tmp_path) 
             agent_version="0.2.0",
             agent_capabilities=["wireguard", "agent.self_upgrade", "service:systemd"],
             agent_platform={"os": "linux", "arch": "x86_64", "service_manager": "systemd", "glibc": "2.31"},
-            last_seen_at=datetime.utcnow(),
+            last_seen_at=utc_now(),
         )
         session.add(node)
         set_setting(session, SETTING_CONTROLLER_URL, "http://controller:8000")
@@ -4743,7 +4752,7 @@ def test_openwrt_agent_upgrade_uses_source_asset(monkeypatch, tmp_path) -> None:
             agent_version="0.6.13",
             agent_capabilities=["wireguard", "agent.self_upgrade", "service:openwrt-uci"],
             agent_platform={"os": "linux", "arch": "x86_64", "service_manager": "openwrt-uci", "libc": "musl"},
-            last_seen_at=datetime.utcnow(),
+            last_seen_at=utc_now(),
         )
         session.add(node)
         set_setting(session, SETTING_CONTROLLER_URL, "http://controller:8000")
@@ -4794,7 +4803,7 @@ def test_create_managed_link_with_udp2raw_uses_single_direction(monkeypatch) -> 
             endpoint_ips=["198.51.100.10"],
             agent_version="0.2.0",
             agent_capabilities=capabilities,
-            last_seen_at=datetime.utcnow(),
+            last_seen_at=utc_now(),
         )
         node_b = models.Node(
             name="node-b",
@@ -4803,7 +4812,7 @@ def test_create_managed_link_with_udp2raw_uses_single_direction(monkeypatch) -> 
             endpoint_ips=["198.51.100.20"],
             agent_version="0.2.0",
             agent_capabilities=capabilities,
-            last_seen_at=datetime.utcnow(),
+            last_seen_at=utc_now(),
         )
         session.add_all([node_a, node_b])
         session.commit()
@@ -4893,7 +4902,7 @@ def test_update_udp2raw_direction_refreshes_pending_apply_tasks(monkeypatch) -> 
             endpoint_ips=["198.51.100.10"],
             agent_version="0.2.0",
             agent_capabilities=capabilities,
-            last_seen_at=datetime.utcnow(),
+            last_seen_at=utc_now(),
         )
         node_b = models.Node(
             name="node-b",
@@ -4902,7 +4911,7 @@ def test_update_udp2raw_direction_refreshes_pending_apply_tasks(monkeypatch) -> 
             endpoint_ips=["198.51.100.20"],
             agent_version="0.2.0",
             agent_capabilities=capabilities,
-            last_seen_at=datetime.utcnow(),
+            last_seen_at=utc_now(),
         )
         session.add_all([node_a, node_b])
         session.commit()
@@ -4990,14 +4999,14 @@ def test_update_managed_link_rename_queues_previous_interface_cleanup(monkeypatc
             agent_token_hash="hash",
             status="online",
             endpoint_ips=["198.51.100.10"],
-            last_seen_at=datetime.utcnow(),
+            last_seen_at=utc_now(),
         )
         node_b = models.Node(
             name="node-b",
             agent_token_hash="hash",
             status="online",
             endpoint_ips=["198.51.100.20"],
-            last_seen_at=datetime.utcnow(),
+            last_seen_at=utc_now(),
         )
         session.add_all([node_a, node_b])
         session.commit()
@@ -5080,14 +5089,14 @@ def test_update_managed_link_rename_cancels_stale_pending_apply(monkeypatch) -> 
             agent_token_hash="hash",
             status="online",
             endpoint_ips=["198.51.100.10"],
-            last_seen_at=datetime.utcnow(),
+            last_seen_at=utc_now(),
         )
         node_b = models.Node(
             name="node-b",
             agent_token_hash="hash",
             status="online",
             endpoint_ips=["198.51.100.20"],
-            last_seen_at=datetime.utcnow(),
+            last_seen_at=utc_now(),
         )
         session.add_all([node_a, node_b])
         session.commit()
@@ -5169,7 +5178,7 @@ def test_update_managed_link_disabling_udp2raw_enqueues_cleanup_tasks(monkeypatc
             endpoint_ips=["198.51.100.10"],
             agent_version="0.5.2",
             agent_capabilities=capabilities,
-            last_seen_at=datetime.utcnow(),
+            last_seen_at=utc_now(),
         )
         node_b = models.Node(
             name="node-b",
@@ -5178,7 +5187,7 @@ def test_update_managed_link_disabling_udp2raw_enqueues_cleanup_tasks(monkeypatc
             endpoint_ips=["198.51.100.20"],
             agent_version="0.5.2",
             agent_capabilities=capabilities,
-            last_seen_at=datetime.utcnow(),
+            last_seen_at=utc_now(),
         )
         session.add_all([node_a, node_b])
         session.commit()
@@ -5500,7 +5509,7 @@ def test_udp2raw_rejects_domain_as_server_connect_host(monkeypatch) -> None:
             endpoint_ips=["198.51.100.10"],
             agent_version="0.2.0",
             agent_capabilities=capabilities,
-            last_seen_at=datetime.utcnow(),
+            last_seen_at=utc_now(),
         )
         node_b = models.Node(
             name="node-b",
@@ -5509,7 +5518,7 @@ def test_udp2raw_rejects_domain_as_server_connect_host(monkeypatch) -> None:
             endpoint_ips=["vpn.example.com"],
             agent_version="0.2.0",
             agent_capabilities=capabilities,
-            last_seen_at=datetime.utcnow(),
+            last_seen_at=utc_now(),
         )
         session.add_all([node_a, node_b])
         session.commit()
@@ -5567,7 +5576,7 @@ def test_udp2raw_icmp_requires_new_agent_capability(monkeypatch) -> None:
             endpoint_ips=["198.51.100.10"],
             agent_version="0.6.12",
             agent_capabilities=old_capabilities,
-            last_seen_at=datetime.utcnow(),
+            last_seen_at=utc_now(),
         )
         node_b = models.Node(
             name="node-b",
@@ -5576,7 +5585,7 @@ def test_udp2raw_icmp_requires_new_agent_capability(monkeypatch) -> None:
             endpoint_ips=["198.51.100.20"],
             agent_version="0.6.12",
             agent_capabilities=old_capabilities,
-            last_seen_at=datetime.utcnow(),
+            last_seen_at=utc_now(),
         )
         session.add_all([node_a, node_b])
         session.commit()
@@ -5634,7 +5643,7 @@ def test_managed_link_rejects_ipv6_tunnel_mtu_below_protocol_minimum(monkeypatch
             endpoint_ips=["2001:db8::1"],
             agent_version="0.6.13",
             agent_capabilities=capabilities,
-            last_seen_at=datetime.utcnow(),
+            last_seen_at=utc_now(),
         )
         peer_node = models.Node(
             name="node-b",
@@ -5643,7 +5652,7 @@ def test_managed_link_rejects_ipv6_tunnel_mtu_below_protocol_minimum(monkeypatch
             endpoint_ips=["2001:db8::2"],
             agent_version="0.6.13",
             agent_capabilities=capabilities,
-            last_seen_at=datetime.utcnow(),
+            last_seen_at=utc_now(),
         )
         session.add_all([local_node, peer_node])
         session.commit()
@@ -5679,7 +5688,7 @@ def test_manual_wireguard_rejects_ipv6_tunnel_mtu_below_protocol_minimum() -> No
             name="node-a",
             agent_token_hash="hash",
             status="online",
-            last_seen_at=datetime.utcnow(),
+            last_seen_at=utc_now(),
         )
         session.add(node)
         session.commit()
@@ -5749,14 +5758,14 @@ def test_stop_managed_link_queues_both_sides(monkeypatch) -> None:
             agent_token_hash="hash",
             status="online",
             endpoint_ips=["198.51.100.10"],
-            last_seen_at=datetime.utcnow(),
+            last_seen_at=utc_now(),
         )
         node_b = models.Node(
             name="node-b",
             agent_token_hash="hash",
             status="online",
             endpoint_ips=["198.51.100.20"],
-            last_seen_at=datetime.utcnow(),
+            last_seen_at=utc_now(),
         )
         session.add_all([node_a, node_b])
         session.commit()

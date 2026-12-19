@@ -3,10 +3,11 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable
 from typing import Any
 
+from link42_common.agent_protocol import AGENT_BODY_LIMIT
+
 
 LOGIN_BODY_LIMIT = 16 * 1024
 THIRD_PARTY_BODY_LIMIT = 64 * 1024
-AGENT_BODY_LIMIT = 1024 * 1024
 LOGO_BODY_LIMIT = 3 * 1024 * 1024
 GLOBAL_BODY_LIMIT = 4 * 1024 * 1024
 

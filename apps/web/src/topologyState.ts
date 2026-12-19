@@ -1,3 +1,29 @@
+import type { TopologyDisplayEdge, TopologyEdge } from "./types";
+
+/** 按无向节点对合并线路，保留每条线路的真实端点方向。 */
+export function groupTopologyEdges(edges: TopologyEdge[]): TopologyDisplayEdge[] {
+  const groups = new Map<string, TopologyEdge[]>();
+  for (const edge of edges) {
+    const [first, second] = [edge.local_node_id, edge.peer_node_id].sort((left, right) => left - right);
+    const key = `${first}:${second}`;
+    const links = groups.get(key);
+    if (links) links.push(edge);
+    else groups.set(key, [edge]);
+  }
+  return Array.from(groups.entries()).map(([key, links]) => {
+    const [localNodeId, peerNodeId] = key.split(":").map(Number);
+    const firstLink = links[0];
+    return {
+      ...firstLink,
+      id: `nodes-${localNodeId}-${peerNodeId}`,
+      local_node_id: localNodeId,
+      peer_node_id: peerNodeId,
+      link_count: links.length,
+      links,
+    };
+  });
+}
+
 export type TopologyTone = "healthy" | "warning" | "critical" | "inactive" | "unknown";
 
 export type TopologyMonitorSummary = {
@@ -69,35 +95,51 @@ export function topologyEdgeTone(edge: TopologyStateDisplayEdge): TopologyTone {
   return "unknown";
 }
 
-/** 计算数值列表平均值，空列表返回 null。 */
-function average(values: number[]): number | null {
-  if (values.length === 0) return null;
-  return values.reduce((sum, value) => sum + value, 0) / values.length;
+/** 双向采样的最新延迟仅计算成功方向。丢包率按各方向样本数加权。 */
+export function summarizeMonitors(monitors: (TopologyMonitorSummary | null)[]) {
+  let samples = 0;
+  let lost = 0;
+  let readings = 0;
+  let latency = 0;
+  for (const monitor of monitors) {
+    if (!monitor || monitor.sample_count <= 0) continue;
+    samples += monitor.sample_count;
+    lost += monitor.packet_loss * monitor.sample_count;
+    if (monitor.last_latency_ms !== null) {
+      readings++;
+      latency += monitor.last_latency_ms;
+    }
+  }
+  return {
+    latency: readings ? latency / readings : null,
+    loss: samples ? lost / samples : null,
+    samples,
+    readings,
+  };
 }
 
 /** 格式化延迟标签，缺少可达样本时显示占位符。 */
-function formatLatency(value: number | null): string {
-  return typeof value === "number" ? `${Math.round(value)}ms` : "--";
+export function formatLatency(value: number | null | undefined): string {
+  if (typeof value !== "number" || !Number.isFinite(value)) return "--";
+  return value > 0 && value < 1 ? "<1ms" : `${Math.round(value)}ms`;
 }
 
 /** 格式化丢包标签，缺少监测样本时显示占位符。 */
-function formatLoss(value: number | null): string {
-  return typeof value === "number" ? `${(value * 100).toFixed(value > 0.01 ? 1 : 0)}%` : "--";
+export function formatLoss(value: number | null | undefined): string {
+  if (typeof value !== "number" || !Number.isFinite(value)) return "--";
+  if (value === 0) return "0%";
+  if (value < 0.0001) return "<0.01%";
+  if (value > 0.999 && value < 1) return ">99.9%";
+  return `${(value * 100).toFixed(value < 0.01 ? 2 : 1)}%`;
 }
 
 /** 生成合并拓扑边的延迟和丢包摘要，忽略完全不可达的备用链路。 */
 export function topologyEdgeSummary(edge: TopologyStateDisplayEdge): string {
   if (topologyEdgeTone(edge) === "inactive") return `${edge.link_count > 1 ? `${edge.link_count}条链路 · ` : ""}-- / --`;
 
-  const summaries = topologyOperationalLinks(edge)
-    .flatMap((link) => [link.local_monitor, link.peer_monitor])
-    .filter((summary): summary is TopologyMonitorSummary => summary !== null && summary.sample_count > 0);
+  const { latency, loss } = summarizeMonitors(
+    topologyOperationalLinks(edge).flatMap((link) => [link.local_monitor, link.peer_monitor]),
+  );
   const prefix = edge.link_count > 1 ? `${edge.link_count}条链路 · ` : "";
-  if (summaries.length === 0) return `${prefix}-- / --`;
-
-  const latencies = summaries
-    .map((summary) => summary.last_latency_ms)
-    .filter((value): value is number => typeof value === "number");
-  const losses = summaries.map((summary) => summary.packet_loss);
-  return `${prefix}${formatLatency(average(latencies))} / ${formatLoss(average(losses))}`;
+  return `${prefix}${formatLatency(latency)} / ${formatLoss(loss)}`;
 }

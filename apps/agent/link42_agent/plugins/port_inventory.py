@@ -5,6 +5,8 @@ import re
 import shutil
 from typing import Any
 
+from link42_common.agent_protocol import bounded_list_result
+
 from ..system import WIREGUARD_CONFIG_MAX_BYTES, run_command
 from ..validation import managed_child_path, read_existing_text
 from .base import AgentNodePlugin, AgentPluginContext
@@ -49,14 +51,13 @@ class PortInventoryAgentPlugin(AgentNodePlugin):
         if not 1 <= range_start <= 65535 or not 1 <= range_end <= 65535 or range_start > range_end:
             raise ValueError("invalid port range")
         ports = scan_ports(range_start, range_end, context.config.wireguard_dir)
-        return {
-            "plugin_type": self.type,
-            "action": action,
-            "range_start": range_start,
-            "range_end": range_end,
-            "ports": ports,
-            "truncated": len(ports) >= PORT_SCAN_MAX_RESULTS,
-        }
+        return bounded_list_result(
+            "ports", ports, flag="truncated", max_items=PORT_SCAN_MAX_RESULTS,
+            metadata={
+                "plugin_type": self.type, "action": action,
+                "range_start": range_start, "range_end": range_end,
+            },
+        )
 
 
 def scan_ports(range_start: int, range_end: int, wireguard_dir: str) -> list[dict[str, Any]]:
@@ -73,7 +74,7 @@ def scan_ports(range_start: int, range_end: int, wireguard_dir: str) -> list[dic
         entries[key] = entry
 
     ordered = sorted(entries.values(), key=lambda item: (int(item["port"]), str(item["protocol"]), str(item.get("detected_source") or "")))
-    return ordered[:PORT_SCAN_MAX_RESULTS]
+    return ordered
 
 
 def scan_socket_listeners(range_start: int, range_end: int) -> list[dict[str, Any]]:

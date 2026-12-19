@@ -1098,8 +1098,8 @@ edit_raw_file() {
     file="$(mode_file "$mode")"
     editor="${EDITOR:-}"
     if [ -z "$editor" ]; then
-        if have_cmd nano; then editor=nano
-        elif have_cmd vi; then editor=vi
+        if have_cmd nano; then editor="nano"
+        elif have_cmd vi; then editor="vi"
         else die "未找到编辑器，请设置 EDITOR=/path/to/editor"
         fi
     fi

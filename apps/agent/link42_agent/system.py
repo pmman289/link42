@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-import glob
+from collections.abc import Iterator
 import logging
 import math
 import os
@@ -9,15 +9,16 @@ import re
 import shutil
 import socket
 import subprocess
-import tempfile
 import time
 from pathlib import Path
 from typing import Any, Optional
 
+from link42_common.agent_protocol import bounded_list_result
+from link42_common.diagnostics import scrub_text_for_log
 from link42_wireguard import parse_wg_quick, parsed_interface_to_dict
 
 from .service_manager import DirectWgQuickManager, OpenWrtUciManager, UnsupportedServiceManager, detect_service_manager
-from .commands import run_bounded_command
+from .commands import MAX_COMMAND_OUTPUT_BYTES, interface_is_absent, require_cleanup_success, run_bounded_command
 from .validation import atomic_write_bytes, atomic_write_text, ensure_managed_directory, managed_child_path, read_existing_bytes, read_existing_text, validate_interface_name
 
 
@@ -32,11 +33,9 @@ WIREGUARD_CONFIG_MAX_BYTES = 512 * 1024
 # helper from occupying the whole offline window; individual long operations
 # pass an explicit larger timeout where they need it.
 DEFAULT_COMMAND_TIMEOUT_SECONDS = 5
-MAX_COMMAND_OUTPUT_BYTES = 256 * 1024
 OPENWRT_INTERFACE_STOP_TIMEOUT_SECONDS = 5.0
 OPENWRT_INTERFACE_STOP_POLL_SECONDS = 0.2
 logger = logging.getLogger("link42.agent.system")
-_ORIGINAL_SUBPROCESS_RUN = subprocess.run
 
 
 def sanitize_command_for_log(command: list[str]) -> list[str]:
@@ -228,37 +227,48 @@ def scan_wg_quick_configs(wireguard_dir: str = DEFAULT_WIREGUARD_DIR) -> list[di
     前端和 API 后续流程决定。
     """
 
-    candidates: list[dict[str, Any]] = []
-    total_bytes = 0
+    return scan_wireguard_report(wireguard_dir)["candidates"]
+
+
+def scan_wireguard_report(wireguard_dir: str) -> dict[str, Any]:
+    """仅完整扫描允许主控移除已不存在的候选配置。"""
+
+    return bounded_list_result(
+        "candidates", _wireguard_candidates(wireguard_dir),
+        max_items=IMPORT_SCAN_MAX_CANDIDATES, max_bytes=IMPORT_SCAN_MAX_BYTES,
+    )
+
+
+def _wireguard_candidates(wireguard_dir: str) -> Iterator[dict[str, Any] | None]:
+    """逐条解析本机文件，未读取的文件标记为缺失，保留后续可用结果。"""
+
     if not shutil.which("wg-quick"):
-        return candidates
-    for path_text in sorted(glob.glob(os.path.join(wireguard_dir, "*.conf"))):
-        path = Path(path_text)
-        if path.is_symlink():
-            continue
+        yield None
+        return
+    try:
+        paths = sorted(path for path in Path(wireguard_dir).iterdir() if path.suffix == ".conf")
+    except OSError:
+        yield None
+        return
+    for path in paths:
         try:
             path = managed_child_path(wireguard_dir, path.name)
+            if path.stat().st_size > WIREGUARD_CONFIG_MAX_BYTES:
+                yield None
+                continue
             content = read_existing_text(path)
-        except (OSError, ValueError, UnicodeDecodeError):
-            continue
-        content_bytes = len(content.encode("utf-8"))
-        if len(candidates) >= IMPORT_SCAN_MAX_CANDIDATES or total_bytes >= IMPORT_SCAN_MAX_BYTES:
-            break
-        # 一个超大或靠近总预算上限的文件不应阻止后面的正常配置被发现。
-        if total_bytes + content_bytes > IMPORT_SCAN_MAX_BYTES:
-            continue
-        parsed = parse_wg_quick(content, name=path.stem)
-        parsed_json = parsed_interface_to_dict(parsed)
-        candidates.append(
-            {
+            if len(content.encode("utf-8")) > WIREGUARD_CONFIG_MAX_BYTES:
+                yield None
+                continue
+            parsed = parsed_interface_to_dict(parse_wg_quick(content, name=path.stem))
+            yield {
                 "path": str(path),
                 "content": content,
-                "parsed": parsed_json,
-                "warnings": parsed_json.get("warnings", []),
+                "parsed": parsed,
+                "warnings": parsed.get("warnings", []),
             }
-        )
-        total_bytes += content_bytes
-    return candidates
+        except (OSError, ValueError):
+            yield None
 
 
 def apply_wireguard_config(
@@ -268,7 +278,7 @@ def apply_wireguard_config(
 ) -> dict[str, Any]:
     """写入 WireGuard 配置并调用 wg-quick 应用。
 
-    如果目标配置已存在，先生成带时间戳的备份，避免接管导入配置时误丢原文件。
+    如果目标配置已存在，先原子更新上一次的备份，避免接管导入配置时误丢原文件。
     本地体验模式下 dry_run=True，只写配置和备份，不调用 wg-quick 改动网络。
     """
 
@@ -323,10 +333,7 @@ def apply_wireguard_config(
     if target.exists():
         if target.stat().st_size > WIREGUARD_CONFIG_MAX_BYTES:
             raise ValueError("WireGuard config file is too large")
-        backup = rotate_wireguard_backup(target)
-        atomic_write_bytes(backup, read_existing_bytes(target), mode=0o600)
-        shutil.copystat(target, backup, follow_symlinks=False)
-        backup_path = str(backup)
+        backup_path = str(rotate_wireguard_backup(target))
 
     config_written = False
     apply_manager = manager if service_state["managed"] or enable_on_boot else DirectWgQuickManager(run_command)
@@ -389,7 +396,7 @@ def apply_wireguard_config(
         if config_written:
             try:
                 if backup_path and Path(backup_path).exists():
-                    atomic_write_text(target, read_existing_text(Path(backup_path)))
+                    atomic_write_bytes(target, read_existing_bytes(Path(backup_path)))
                     if isinstance(apply_manager, DirectWgQuickManager):
                         # direct 模式没有可靠的 active 状态；重启旧配置才能
                         # 恢复在尝试新配置前已经运行的隧道。
@@ -404,7 +411,7 @@ def apply_wireguard_config(
                     finally:
                         target.unlink(missing_ok=True)
             except Exception as restore_error:
-                logger.error("WireGuard 配置失败回滚异常 interface=%s error=%s", interface_name, restore_error)
+                logger.error("WireGuard 配置失败回滚异常 interface=%s error=%s", interface_name, scrub_text_for_log(restore_error))
         raise
 
     if not dry_run:
@@ -445,7 +452,9 @@ def cleanup_previous_wireguard_interface(
     if isinstance(manager, OpenWrtUciManager):
         state = manager.state(previous_interface_name)
         stop_result = manager.stop(previous_interface_name) if state["active_state"] == "active" else None
-        runtime_after = assert_wireguard_stopped(previous_interface_name, {"stop": stop_result}) if stop_result else None
+        runtime_after = assert_wireguard_stopped(
+            previous_interface_name, {"stop": stop_result}, wait_seconds=OPENWRT_INTERFACE_STOP_TIMEOUT_SECONDS
+        )
         return {
             "previous_interface_name": previous_interface_name,
             "service": state,
@@ -458,6 +467,8 @@ def cleanup_previous_wireguard_interface(
 
     state = manager.state(previous_interface_name)
     wg_state = run_command(["wg", "show", previous_interface_name], allow_failure=True)
+    if wg_state["returncode"] != 0 and not interface_is_absent(wg_state):
+        raise RuntimeError("cannot confirm previous WireGuard interface status")
     stop_result = None
     if state.get("active_state") == "active":
         stop_result = manager.stop(previous_interface_name)
@@ -465,14 +476,7 @@ def cleanup_previous_wireguard_interface(
         stop_result = DirectWgQuickManager(run_command).stop(previous_interface_name)
     runtime_after = assert_wireguard_stopped(previous_interface_name, {"stop": stop_result}) if stop_result else None
 
-    disable_result = None
-    if manager.name == "systemd":
-        unit = state.get("unit") or f"wg-quick@{previous_interface_name}.service"
-        disable_result = run_command(["systemctl", "disable", str(unit)], allow_failure=True)
-    elif manager.name == "openrc":
-        unit = state.get("unit") or f"wg-quick.{previous_interface_name}"
-        disable_result = run_command(["rc-update", "del", str(unit)], allow_failure=True)
-
+    disable_result = disable_wireguard_service(previous_interface_name, manager, state)
     deleted = False
     if target.exists():
         target.unlink()
@@ -490,12 +494,12 @@ def cleanup_previous_wireguard_interface(
 
 
 def rotate_wireguard_backup(target: Path) -> Path:
-    """返回固定备份路径，并清理同接口历史备份，确保最多保留一个备份文件。"""
+    """先以仅属主可读写的权限替换备份，再清理同接口旧版的时间戳备份。"""
 
     backup = target.with_name(f"{target.name}.link42-backup")
+    atomic_write_bytes(backup, read_existing_bytes(target), mode=0o600)
     for old_backup in target.parent.glob(f"{target.name}.link42-backup-*"):
         old_backup.unlink(missing_ok=True)
-    backup.unlink(missing_ok=True)
     return backup
 
 
@@ -533,7 +537,9 @@ def get_wireguard_status(payload: dict[str, Any]) -> dict[str, Any]:
 
     interface_name = validate_interface_name(payload["interface_name"])
     result = run_command(["wg", "show", interface_name], allow_failure=True)
-    runtime_status = "running" if result["returncode"] == 0 else "stopped"
+    runtime_status = "running" if result["returncode"] == 0 else (
+        "stopped" if interface_is_absent(result) else "unknown"
+    )
     return {
         "runtime_status": runtime_status,
         "status": result,
@@ -553,8 +559,10 @@ def assert_wireguard_stopped(
     deadline = time.monotonic() + max(wait_seconds, 0)
     while True:
         current = get_wireguard_status({"interface_name": interface_name})
-        if current["runtime_status"] != "running":
+        if current["runtime_status"] == "stopped":
             return current
+        if current["runtime_status"] == "unknown":
+            raise RuntimeError(f"cannot confirm wireguard interface {interface_name} is stopped")
         if time.monotonic() >= deadline:
             detail = ""
             if result:
@@ -576,11 +584,14 @@ def disable_wireguard_service(interface_name: str, manager: Any, service_state: 
         return None
     if manager.name == "systemd":
         unit = str(service_state.get("unit") or f"wg-quick@{interface_name}.service")
-        return run_command(["systemctl", "disable", "--now", unit], allow_failure=True)
-    if manager.name == "openrc":
+        result = run_command(["systemctl", "disable", "--now", unit], allow_failure=True)
+    elif manager.name == "openrc" and service_state.get("enabled_state") != "disabled":
         unit = str(service_state.get("unit") or f"wg-quick.{interface_name}")
-        return run_command(["rc-update", "del", unit, "default"], allow_failure=True)
-    return None
+        result = run_command(["rc-update", "del", unit, "default"], allow_failure=True)
+    else:
+        return None
+    require_cleanup_success(result, service=True)
+    return result
 
 
 def start_wireguard_interface(payload: dict[str, Any], dry_run: bool = False) -> dict[str, Any]:
@@ -590,6 +601,8 @@ def start_wireguard_interface(payload: dict[str, Any], dry_run: bool = False) ->
     if dry_run:
         return {"changed": False, "dry_run": True, "message": "dry-run enabled, wg-quick up was not executed"}
     current = get_wireguard_status(payload)
+    if current["runtime_status"] == "unknown":
+        raise RuntimeError(f"cannot determine wireguard interface {interface_name} status")
     if current["runtime_status"] == "running":
         return {"changed": False, "runtime_status": "running", "message": "interface already running"}
     service_state = current["service"]
@@ -610,6 +623,8 @@ def stop_wireguard_interface(payload: dict[str, Any], dry_run: bool = False) -> 
     if dry_run:
         return {"changed": False, "dry_run": True, "message": "dry-run enabled, wg-quick down was not executed"}
     current = get_wireguard_status(payload)
+    if current["runtime_status"] == "unknown":
+        raise RuntimeError(f"cannot determine wireguard interface {interface_name} status")
     if current["runtime_status"] == "stopped":
         return {"changed": False, "runtime_status": "stopped", "message": "interface already stopped"}
     service_state = current["service"]
@@ -646,7 +661,7 @@ def delete_wireguard_config(
             "message": "dry-run enabled, config file was not deleted",
         }
     current = get_wireguard_status({"interface_name": interface_name})
-    if current["runtime_status"] == "running":
+    if current["runtime_status"] != "stopped":
         raise RuntimeError(f"wireguard interface {interface_name} must be stopped before deleting config")
     if isinstance(manager, OpenWrtUciManager):
         return manager.delete_config(interface_name)
@@ -687,149 +702,50 @@ def run_command(
     safe_command = sanitize_command_for_log(command)
     started_at = time.monotonic()
     logger.debug("执行系统命令 command=%s timeout=%s allow_failure=%s", safe_command, effective_timeout, allow_failure)
-    # 生产路径持续排空两个管道并丢弃超限输出；测试替身仍走兼容路径，
-    # 这样旧调用方可以继续验证命令参数而不改变运行时安全边界。
-    if subprocess.run is _ORIGINAL_SUBPROCESS_RUN:
-        try:
-            bounded = run_bounded_command(
-                command,
-                timeout=effective_timeout,
-                output_limit=MAX_COMMAND_OUTPUT_BYTES,
-                env=effective_env,
-            )
-        except subprocess.TimeoutExpired as exc:
-            duration = time.monotonic() - started_at
-            log_method = logger.warning if log_failure else logger.debug
-            log_method("系统命令超时 command=%s timeout=%s duration=%.2fs", safe_command, effective_timeout, duration)
-            result = {
-                "command": safe_command,
-                "returncode": 124,
-                "stdout": str(exc.stdout or ""),
-                "stderr": str(exc.stderr or "") or f"command timed out after {effective_timeout:g}s",
-                "timeout": effective_timeout,
-                "truncated": True,
-            }
-            if not allow_failure:
-                raise RuntimeError(f"command timed out after {effective_timeout:g}s: {' '.join(safe_command)}") from exc
-            return result
-        completed = {
-            "returncode": bounded.returncode,
-            "stdout": bounded.stdout,
-            "stderr": bounded.stderr,
-            "truncated": bounded.truncated,
-        }
+    try:
+        bounded = run_bounded_command(
+            command,
+            timeout=effective_timeout,
+            output_limit=MAX_COMMAND_OUTPUT_BYTES,
+            env=effective_env,
+        )
+    except subprocess.TimeoutExpired as exc:
         duration = time.monotonic() - started_at
-        result = {"command": safe_command, **completed}
-        if completed["returncode"] == 0:
-            logger.debug("系统命令完成 command=%s returncode=%s duration=%.2fs", safe_command, completed["returncode"], duration)
-        else:
-            log_method = logger.warning if log_failure else logger.debug
-            log_method(
-                "系统命令失败 command=%s returncode=%s duration=%.2fs stderr=%s",
-                safe_command,
-                completed["returncode"],
-                duration,
-                (completed["stderr"] or "")[:500],
-            )
-        if completed["returncode"] != 0 and not allow_failure:
-            raise RuntimeError(f"command failed: {' '.join(safe_command)}\n{completed['stderr']}")
+        log_method = logger.warning if log_failure else logger.debug
+        log_method("系统命令超时 command=%s timeout=%s duration=%.2fs", safe_command, effective_timeout, duration)
+        result = {
+            "command": safe_command,
+            "returncode": 124,
+            "stdout": str(exc.stdout or ""),
+            "stderr": str(exc.stderr or "") or f"command timed out after {effective_timeout:g}s",
+            "timeout": effective_timeout,
+            "truncated": True,
+        }
+        if not allow_failure:
+            raise RuntimeError(f"command timed out after {effective_timeout:g}s: {' '.join(safe_command)}") from exc
         return result
-    def read_captured_output(stream: Any) -> tuple[str, bool]:
-        """读取临时文件中的有限命令输出，避免把异常大输出留在内存。"""
-
-        stream.seek(0)
-        data = stream.read(MAX_COMMAND_OUTPUT_BYTES + 1)
-        encoded = data.encode("utf-8", errors="replace") if isinstance(data, str) else bytes(data or b"")
-        truncated = len(encoded) > MAX_COMMAND_OUTPUT_BYTES
-        if truncated:
-            encoded = encoded[:MAX_COMMAND_OUTPUT_BYTES]
-        return encoded.decode("utf-8", errors="replace"), truncated
-
-    def normalize_output(value: object) -> str:
-        """兼容 subprocess 超时异常在不同 Python 版本中的 bytes/str 输出。"""
-
-        if value is None:
-            return ""
-        return value.decode("utf-8", errors="replace") if isinstance(value, bytes) else str(value)
-
-    # capture_output=True 会先把全部 stdout/stderr 放入 Python 内存。使用
-    # 临时文件承接进程输出，只把上限以内的结果读回，避免恶意或异常命令
-    # 通过大量输出耗尽 Agent 内存。
-    with tempfile.TemporaryFile() as stdout_file, tempfile.TemporaryFile() as stderr_file:
-        try:
-            completed = subprocess.run(
-                command,
-                check=False,
-                stdout=stdout_file,
-                stderr=stderr_file,
-                timeout=effective_timeout,
-                env=effective_env,
-            )
-        except subprocess.TimeoutExpired as exc:
-            stdout, stdout_truncated = read_captured_output(stdout_file)
-            stderr, stderr_truncated = read_captured_output(stderr_file)
-            if not stdout:
-                stdout = normalize_output(exc.stdout)
-            if not stderr:
-                stderr = normalize_output(exc.stderr)
-            stdout, extra_stdout_truncated = truncate_command_output(stdout)
-            stderr, extra_stderr_truncated = truncate_command_output(stderr)
-            duration = time.monotonic() - started_at
-            log_method = logger.warning if log_failure else logger.debug
-            log_method("系统命令超时 command=%s timeout=%s duration=%.2fs", safe_command, effective_timeout, duration)
-            result = {
-                "command": safe_command,
-                "returncode": 124,
-                "stdout": stdout,
-                "stderr": stderr or f"command timed out after {effective_timeout:g}s",
-                "timeout": effective_timeout,
-                "truncated": stdout_truncated or stderr_truncated or extra_stdout_truncated or extra_stderr_truncated,
-            }
-            if not allow_failure:
-                raise RuntimeError(f"command timed out after {effective_timeout:g}s: {' '.join(safe_command)}") from exc
-            return result
-
-        # 测试替身可能直接返回 CompletedProcess.stdout；真实 subprocess
-        # 在传入文件句柄后会把输出写入文件，因此两种路径都兼容。
-        stdout, stdout_truncated = read_captured_output(stdout_file)
-        stderr, stderr_truncated = read_captured_output(stderr_file)
-        if completed.stdout not in (None, "", b""):
-            stdout, extra_truncated = truncate_command_output(normalize_output(completed.stdout))
-            stdout_truncated = stdout_truncated or extra_truncated
-        if completed.stderr not in (None, "", b""):
-            stderr, extra_truncated = truncate_command_output(normalize_output(completed.stderr))
-            stderr_truncated = stderr_truncated or extra_truncated
     duration = time.monotonic() - started_at
     result = {
         "command": safe_command,
-        "returncode": completed.returncode,
-        "stdout": stdout,
-        "stderr": stderr,
-        "truncated": stdout_truncated or stderr_truncated,
+        "returncode": bounded.returncode,
+        "stdout": bounded.stdout,
+        "stderr": bounded.stderr,
+        "truncated": bounded.truncated,
     }
-    if completed.returncode == 0:
-        logger.debug("系统命令完成 command=%s returncode=%s duration=%.2fs", safe_command, completed.returncode, duration)
+    if bounded.returncode == 0:
+        logger.debug("系统命令完成 command=%s returncode=%s duration=%.2fs", safe_command, bounded.returncode, duration)
     else:
         log_method = logger.warning if log_failure else logger.debug
         log_method(
             "系统命令失败 command=%s returncode=%s duration=%.2fs stderr=%s",
             safe_command,
-            completed.returncode,
+            bounded.returncode,
             duration,
-            (stderr or "")[:500],
+            scrub_text_for_log(bounded.stderr),
         )
-    if completed.returncode != 0 and not allow_failure:
-        raise RuntimeError(f"command failed: {' '.join(safe_command)}\n{stderr}")
+    if bounded.returncode != 0 and not allow_failure:
+        raise RuntimeError(f"command failed: {' '.join(safe_command)}\n{scrub_text_for_log(bounded.stderr, limit=4096)}")
     return result
-
-
-def truncate_command_output(value: str, limit: int = MAX_COMMAND_OUTPUT_BYTES) -> tuple[str, bool]:
-    """按 UTF-8 字节数裁剪命令输出，避免多字节字符破坏结果编码。"""
-
-    encoded = value.encode("utf-8", errors="replace")
-    if len(encoded) <= limit:
-        return value, False
-    return encoded[:limit].decode("utf-8", errors="ignore"), True
 
 
 def subprocess_env() -> dict[str, str]:

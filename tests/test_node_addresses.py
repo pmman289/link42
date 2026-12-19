@@ -110,3 +110,38 @@ def test_task_results_keep_configuration_identity_protection(engine, monkeypatch
         db.refresh(item)
         assert task.status == "succeeded"
         assert item.runtime_status == ("stopped" if replace else "running")
+
+
+def test_partial_node_patch_preserves_agent_fields_and_explicit_clears(engine):
+    with Session(engine) as db:
+        created = main.create_node(schemas.NodeCreate(
+            name="one", hostname="registered", endpoint_ips=["example.org"],
+            management_ip="10.0.0.2", public_ip="192.0.2.2", topology_endpoint="keep.example.org",
+            region="north", github_proxy_url="https://proxy.example.org/",
+        ), db)
+        node = main.update_node(created.node.id, schemas.NodeUpdate(name="renamed"), db)
+        assert (node.hostname, node.management_ip, node.public_ip) == ("registered", "10.0.0.2", "192.0.2.2")
+        assert (node.region, node.endpoint_ips, node.topology_endpoint) == ("north", ["example.org"], "keep.example.org")
+        assert node.github_proxy_url
+        updated = main.update_node(node.id, schemas.NodeUpdate(
+            endpoint_ips=["new.example.org"], region="", topology_endpoint=None, github_proxy_url=None,
+        ), db)
+        assert updated.name == "renamed" and updated.topology_endpoint == "new.example.org"
+        assert updated.region is updated.github_proxy_url is None
+
+
+@pytest.mark.parametrize("fields", [{"name": None}, {"name": " "}, {"endpoint_ips": None}, {"endpoint_ips": []}])
+def test_node_patch_rejects_empty_required_fields(fields):
+    with pytest.raises(ValidationError):
+        schemas.NodeUpdate(**fields)
+
+
+def test_renaming_node_to_duplicate_fails_without_losing_original(engine):
+    with Session(engine) as db:
+        for name in ["one", "two"]:
+            main.create_node(schemas.NodeCreate(name=name, endpoint_ips=["192.0.2.1"]), db)
+        with pytest.raises(main.HTTPException) as exc:
+            main.update_node(2, schemas.NodeUpdate(name="one", region="overwritten"), db)
+        assert exc.value.status_code == 409
+        assert db.get(models.Node, 2).name == "two"
+        assert db.get(models.Node, 2).region is None

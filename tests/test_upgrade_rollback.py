@@ -1,6 +1,4 @@
 import json
-import os
-from pathlib import Path
 import subprocess
 
 import pytest
@@ -57,6 +55,7 @@ def upgrade_paths(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("failure", ["none", "install", "stop", "replace", "start", "health"])
+@pytest.mark.runs_artifact
 def test_systemd_upgrade_recovers_service_and_binary(upgrade_paths, monkeypatch, failure):
     root, binaries = upgrade_paths
     installed = root / "installed"
@@ -93,6 +92,7 @@ exec /usr/bin/mv "$@"
 
 
 @pytest.mark.parametrize("failure", ["none", "stop", "backup", "replace", "start", "health"])
+@pytest.mark.runs_artifact
 def test_openwrt_upgrade_recovers_source_and_service(upgrade_paths, monkeypatch, failure):
     root, binaries = upgrade_paths
     source = root / "source"
@@ -131,6 +131,7 @@ exec /usr/bin/mv "$@"
 
 
 @pytest.mark.parametrize("reported", ["0.6.21", "0.6.210", "error: expected 0.6.21"])
+@pytest.mark.runs_artifact
 def test_binary_version_requires_exact_output(tmp_path, reported):
     binary = tmp_path / "agent"
     executable(binary, f"printf '%s\\n' {upgrade.shell_quote(reported)}\n")

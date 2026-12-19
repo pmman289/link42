@@ -105,6 +105,13 @@ def read_master_key_file(path: Path) -> bytes:
         raise RuntimeError("Link42 master key file must be ASCII base64") from exc
 
 
+def require_existing_master_key() -> None:
+    """已加密数据库恢复时禁止在错误的配置目录生成另一把主密钥。"""
+
+    if not os.getenv("LINK42_MASTER_KEY", "").strip() and not master_key_path().is_file():
+        raise RuntimeError("encrypted database requires the original Link42 master key. Restore it before startup")
+
+
 @lru_cache(maxsize=1)
 def load_master_key() -> bytes:
     """从环境变量或权限受限文件加载主密钥，缺失时安全生成。"""
@@ -122,8 +129,6 @@ def load_master_key() -> bytes:
 def encrypt_text(value: str) -> str:
     """使用 AES-256-GCM 加密文本并返回带版本前缀的存储值。"""
 
-    if value.startswith(ENCRYPTED_PREFIX):
-        return value
     nonce = secrets.token_bytes(12)
     encrypted = AESGCM(load_master_key()).encrypt(nonce, value.encode("utf-8"), ASSOCIATED_DATA)
     payload = base64.urlsafe_b64encode(nonce + encrypted).decode("ascii")
@@ -159,6 +164,37 @@ class EncryptedText(TypeDecorator[str]):
         return decrypt_text(value) if value is not None else None
 
 
+def encrypt_json_document(value: Any) -> str:
+    """将整份 JSON 作为单个值保存，保留根节点的原始类型。"""
+
+    return encrypt_text(json.dumps(value, ensure_ascii=False, separators=(",", ":")))
+
+
+def decrypt_json_document(value: str) -> Any:
+    """历史整列密文可能是未加 JSON 引号的文本，认证失败仍须终止读取。"""
+
+    plaintext = decrypt_text(value)
+    try:
+        return json.loads(plaintext)
+    except json.JSONDecodeError:
+        return plaintext
+
+
+class EncryptedDocument(TypeDecorator[Any]):
+    """无需 SQL 子字段查询的配置整列加密，兼容旧库中的明文对象和数组。"""
+
+    impl = JSON
+    cache_ok = True
+
+    def process_bind_param(self, value: Any, dialect) -> Any:
+        return encrypt_json_document(value) if value else value
+
+    def process_result_value(self, value: Any, dialect) -> Any:
+        if isinstance(value, str) and value.startswith(ENCRYPTED_PREFIX):
+            return decrypt_json_document(value)
+        return value
+
+
 class EncryptedJSON(TypeDecorator[Any]):
     """保留 JSON 结构并递归加密字符串，兼容数据库中的数字字段查询。"""
 
@@ -168,32 +204,30 @@ class EncryptedJSON(TypeDecorator[Any]):
     def process_bind_param(self, value: Any, dialect) -> Any:
         """写库前递归加密 JSON 中的字符串。"""
 
+        if isinstance(value, str):
+            return encrypt_json_document(value)
         return protect_json_value(value)
 
     def process_result_value(self, value: Any, dialect) -> Any:
         """读库后递归解密 JSON，并兼容早期整列密文。"""
 
         if isinstance(value, str) and value.startswith(ENCRYPTED_PREFIX):
-            decrypted = decrypt_text(value)
-            # 早期版本对根节点字符串直接加密了原文，而对象/数组则
-            # 保存为 JSON 文档。先按文档解析，失败时保留原始字符串，
-            # 避免读取合法但非对象的历史 payload 触发 500。
-            try:
-                return json.loads(decrypted)
-            except json.JSONDecodeError:
-                return decrypted
+            return decrypt_json_document(value)
         return reveal_json_value(value)
 
 
-def protect_json_value(value: Any) -> Any:
+def protect_json_value(value: Any, *, migrating: bool = False) -> Any:
     """递归加密 JSON 的字符串值，同时保留数字和布尔值供数据库查询。"""
 
     if isinstance(value, str):
+        # 只有数据库迁移会遇到已加密数据，普通写入必须允许前缀本身作为文本。
+        if migrating and value.startswith(ENCRYPTED_PREFIX):
+            return value
         return encrypt_text(value)
     if isinstance(value, list):
-        return [protect_json_value(item) for item in value]
+        return [protect_json_value(item, migrating=migrating) for item in value]
     if isinstance(value, dict):
-        return {str(key): protect_json_value(item) for key, item in value.items()}
+        return {str(key): protect_json_value(item, migrating=migrating) for key, item in value.items()}
     return value
 
 

@@ -5,6 +5,8 @@ umask 077
 # filesystem globs while deciding which assets to remove.
 set -f
 
+# 与 up.sh 和 status.sh 一致，供下方加载的自定义环境文件引用。
+# shellcheck disable=SC2034
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 ENV_FILE="${LINK42_REAL_ENV_FILE:-/tmp/link42-real-e2e.env}"
 if [[ -f "$ENV_FILE" ]]; then

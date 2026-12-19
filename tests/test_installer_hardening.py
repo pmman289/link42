@@ -10,6 +10,8 @@ import tarfile
 
 import pytest
 
+pytestmark = pytest.mark.runs_artifact
+
 ROOT = Path(__file__).resolve().parents[1]
 AGENT = (ROOT / "deploy/sh/link42-agent.sh").read_text()
 UDP = (ROOT / "udp2raw_sh/udp2raw.sh").read_text().rsplit('\nmain "$@"', 1)[0]
