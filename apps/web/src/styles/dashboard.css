@@ -41,9 +41,8 @@
   border: 1px solid var(--border);
   background: var(--surface);
 }
-.filterSegments { display: flex; gap: 3px; padding: 3px; border-radius: 8px; background: var(--surface-subtle); }
+.filterSegments { --item-gap: 3px; padding: 3px; border-radius: 8px; background: var(--surface-subtle); }
 .filterSegments button {
-  flex: 1 1 auto;
   gap: 5px;
   border: 0;
   padding: 5px 3px;
@@ -55,7 +54,7 @@
   border-radius: 6px;
 }
 .filterSegments button span { font-size: 11px; font-weight: 550; }
-.filterSegments button[aria-pressed=true] { background: var(--surface); color: var(--accent); box-shadow: 0 1px 4px var(--shadow-strong); font-weight: 600; }
+.filterSegments button[aria-pressed=true] { color: var(--accent); font-weight: 600; }
 .filterSegments button:hover, .groupToggle:enabled:hover { color: var(--accent); }
 .directoryBody { overflow-y: auto; overscroll-behavior: contain; padding: 0 12px 20px; scrollbar-width: thin; }
 .directoryMessage {

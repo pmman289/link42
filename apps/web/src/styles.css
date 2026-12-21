@@ -5,6 +5,7 @@
 @import "./styles/dialogs.css";
 @import "./styles/monitor.css";
 @import "./styles/plugins.css";
+@import "./styles/motion.css";
 
 *, *::before, *::after { box-sizing: border-box; }
 [hidden] { display: none !important; }
@@ -35,7 +36,7 @@ button {
   text-decoration: none;
   background: var(--primary);
   color: white;
-  transition: background-color .14s, border-color .14s, color .14s, box-shadow .14s;
+  transition: background-color .14s, border-color .14s, color .14s, box-shadow .14s, scale .12s;
 }
 button:where(:enabled:hover) { background: var(--accent-hover); }
 button:disabled { cursor: not-allowed; opacity: .55; }
@@ -98,55 +99,4 @@ textarea { min-height: 84px; resize: vertical; }
   overflow: hidden;
   white-space: nowrap;
   clip-path: inset(50%);
-}
-.spinning { animation: spin .95s linear infinite; }
-@keyframes spin { to { transform: rotate(360deg); } }
-
-@keyframes toastIn {
-  from {
-    opacity: 0;
-    transform: translateY(-8px);
-  }
-  to {
-    opacity: 1;
-    transform: translateY(0);
-  }
-}
-
-@keyframes fadeIn {
-  from { opacity: 0; }
-  to { opacity: 1; }
-}
-
-@keyframes modalIn {
-  from {
-    opacity: 0;
-    transform: translateY(10px) scale(0.99);
-  }
-  to {
-    opacity: 1;
-    transform: translateY(0) scale(1);
-  }
-}
-
-@keyframes cardIn {
-  from {
-    opacity: 0;
-    transform: translateY(4px);
-  }
-  to {
-    opacity: 1;
-    transform: translateY(0);
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  *,
-  *::before,
-  *::after {
-    animation-duration: 0.01ms !important;
-    animation-iteration-count: 1 !important;
-    scroll-behavior: auto !important;
-    transition-duration: 0.01ms !important;
-  }
 }

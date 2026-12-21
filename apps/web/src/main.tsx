@@ -467,11 +467,11 @@ function App() {
   }
 
   function showNode(node: NodeItem) {
+    setTopologyFullscreenOpen(false);
     if (!isNodeSelectable(node)) {
-      notify("info", "节点当前未在线，可在节点列表中编辑其设置。");
+      editNode(node.id);
       return;
     }
-    setTopologyFullscreenOpen(false);
     setNetworkView("nodes");
     selectNodeId(node.id);
     selectConfigId(null);
@@ -808,7 +808,7 @@ function App() {
 
   // 刷新节点列表。
   async function refreshNodes() {
-    // 刷新节点列表；节点必须由用户主动点选，离线节点不能进入下级菜单。
+    // 节点必须由用户主动点选，未在线的节点只开放设置。
     const epoch = authEpochRef.current;
     const data = await queries.nodes.latest(() => api<NodeItem[]>("/api/nodes"));
     if (!data || authEpochRef.current !== epoch) return;
@@ -1240,25 +1240,27 @@ function App() {
   }
 
   // 删除当前编辑的节点，并在删除当前节点时清理选中状态。
-  async function deleteEditingNode() {
+  async function deleteEditingNode(retirement?: { name: string; revision: string }) {
     if (!editingNode) return;
-    const nodeConfigCount = editingNode.id === selectedNodeId ? Math.max(configs.length, connections.length) : null;
-    if (nodeConfigCount !== null && nodeConfigCount > 0) {
-      throw new Error("节点下仍有连接，请先删除所有配置");
-    }
     const editingNodeIdAtStart = editingNode.id;
-    await api<{ status: string }>(`/api/nodes/${editingNodeIdAtStart}`, { method: "DELETE" });
+    const path = `/api/nodes/${editingNodeIdAtStart}`;
+    if (retirement) {
+      await api(`${path}/retirement`, { method: "POST", body: JSON.stringify(retirement) });
+    } else {
+      await api(path, { method: "DELETE" });
+    }
     if (editingNodeIdRef.current !== editingNodeIdAtStart) return;
     if (selectedNodeIdRef.current === editingNodeIdAtStart) {
-      selectNodeId(null);
-      selectConfigId(null);
-      setConfigs([]);
+      navigate("overview");
       setImportCandidates([]);
-      clearPlan();
     }
     selectEditingNodeId(null);
-    await Promise.all([refreshNodes(), refreshTopology()]);
-    notify("success", "节点已删除。");
+    setNodes((items) => items.filter((item) => item.id !== editingNodeIdAtStart));
+    notify("success", retirement ? "离线节点已退役，原 Agent 令牌已失效。" : "节点已删除。");
+    const selected = selectedNodeIdRef.current;
+    const reads = [refreshNodes(), refreshTopology()];
+    if (retirement && selected !== null) reads.push(refreshConfigs(selected), refreshConnections(selected));
+    await Promise.all(reads);
   }
 
   // 刷新指定节点的 Agent 升级计划。

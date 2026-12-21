@@ -40,6 +40,11 @@ function NetworkNode({ data }: NodeProps<FlowNode<{ item: TopologyNode }>>) {
 const nodeTypes = { network: NetworkNode };
 const fitOptions = { minZoom: .12, maxZoom: 1.08, padding: { top: "24px", bottom: "66px", x: "4%" } } as const;
 
+// 仅用户主动调整视口时插值，初始适配和画布尺寸变化直接就位。
+function cameraOptions() {
+  return { duration: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? 0 : 220 };
+}
+
 function MapTools({ nodes, layoutKey, labels, toggle }: {
   nodes: FlowNode[];
   layoutKey: string;
@@ -53,9 +58,9 @@ function MapTools({ nodes, layoutKey, labels, toggle }: {
   const height = useStore((state) => state.height);
 
   // 受控节点已有明确尺寸，直接用边界适配画布，无需等待拖动或下一次节点变更。
-  const fit = useCallback(() => {
+  const fit = useCallback((options?: { duration: number }) => {
     const { minZoom, maxZoom, padding } = fitOptions;
-    void setViewport(getViewportForBounds(getNodesBounds(nodes), width, height, minZoom, maxZoom, padding));
+    void setViewport(getViewportForBounds(getNodesBounds(nodes), width, height, minZoom, maxZoom, padding), options);
   }, [nodes, width, height, setViewport]);
 
   useLayoutEffect(() => {
@@ -67,11 +72,11 @@ function MapTools({ nodes, layoutKey, labels, toggle }: {
 
   return (
     <div className="mapTools nodrag nopan" aria-label="拓扑视图控制" role="group">
-      <button type="button" aria-label="缩小" title="缩小" onClick={() => void zoomOut()} disabled={zoom <= .12}><Minus size={15} /></button>
+      <button type="button" aria-label="缩小" title="缩小" onClick={() => void zoomOut(cameraOptions())} disabled={zoom <= .12}><Minus size={15} /></button>
       <output aria-label="缩放比例">{Math.round(zoom * 100)}%</output>
-      <button type="button" aria-label="放大" title="放大" onClick={() => void zoomIn()} disabled={zoom >= 2}><Plus size={15} /></button>
+      <button type="button" aria-label="放大" title="放大" onClick={() => void zoomIn(cameraOptions())} disabled={zoom >= 2}><Plus size={15} /></button>
       <i />
-      <button type="button" aria-label="适应画布" title="适应画布" onClick={fit}><Scan size={16} /></button>
+      <button type="button" aria-label="适应画布" title="适应画布" onClick={() => fit(cameraOptions())}><Scan size={16} /></button>
       <i />
       <button type="button" aria-pressed={labels} aria-label="显示链路指标" title={labels ? "隐藏链路指标" : "显示链路指标"} onClick={toggle}>
         {labels ? <Eye size={16} /> : <EyeOff size={16} />}

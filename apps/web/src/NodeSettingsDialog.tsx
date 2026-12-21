@@ -2,6 +2,7 @@ import { useState, type FormEvent } from "react";
 import { Check, Copy, KeyRound, RefreshCw, Server, Trash2, Upload, X } from "lucide-react";
 import { api } from "./api";
 import { DialogSwitcher } from "./DialogSwitcher";
+import { formatDateTime } from "./dateTime";
 import { EndpointListInput, EndpointSelect, endpointOptionsFrom } from "./EndpointFields";
 import { formatUserError, translateApiDetail, translateTaskText } from "./errors";
 import { Field } from "./Fields";
@@ -14,7 +15,16 @@ import { AgentCredentials } from "./NodeProvisioning";
 import type { AgentUpgradePlan, NodeCreateResult, NodeItem, Toast } from "./types";
 
 type Page = "node-info" | "node-agent" | "node-access";
-type Action = "save" | "rotate-token" | "delete" | "mimic-install" | "agent-upgrade" | "agent-upgrade-task" | "copy-command";
+type Action = "save" | "rotate-token" | "delete" | "preview-retirement" | "mimic-install" | "agent-upgrade" | "agent-upgrade-task" | "copy-command";
+type RetirementPreview = {
+  name: string;
+  revision: string;
+  last_seen_at: string | null;
+  wireguard_count: number;
+  gre_count: number;
+  unfinished_tasks: number;
+  peer_nodes: string[];
+};
 type Props = {
   node: NodeItem;
   plan: AgentUpgradePlan | null;
@@ -22,7 +32,7 @@ type Props = {
   pending: (action: Action) => boolean;
   run: (action: Action, request: () => Promise<void>) => void;
   saved: (node: NodeItem) => void;
-  remove: () => Promise<void>;
+  remove: (retirement?: Pick<RetirementPreview, "name" | "revision">) => Promise<void>;
   upgrade: () => Promise<void>;
   refreshPlan: () => Promise<void>;
   copyCommand: () => Promise<void>;
@@ -38,11 +48,14 @@ export default function NodeSettingsDialog({
   const [endpoints, setEndpoints] = useState(() => nodeEndpointOptions(node));
   const [draft, setDraft] = useState("");
   const [token, setToken] = useState("");
-  const [confirm, setConfirm] = useState<"rotate-token" | "delete" | null>(null);
+  const [confirm, setConfirm] = useState<"rotate-token" | "delete" | RetirementPreview | null>(null);
+  const [typedName, setTypedName] = useState("");
+  const retirement = node.status === "offline" && confirm && typeof confirm === "object" && confirm.name === node.name &&
+    confirm.last_seen_at === node.last_seen_at ? confirm : null;
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState("");
   const updating = pending("agent-upgrade") || pending("agent-upgrade-task");
-  const busy = pending("save") || pending("rotate-token") || pending("delete");
+  const busy = pending("save") || pending("rotate-token") || pending("delete") || pending("preview-retirement");
   const mimic = mimicPluginStatus(node);
 
   async function readPlan() {
@@ -61,6 +74,26 @@ export default function NodeSettingsDialog({
     setPage(next);
     setConfirm(null);
     if (next === "node-agent" && !loading && !plan) void readPlan();
+  }
+
+  function previewRetirement() {
+    select("node-access");
+    setTypedName("");
+    run("preview-retirement", async () => {
+      const preview = await api<RetirementPreview>(`/api/nodes/${node.id}/retirement`);
+      setConfirm(preview);
+    });
+  }
+
+  function retire() {
+    if (!retirement || typedName !== retirement.name || node.status !== "offline") return;
+    run("delete", async () => {
+      try {
+        await remove({ name: typedName, revision: retirement.revision });
+      } finally {
+        setConfirm(null);
+      }
+    });
   }
 
   function save(event: FormEvent<HTMLFormElement>) {
@@ -102,6 +135,10 @@ export default function NodeSettingsDialog({
         <DialogSwitcher label="节点设置分类" active={page} select={select} disabled={busy}
           options={[["node-info", "节点信息"], ["node-agent", "Agent 管理"], ["node-access", "凭据与删除"]]} />
         <form id="node-info" hidden={page !== "node-info"} className="gridForm" onSubmit={save}>
+          {node.status === "offline" && <div className="offlineNotice">
+            <span>节点已离线 · {node.last_seen_at ? `上次心跳 ${formatDateTime(node.last_seen_at)}` : "尚未上报心跳"}</span>
+            <button type="button" className="textButton" disabled={busy} onClick={previewRetirement}>查看退役选项</button>
+          </div>}
           <Field label="节点名称">
             <input name="name" placeholder="node-a" defaultValue={node.name} required />
           </Field>
@@ -180,7 +217,33 @@ export default function NodeSettingsDialog({
         </div>
 
         <div id="node-access" hidden={page !== "node-access"}>
-          <section className="modalSection">
+          {node.status === "offline" && <section className="modalSection dangerZone">
+            <h3>退役离线节点</h3>
+            <p className="muted">仅适用于已永久停用的设备。暂时掉线或需要重新接入时，请保留节点。</p>
+            {retirement ? (
+              <div className="retirementReview" role="group" aria-label="确认退役离线节点">
+                <dl className="upgradeFacts">
+                  <div><dt>WireGuard 配置</dt><dd>{retirement.wireguard_count}</dd></div>
+                  <div><dt>GRE 连接</dt><dd>{retirement.gre_count}</dd></div>
+                  <div><dt>未完成任务</dt><dd>{retirement.unfinished_tasks}</dd></div>
+                </dl>
+                {retirement.peer_nodes.length > 0 && <p>保留对端节点（{retirement.peer_nodes.join("、")}）的配置，转为单端管理。请单独检查对端的隧道和中间层服务。</p>}
+                <div className="confirmAction">
+                  <p>主控将移除该节点及其配置、监测、端口记录和任务，原令牌立即失效。不会停止设备上的服务或清理文件。此操作无法撤销。</p>
+                  <label htmlFor="retire-node-name">输入节点名称 <strong>{node.name}</strong> 确认退役</label>
+                  <input id="retire-node-name" autoComplete="off" spellCheck={false} value={typedName} disabled={busy}
+                    onChange={(event) => setTypedName(event.currentTarget.value)} />
+                  <button type="button" className="secondary" disabled={busy} onClick={() => setConfirm(null)}>取消</button>
+                  <button type="button" className="danger" disabled={busy || typedName !== retirement.name} onClick={retire}>
+                    {pending("delete") ? "退役中…" : "确认退役"}
+                  </button>
+                </div>
+              </div>
+            ) : <button type="button" className="secondary" disabled={busy} onClick={previewRetirement}>
+              {pending("preview-retirement") ? "正在检查关联资源…" : "查看退役影响"}
+            </button>}
+          </section>}
+          <section className="modalSection" hidden={!!retirement}>
             <h3><KeyRound size={17} />Agent 凭据</h3>
             {token ? <AgentCredentials nodeId={node.id} token={token} controllerUrl={controllerUrl}
               defaultOpenWrt={nodeServiceManager(node) === "openwrt-uci"} notify={notify} />
@@ -197,7 +260,7 @@ export default function NodeSettingsDialog({
               <RefreshCw size={15} />轮换令牌
             </button>}
           </section>
-          <section className="modalSection dangerZone">
+          <section className="modalSection dangerZone" hidden={!!retirement}>
             <h3>删除节点</h3>
             <p className="muted">请先删除节点下的所有连接配置。</p>
             {confirm === "delete" ? (

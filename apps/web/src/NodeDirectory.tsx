@@ -80,7 +80,7 @@ export function NodeDirectory({ nodes, activeId, ready, syncIssue, onSelect, onE
             onChange={(event) => setSearch(event.currentTarget.value)}
             onKeyDown={(event) => {
               if (event.nativeEvent.isComposing || event.key !== "Enter") return;
-              if (groups.length === 1 && groups[0].items.length === 1 && isNodeSelectable(groups[0].items[0])) {
+              if (groups.length === 1 && groups[0].items.length === 1) {
                 onSelect(groups[0].items[0]);
               }
             }} />
@@ -112,29 +112,33 @@ export function NodeDirectory({ nodes, activeId, ready, syncIssue, onSelect, onE
                   <MapPin size={13} /><span>{region}</span><small>{items.length}</small>
                   {!search.trim() && <ChevronDown size={14} />}
                 </button>
-                {!closed && items.map((node) => {
-                  const online = isNodeSelectable(node);
-                  const active = node.id === activeId;
-                  const addresses = nodeEndpointOptions(node);
-                  return (
-                    <div key={node.id} data-node-id={node.id}
-                      className={`directoryNode ${active ? "current" : ""} ${online ? "" : "offline"}`}>
-                      <button type="button" className="nodeHeader" disabled={!online}
-                        aria-current={active ? "page" : undefined}
-                        title={online ? addresses.join(", ") || node.name : "节点未在线，可通过编辑按钮查看或更新节点设置"}
-                        onClick={() => onSelect(node)}>
-                        <NodeIcon node={node} />
-                        <span className="nodeText">
-                          <strong>{node.name}</strong>
-                          <small>{nodeLocation(node)}</small>
-                        </span>
-                        <span className={online ? "srOnly" : "offlineLabel"}>{statusNames[node.status] || node.status}</span>
-                      </button>
-                      <button type="button" className="toolButton nodeEditButton" title="编辑节点" aria-label={`编辑节点 ${node.name}`}
-                        onClick={() => onEdit(node.id)}><Pencil size={14} /></button>
-                    </div>
-                  );
-                })}
+                <div className="groupItems" aria-hidden={closed} {...(closed ? { inert: "" } : {})}>
+                  <div>
+                    {items.map((node) => {
+                      const online = isNodeSelectable(node);
+                      const active = node.id === activeId;
+                      const addresses = nodeEndpointOptions(node);
+                      return (
+                        <div key={node.id} data-node-id={node.id}
+                          className={`directoryNode ${active ? "current" : ""} ${online ? "" : "offline"}`}>
+                        <button type="button" className="nodeHeader"
+                            aria-current={active ? "page" : undefined}
+                          title={online ? addresses.join(", ") || node.name : "打开节点设置，可更新凭据或退役离线节点"}
+                          onClick={() => onSelect(node)}>
+                            <NodeIcon node={node} />
+                            <span className="nodeText">
+                              <strong>{node.name}</strong>
+                              <small>{nodeLocation(node)}</small>
+                            </span>
+                            <span className={online ? "srOnly" : "offlineLabel"}>{statusNames[node.status] || node.status}</span>
+                          </button>
+                          <button type="button" className="toolButton nodeEditButton" title="编辑节点" aria-label={`编辑节点 ${node.name}`}
+                            onClick={() => onEdit(node.id)}><Pencil size={14} /></button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
               </section>
             );
           })}

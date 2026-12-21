@@ -1,8 +1,25 @@
 import { useEffect, useRef } from "react";
 
-type Point = [number, number];
+const points = [
+  [-209, -82], [-61, -152], [168, -110], [91, 35], [-110, 85],
+  [208, 133], [-47, 210], [43, -260], [-265, 60], [272, -26],
+];
 
-/** 登录页的静态点阵球面。固定采样、只绘制一次，不占用轮询或动画帧。 */
+// 底图和光点共用曲线。只让部分线路依次亮起，避免逐帧重绘点阵球面。
+const routes = [
+  [0, 1, 34], [1, 2, 91, -1.2], [1, 3, 30], [3, 4, 55, -3.6], [0, 4, -59], [1, 4, 40],
+  [2, 3, 21], [3, 5, 19], [4, 6, -32], [3, 6, -56, -2.4], [4, 8, -71],
+  [0, 7, 123, -4.2], [7, 2, 62], [5, 9, 55, -1.8], [0, 5, 249, 0], [9, 4, -174, -3],
+].map(([start, end, bend, delay]) => {
+  const [x, y] = points[start];
+  const [tx, ty] = points[end];
+  const length = Math.hypot(tx - x, ty - y);
+  const cx = (x + tx) / 2 + (ty - y) * bend / length;
+  const cy = (y + ty) / 2 - (tx - x) * bend / length;
+  return { path: `M${x} ${y} Q${cx} ${cy} ${tx} ${ty}`, bright: Math.abs(bend) > 85, delay };
+});
+
+/** 静态点阵球面只在首次显示和切换分辨率时绘制。 */
 function drawGlobe(ctx: CanvasRenderingContext2D) {
   const tau = Math.PI * 2;
   const radius = 281;
@@ -71,27 +88,10 @@ function drawGlobe(ctx: CanvasRenderingContext2D) {
   }
   ctx.restore();
 
-  const points: Point[] = [
-    [-209, -82], [-61, -152], [168, -110], [91, 35], [-110, 85],
-    [208, 133], [-47, 210], [43, -260], [-265, 60], [272, -26],
-  ];
-  const routes = [
-    [0, 1, 34], [1, 2, 91], [1, 3, 30], [3, 4, 55], [0, 4, -59], [1, 4, 40],
-    [2, 3, 21], [3, 5, 19], [4, 6, -32], [3, 6, -56], [4, 8, -71],
-    [0, 7, 123], [7, 2, 62], [5, 9, 55], [0, 5, 249], [9, 4, -174],
-  ];
-  for (const [start, end, bend] of routes) {
-    const [x, y] = points[start];
-    const [tx, ty] = points[end];
-    const length = Math.hypot(tx - x, ty - y);
-    const cx = (x + tx) / 2 + (ty - y) * bend / length;
-    const cy = (y + ty) / 2 - (tx - x) * bend / length;
-    ctx.beginPath();
-    ctx.moveTo(x, y);
-    ctx.quadraticCurveTo(cx, cy, tx, ty);
-    ctx.strokeStyle = Math.abs(bend) > 85 ? "#a5f6ff" : "rgba(195,219,255,.66)";
-    ctx.lineWidth = Math.abs(bend) > 85 ? 1.8 : 1.2;
-    ctx.stroke();
+  for (const { path, bright } of routes) {
+    ctx.strokeStyle = bright ? "#a5f6ff" : "rgba(195,219,255,.66)";
+    ctx.lineWidth = bright ? 1.8 : 1.2;
+    ctx.stroke(new Path2D(path));
   }
   points.forEach(([x, y], i) => {
     const key = [0, 1, 3, 4, 5].includes(i);
@@ -119,5 +119,17 @@ export default function NetworkGlobe() {
     observer.observe(element);
     return () => observer.disconnect();
   }, []);
-  return <canvas className="networkGlobe" ref={canvas} width={820} height={790} aria-hidden="true" />;
+  return (
+    <div className="networkGlobe" aria-hidden="true">
+      <canvas ref={canvas} width={820} height={790} />
+      <svg viewBox="-410 -395 820 790" fill="none" strokeLinecap="round">
+        {routes.map(({ path, delay }) => delay !== undefined && (
+          <g key={path} style={{ animationDelay: `${delay}s` }}>
+            <path d={path} pathLength="100" stroke="#76e6ff" strokeWidth="8" strokeDasharray="5 110" opacity=".48" />
+            <path d={path} pathLength="100" stroke="white" strokeWidth="5" strokeDasharray=".25 110" />
+          </g>
+        ))}
+      </svg>
+    </div>
+  );
 }

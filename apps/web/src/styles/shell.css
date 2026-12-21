@@ -1,3 +1,50 @@
+/* 选中标记与第一个按钮共享网格，切换时只移动标记，不改变按钮或焦点。 */
+:is(.primaryNav, .filterSegments, .dialogSwitcher) {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
+  gap: var(--item-gap);
+  isolation: isolate;
+}
+:is(.primaryNav, .filterSegments, .dialogSwitcher) > button:first-child { grid-area: 1 / 1; }
+:is(.primaryNav, .filterSegments, .dialogSwitcher)::before {
+  content: "";
+  grid-area: 1 / 1;
+  z-index: -1;
+  pointer-events: none;
+  border-radius: 6px;
+  background: var(--surface);
+  box-shadow: 0 1px 4px var(--shadow-strong);
+  translate: calc(var(--selection, 0) * (100% + var(--item-gap))) 0;
+  transition: translate .25s var(--ease-out), opacity .15s;
+}
+:is(.filterSegments, .dialogSwitcher):has(> :nth-child(2)[aria-pressed=true]) { --selection: 1; }
+:is(.filterSegments, .dialogSwitcher):has(> :nth-child(3)[aria-pressed=true]) { --selection: 2; }
+.filterSegments:has(> :nth-child(4)[aria-pressed=true]) { --selection: 3; }
+.filterSegments:has(> :nth-child(5)[aria-pressed=true]) { --selection: 4; }
+.primaryNav::before {
+  align-self: end;
+  height: 3px;
+  background: var(--accent);
+  border-radius: 3px 3px 0 0;
+  box-shadow: none;
+}
+.primaryNav:has(> :last-child[aria-current]) { --selection: 1; }
+@media (min-width: 851px) {
+  .primaryNav { grid-auto-columns: max-content; }
+  .primaryNav:has(> .mobileNav[aria-current])::before { opacity: 0; }
+}
+@media (max-width: 850px) {
+  .primaryNav::before { scale: .82 1; }
+  .primaryNav:has(> .mobileNav[aria-current]) { --selection: 1; }
+  .primaryNav:has(> :last-child[aria-current]) { --selection: 2; }
+}
+@supports not selector(:has(*)) {
+  :is(.primaryNav, .filterSegments, .dialogSwitcher)::before { display: none; }
+  .navItem[aria-current] { box-shadow: inset 0 -3px var(--accent); }
+  :is(.filterSegments, .dialogSwitcher) button[aria-pressed=true] { background: var(--surface); }
+}
+
 /* 控制台框架 */
 .app {
   height: 100vh;
@@ -37,7 +84,7 @@
 .brand b { color: var(--accent); font-weight: inherit; }
 .siteLogo { width: 34px; height: 34px; object-fit: contain; border-radius: 7px; }
 :root[data-theme="dark"] .defaultLogo { filter: brightness(1.5); }
-.primaryNav { flex: 1; display: flex; gap: 30px; height: 100%; padding-left: var(--gutter); }
+.primaryNav { --item-gap: 30px; flex: 1; height: 100%; padding-left: var(--gutter); justify-content: start; }
 .navItem {
   position: relative;
   font-size: 14px;
@@ -47,14 +94,6 @@
   padding-inline: 2px;
 }
 .navItem:hover, .navItem[aria-current] { color: var(--accent); }
-.navItem[aria-current]::after {
-  content: "";
-  position: absolute;
-  inset: auto 0 -1px;
-  height: 3px;
-  background: var(--accent);
-  border-radius: 3px 3px 0 0;
-}
 .headerTools { display: flex; gap: 5px; align-items: center; margin-left: auto; margin-right: var(--gutter); }
 .syncTime {
   display: inline-flex;
@@ -179,6 +218,7 @@
 .loginArtwork .brand .siteLogo.defaultLogo { filter: brightness(0) invert(1); }
 .loginSky { position: absolute; inset: 0; display: grid; place-items: center; z-index: -1; }
 .networkGlobe {
+  position: relative;
   display: block;
   width: min(108%, 82vh, 1010px);
   height: auto;
@@ -186,6 +226,8 @@
   mask-image: radial-gradient(ellipse closest-side, black 91%, transparent);
   transform: translate(4%, -2%);
 }
+.networkGlobe canvas { display: block; width: 100%; }
+.networkGlobe svg { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
 .loginCaption { display: grid; gap: 9px; }
 .loginCaption strong { font-size: clamp(21px, 1.7vw, 34px); letter-spacing: .06em; font-weight: 600; }
 .loginCaption span { display: flex; gap: 14px; align-items: center; font-size: 14px; color: #c0cef9; letter-spacing: .08em; }
@@ -287,7 +329,7 @@
 
 @media (max-width: 1080px) {
   .accountName, .accountButton > .lucide, .syncTime { display: none; }
-  .primaryNav { gap: 22px; }
+  .primaryNav { --item-gap: 22px; }
   .account { gap: 12px; }
 }
 @media (max-width: 850px) {
@@ -304,9 +346,8 @@
   .mobileNav { display: inline-flex; }
   .account { margin-left: 2px; gap: 8px; }
   .avatar { width: 31px; height: 31px; }
-  .primaryNav { grid-area: 2 / 1 / 3 / -1; gap: 8px; padding: 0 var(--gutter); align-items: stretch; }
-  .navItem { flex: 1; gap: 6px; font-size: 13px; }
-  .navItem[aria-current]::after { inset: auto 9% 0; }
+  .primaryNav { grid-area: 2 / 1 / 3 / -1; --item-gap: 8px; padding: 0 var(--gutter); }
+  .navItem { gap: 6px; font-size: 13px; }
   .networkShell { grid-template-columns: minmax(0, 1fr); }
   .networkShell[data-directory=hidden] .nodeDirectory,
   .networkShell[data-directory=open] .workspaceContent { display: none; }
@@ -326,7 +367,7 @@
   :root { --panel-inset: 15px; --gutter: 12px; --panel-gap: 12px; --panel-radius: 12px; }
   .loginMain { padding: 68px 24px; }
   .loginMain .themeButton { top: 18px; right: 20px; }
-  .primaryNav { gap: 3px; }
+  .primaryNav { --item-gap: 3px; }
 }
 @media (max-width: 360px) {
   .headerTools .toolButton { width: 30px; flex-basis: 30px; }

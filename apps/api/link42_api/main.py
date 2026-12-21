@@ -141,6 +141,7 @@ from .monitoring import (
 )
 from .node_plugins import NODE_PLUGINS, get_node_plugin
 from .node_plugins.base import NodePluginContext
+from .node_retirement import NodeRetirement
 from .secret_store import encrypt_text, load_master_key
 from .storage_migration import STORAGE_REVISION, STORAGE_SETTING, sqlite_storage_is_current
 from .wireguard_middleware import (
@@ -4154,6 +4155,47 @@ def reset_topology_layout(db: Session = Depends(get_db)) -> schemas.TopologyRead
     return build_topology(db)
 
 
+def _retirement_node(db: Session, node_id: int, *, writing: bool = False) -> models.Node:
+    query = select(models.Node).where(models.Node.id == node_id).execution_options(populate_existing=True)
+    if writing:
+        ensure_sqlite_transaction(db, immediate=True)
+        query = query.with_for_update()
+    node = db.scalar(query)
+    if node is None:
+        raise HTTPException(status_code=404, detail="node not found")
+    if node_runtime_status(node) != "offline":
+        raise HTTPException(status_code=409, detail="only offline nodes can be retired")
+    return node
+
+
+@app.get("/api/nodes/{node_id}/retirement")
+def preview_node_retirement(node_id: int, db: Session = Depends(get_db)) -> schemas.NodeRetirementPreview:
+    """列出退役会移除的配置、未完成任务和将转为单端管理的对端。"""
+
+    return NodeRetirement(db, _retirement_node(db, node_id)).preview
+
+
+@app.post("/api/nodes/{node_id}/retirement")
+def retire_node(
+    node_id: int, confirmation: schemas.NodeRetirementConfirmation, db: Session = Depends(get_db),
+) -> dict[str, str]:
+    """退役永久离线的节点，放弃本端任务且不修改其他设备上的配置。"""
+
+    try:
+        node = _retirement_node(db, node_id, writing=True)
+        retirement = NodeRetirement(db, node)
+        if confirmation.name != node.name or confirmation.revision != retirement.preview.revision:
+            raise HTTPException(status_code=409, detail="node retirement preview changed")
+        retirement.detach(db)
+        return _remove_node_records(node, db, retiring=True)
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="node retirement preview changed") from exc
+    except HTTPException:
+        db.rollback()
+        raise
+
+
 @app.delete("/api/nodes/{node_id}")
 def delete_node(node_id: int, db: Session = Depends(get_db)) -> dict[str, str]:
     """删除空节点及其历史数据；仍参与连接的节点必须先清空连接。"""
@@ -4172,6 +4214,11 @@ def delete_node(node_id: int, db: Session = Depends(get_db)) -> dict[str, str]:
     )
     if wireguard_interface is not None or connection_endpoint is not None or peer_reference is not None:
         raise HTTPException(status_code=409, detail="node has connections")
+    return _remove_node_records(node, db)
+
+
+def _remove_node_records(node: models.Node, db: Session, *, retiring: bool = False) -> dict[str, str]:
+    node_id = node.id
     node_name = node.name
 
     delete_link_monitors_where(db, models.LinkMonitor.node_id == node_id)
@@ -4180,11 +4227,12 @@ def delete_node(node_id: int, db: Session = Depends(get_db)) -> dict[str, str]:
         execution_options={"synchronize_session": False},
     )
     # 首次写入后再核对队列，此时 SQLite 已串行化本事务和并发的入队请求。
-    try:
-        require_node_cleanup_finished(db, node_id)
-    except HTTPException:
-        db.rollback()
-        raise
+    if not retiring:
+        try:
+            require_node_cleanup_finished(db, node_id)
+        except HTTPException:
+            db.rollback()
+            raise
     for model in [
         models.NodeIPv4Address,
         models.ImportCandidate,
@@ -4224,7 +4272,7 @@ def delete_node(node_id: int, db: Session = Depends(get_db)) -> dict[str, str]:
         # 会拒绝删除节点，统一转成可重试的业务冲突而不是 500。
         db.rollback()
         raise HTTPException(status_code=409, detail="node has connections") from exc
-    logger.info("删除节点 node_id=%s name=%s", node_id, node_name)
+    logger.info("%s节点 node_id=%s name=%s", "离线退役" if retiring else "删除", node_id, node_name)
     return {"status": "deleted"}
 
 

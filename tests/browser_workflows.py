@@ -4,6 +4,7 @@ import os
 import re
 import socket
 from contextlib import contextmanager
+from datetime import timedelta
 from pathlib import Path
 from threading import Thread
 from urllib.parse import urlsplit
@@ -13,7 +14,8 @@ import uvicorn
 from playwright.sync_api import expect, sync_playwright
 
 from http_fixtures import browser as browser, register
-from link42_api import main
+from link42_api import main, models
+from link42_common.time import utc_now
 
 
 @contextmanager
@@ -129,6 +131,53 @@ def test_first_node_and_one_time_token(panel):
     page.keyboard.press("Escape")
     expect(dialog).to_have_count(0)
     assert replacement not in page.content()
+
+
+def test_offline_node_retirement(panel):
+    page = panel
+    with main.SessionLocal.begin() as db:
+        db.get(models.Node, 2).last_seen_at = utc_now() - timedelta(days=2)
+        db.add(models.WireGuardInterface(node_id=2, name="wg-old", runtime_status="running"))
+        db.add(models.AgentTask(node_id=2, type="wireguard.delete_config", payload={}))
+    page.reload()
+    dialog = page.get_by_role("dialog")
+    page.locator(".topologyFlowNode", has_text="上海").click()
+    expect(dialog.get_by_role("button", name="查看退役选项")).to_be_visible()
+    page.keyboard.press("Escape")
+    page.set_viewport_size({"width": 375, "height": 812})
+    page.get_by_role("button", name="节点列表", exact=True).click()
+    page.get_by_role("button", name="上海 192.0.2.2 离线").click()
+    dialog.get_by_role("button", name="查看退役选项").click()
+    review = dialog.get_by_role("group", name="确认退役离线节点")
+    expect(review.locator("dd")).to_have_text(["1", "0", "1"])
+    name = review.get_by_role("textbox")
+    confirm = review.get_by_role("button", name="确认退役", exact=True)
+    name.fill("杭州")
+    expect(confirm).to_be_disabled()
+    review.get_by_role("button", name="取消").click()
+    dialog.get_by_role("button", name="查看退役影响").click()
+    expect(name).to_have_value("")
+    name.fill("上海")
+    confirm.click()
+    expect(dialog).to_have_count(0)
+    expect(page.get_by_role("button", name="编辑节点 上海")).to_have_count(0)
+    expect(page.get_by_role("button", name="编辑节点 杭州")).to_be_visible()
+
+
+def test_reduced_motion_and_collapsed_directory(panel):
+    page = panel
+    page.emulate_media(reduced_motion="reduce")
+    page.get_by_role("button", name="返回概览").click()
+    toggle = page.locator(".groupToggle").first
+    toggle.click()
+    expect(toggle).to_have_attribute("aria-expanded", "false")
+    expect(page.get_by_role("button", name="编辑节点 杭州")).to_have_count(0)
+    toggle.press("Enter")
+    expect(page.get_by_role("button", name="编辑节点 杭州")).to_be_visible()
+    page.get_by_role("button", name="放大", exact=True).click()
+    page.get_by_role("button", name="设置", exact=True).click()
+    expect(page.get_by_role("dialog")).to_be_visible()
+    assert page.evaluate("document.getAnimations().length") == 0
 
 
 @pytest.mark.parametrize("protocol", ["WireGuard", "GRE"])

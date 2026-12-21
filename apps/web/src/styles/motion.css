@@ -1,0 +1,86 @@
+:root { --ease-out: cubic-bezier(.2, .75, .25, 1); }
+
+.spinning { animation: spin .95s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+@keyframes toastIn { from { opacity: 0; translate: 0 -8px; } }
+@keyframes fadeIn { from { opacity: 0; } }
+@keyframes modalIn { from { opacity: 0; translate: 0 10px; scale: .99; } }
+@keyframes rise { from { opacity: 0; translate: 0 10px; } }
+@keyframes pop { from { opacity: 0; scale: .88; } }
+@keyframes signal {
+  from { stroke-dashoffset: 6; }
+  55%, to { stroke-dashoffset: -106; }
+}
+@keyframes connect {
+  from { opacity: 0; translate: 50% 0; }
+  25%, 75% { opacity: 1; }
+  to { opacity: 0; translate: -50% 0; }
+}
+
+/* 收起期间立刻禁止键盘进入，保持内容高度直到过渡结束。 */
+.groupItems { display: grid; grid-template-rows: 1fr; transition: grid-template-rows .22s var(--ease-out), opacity .16s; }
+.groupItems > div { min-height: 0; overflow: clip; overflow-clip-margin: 4px; }
+.groupItems[inert] { grid-template-rows: 0fr; opacity: 0; }
+
+@media (prefers-reduced-motion: no-preference) {
+  .networkGlobe { animation: fadeIn .52s ease-out; }
+  .networkGlobe path { animation: signal 4.8s ease-in-out infinite; animation-delay: inherit; }
+  .loginPanel { animation: rise .38s var(--ease-out); }
+  .loginCaption { animation: rise .4s var(--ease-out) .1s backwards; }
+  .loginInput { transition: color .16s, border-color .16s, box-shadow .16s; }
+  .formError, .syncIssue { animation: toastIn .18s var(--ease-out); }
+
+  /* 只在挂载面板时入场。统计值、列表行和图表随轮询原位更新。 */
+  .workspaceInner > .dashboardCard, .networkStats > div, .backOverview {
+    animation: rise .3s var(--ease-out) backwards;
+  }
+  .networkStats > div:nth-child(2), .workspaceInner > .nodeConnections { animation-delay: 35ms; }
+  .networkStats > div:nth-child(3), .workspaceInner > .nodeUtilities { animation-delay: 70ms; }
+  .networkStats > div:nth-child(4), .workspaceInner > .linkPreview { animation-delay: 105ms; }
+  .welcomeArt span { animation: pop .34s var(--ease-out) .12s backwards; }
+  .welcomeArt i { position: relative; }
+  .welcomeArt i::after {
+    content: "";
+    position: absolute;
+    top: -2px;
+    width: 100%;
+    height: 6px;
+    background: radial-gradient(circle, var(--accent) 2px, transparent 3px);
+    left: 0;
+    animation: connect .95s ease-in-out .3s 2 both;
+  }
+  .welcomeArt i:last-of-type::after { animation-direction: reverse; }
+  .accountMenu { transform-origin: top right; animation: pop .18s var(--ease-out); }
+  .accountButton .lucide, .monitorSettingsToggle .lucide-chevron-down { transition: transform .2s var(--ease-out); }
+  .accountButton[aria-expanded=true] .lucide { transform: rotate(180deg); }
+  .dialogSwitcher ~ :where(form, div):not([hidden]), #monitor-form, .confirmAction, .monitorChart {
+    animation: fadeIn .2s ease-out;
+  }
+  .topologyEdgePath { transition: stroke-width .15s, stroke .2s; }
+  .topologyEdgeLabel { animation: fadeIn .18s ease-out; }
+  .themeButton svg { animation: pop .24s var(--ease-out); }
+  :is(.toolButton, .iconButton, .loginSubmit, .addNode, .actionRow button, button[type=submit]):enabled:active { scale: .96; }
+}
+
+@media (prefers-reduced-motion: no-preference) and (hover: hover) {
+  .settingsButton svg, .nodeHeader .nodeIcon, .lucide-arrow-right, .lucide-chevron-right, .backOverview svg {
+    transition: transform .2s var(--ease-out);
+  }
+  .settingsButton:hover svg { transform: rotate(35deg); }
+  .nodeHeader:enabled:hover .nodeIcon { transform: scale(1.08); }
+  button:enabled:hover > :is(.lucide-arrow-right, .lucide-chevron-right) { transform: translateX(3px); }
+  .backOverview:hover svg { transform: translateX(-3px); }
+}
+
+@media (max-width: 850px) and (prefers-reduced-motion: no-preference) {
+  .nodeDirectory { animation: rise .22s var(--ease-out); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .networkGlobe svg { display: none; }
+  *, *::before, *::after {
+    animation: none !important;
+    transition: none !important;
+    scroll-behavior: auto !important;
+  }
+}

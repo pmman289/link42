@@ -529,6 +529,19 @@ class NodeRead(BaseModel):
         return _read_object(value)
 
 
+class NodeRetirementConfirmation(BaseModel):
+    name: str = Field(min_length=1, max_length=80)
+    revision: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class NodeRetirementPreview(NodeRetirementConfirmation):
+    last_seen_at: datetime | None
+    wireguard_count: int
+    gre_count: int
+    unfinished_tasks: int
+    peer_nodes: list[str]
+
+
 class NodeCreateResult(BaseModel):
     """创建节点响应，包含只返回一次的 Agent token。"""
 
