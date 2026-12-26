@@ -14,7 +14,7 @@ Agent 在注册、心跳和轮询中携带 `agent_version`、`protocol_version`�
 
 | 环境 | 当前支持的方式 |
 | --- | --- |
-| 具备 `agent.self_upgrade` 的 systemd 节点 | 使用与平台匹配的二进制资产，固定安装位置为 `/usr/local/bin/link42-agent`。非标准二进制布局应手动覆盖安装。 |
+| 具备 `agent.self_upgrade` 的 systemd 节点 | 使用与平台匹配的二进制。0.7.0 从本机读取 `LINK42_AGENT_BIN`，默认 `/usr/local/bin/link42-agent`。目标必须是非符号链接的普通文件，打包模式还会核对当前运行的程序。旧版本使用自定义目录时先通过安装器升级。 |
 | 具备 `agent.self_upgrade` 的 OpenWrt UCI/procd 节点 | 使用 `openwrt-source` 源码包，替换安装目录内的 `src`。 |
 | OpenRC、直接调用 wg-quick 或未上报自升级能力的老版本 | 使用已有安装器执行人工覆盖升级。先核对已有节点配置、目标平台和资产。 |
 | 缺少匹配资产、清单字段错误或主控地址不可达 | 先修复发布目录、主控设置或反向代理，避免反复下发同一任务。 |

@@ -1,6 +1,9 @@
 #!/bin/sh
+set +x +a
 set -eu
+umask 077
 
+unset LINK42_AGENT_TOKEN key args line token
 BASE_URL=""
 BIN_DIR_URL=""
 INSTALL_BIN="/usr/local/bin/udp2raw"
@@ -17,36 +20,56 @@ die() {
 configure_download_urls() {
   controller_url="${LINK42_SERVER_URL:-}"
   controller_url="${controller_url%/}"
-  scheme="${controller_url%%:*}"
-  scheme="$(printf '%s' "$scheme" | tr '[:upper:]' '[:lower:]')"
+  case "$controller_url" in
+    *[[:cntrl:]]*|*' '*) die "invalid controller URL" ;;
+  esac
+  scheme="$(printf '%s' "${controller_url%%:*}" | tr '[:upper:]' '[:lower:]')"
   controller_url="$scheme:${controller_url#*:}"
   case "$controller_url" in
     http://*) authority="${controller_url#http://}" ;;
     https://*) authority="${controller_url#https://}" ;;
     *) die "LINK42_SERVER_URL must be an absolute HTTP(S) URL" ;;
   esac
-  case "$authority" in
-    ''|*[![:graph:]]*|*[\"\'\\/@?#]*) die "LINK42_SERVER_URL must not contain credentials, a path, query or fragment" ;;
-  esac
-  port=""
-  case "$authority" in
-    \[*\]*)
-      host="${authority%%]*}]"
-      suffix="${authority#*]}"
-      case "$host" in *:*) ;; *) die "invalid IPv6 controller URL" ;; esac
-      case "$suffix" in '') ;; :?*) port="${suffix#:}" ;; *) die "invalid controller port" ;; esac
-      ;;
-    *:*)
-      host="${authority%:*}"
-      port="${authority##*:}"
-      case "$host" in ''|*:*|*[\[\]]*) die "invalid controller host" ;; esac
-      [ -n "$port" ] || die "invalid controller port"
-      ;;
-    *[\[\]]*) die "invalid controller host" ;;
-  esac
-  if [ -n "$port" ]; then
-    case "$port" in *[!0-9]*) die "invalid controller port" ;; esac
-    [ "$port" -ge 1 ] 2>/dev/null && [ "$port" -le 65535 ] 2>/dev/null || die "invalid controller port"
+  # Accept host names, IPv4 and bracketed IPv6, including IPv4-mapped IPv6.
+  # URL userinfo, paths and curl's glob syntax must never reach the downloader.
+  if ! printf '%s\n' "$authority" | LC_ALL=C awk '
+    function ipv4(s, fields, i) {
+      if (split(s, fields, "[.]") != 4) return 0
+      for (i=1; i<=4; i++)
+        if (fields[i] !~ /^[0-9]+$/ || length(fields[i]) > 3 || fields[i]+0 > 255) return 0
+      return 1
+    }
+    function ipv6(s, fields, n, i, groups, compressed) {
+      sub(/%[A-Za-z0-9_.-]+$/, "", s)
+      if (s ~ /[^0-9A-Fa-f:.]/ || s !~ /:/ || s ~ /:::/ || s ~ /^:[^:]/ || s ~ /[^:]:$/) return 0
+      compressed = sub(/::/, ":_:", s)
+      if (s ~ /::/) return 0
+      n = split(s, fields, ":")
+      for (i=1; i<=n; i++) {
+        if (fields[i] == "" || fields[i] == "_") continue
+        if (fields[i] ~ /^[0-9A-Fa-f]+$/ && length(fields[i]) <= 4) groups++
+        else if (i == n && ipv4(fields[i])) groups += 2
+        else return 0
+      }
+      return compressed ? groups < 8 : groups == 8
+    }
+    {
+      host=$0
+      if (match(host, /:[0-9]+$/)) {
+        port=substr(host, RSTART+1)+0
+        if (port < 1 || port > 65535) exit 1
+        host=substr(host, 1, RSTART-1)
+      }
+      if (host ~ /^\[[0-9A-Za-z_.:%-]+\]$/) {
+        if (!ipv6(substr(host, 2, length(host)-2))) exit 1
+      } else {
+        sub(/[.]$/, "", host)
+        if (length(host) > 253 || host !~ /^[A-Za-z0-9_][A-Za-z0-9_.-]*$/ || host ~ /[.][.]/) exit 1
+        if (host ~ /^[0-9.]+$/ && host ~ /[.]/ && !ipv4(host)) exit 1
+      }
+    }
+  '; then
+    die "invalid HTTP(S) controller host or port"
   fi
   LINK42_SERVER_URL="$controller_url"
   BASE_URL="$controller_url/sh"
@@ -69,34 +92,47 @@ download() (
     dl_url="$1"; dl_output="$2"; dl_limit="${3:-33554432}"
     # Bound writes even when using BusyBox wget (which has no --max-filesize).
     ulimit -f "$(((dl_limit + 1023) / 1024))" || die "无法设置下载大小限制"
-    case "$dl_url" in
-        file://*) cp "${dl_url#file://}" "$dl_output" ;;
-        *)
-            if have_cmd curl; then
-                curl -fsSL --connect-timeout 10 --max-time 300 --max-filesize "$dl_limit" "$dl_url" -o "$dl_output" || die "下载失败：$dl_url"
-            elif have_cmd wget; then
-                wget -T 30 -qO "$dl_output" "$dl_url" || die "下载失败：$dl_url"
-            else
-                die "需要安装 curl 或 wget"
-            fi
-            ;;
-    esac
+    if have_cmd curl; then
+        curl -q -fsSL --max-redirs 0 --globoff --retry 2 --retry-max-time 300 \
+            --connect-timeout 10 --max-time 300 --max-filesize "$dl_limit" \
+            "$dl_url" -o "$dl_output" || die "下载失败：$dl_url"
+    elif have_cmd wget; then
+        wget --max-redirect=0 -t 3 -T 30 -qO "$dl_output" "$dl_url" ||
+            die "下载失败，请使用 curl 或支持 --max-redirect 的 wget"
+    else
+        die "需要安装 curl 或 wget"
+    fi
+    [ -s "$dl_output" ] || die "下载文件为空"
     [ "$(wc -c < "$dl_output")" -le "$dl_limit" ] || die "下载文件超过大小限制"
 )
 
-copy_executable() (
-    src="$1"; dst="$2"; dst_dir="${2%/*}"
-    mkdir -p "$dst_dir"
-    [ ! -L "$dst" ] || die "安装目标不能是符号链接"
+check_target() (
+    path="$1"
+    case "$path" in /*) ;; *) die "安装路径必须是绝对路径" ;; esac
+    [ ! -e "$path" ] || [ -f "$path" ] || die "目标不是普通文件"
+    while [ -n "$path" ] && [ "$path" != / ]; do
+        [ ! -L "$path" ] || die "安装路径不能包含符号链接"
+        path="${path%/*}"
+    done
+)
+
+write_asset() (
+    dst="$1"; dst_dir="${1%/*}"
+    check_target "$dst"
+    (umask 022; mkdir -p "$dst_dir")
     staged="$(mktemp "$dst_dir/.udp2raw.XXXXXX")"
     trap 'rm -f "$staged"' EXIT
     trap 'exit 129' HUP
     trap 'exit 130' INT
     trap 'exit 143' TERM
-    cp "$src" "$staged"
-    chmod 0755 "$staged"
+    if [ "$#" -eq 3 ]; then cat < "$3" > "$staged"; else cat > "$staged"; fi
+    chmod "$2" "$staged"
     mv -f "$staged" "$dst"
 )
+
+copy_executable() {
+    write_asset "$2" 0755 < "$1"
+}
 
 cpu_has_aes() {
     [ -r /proc/cpuinfo ] && grep -qi ' aes ' /proc/cpuinfo
@@ -108,9 +144,10 @@ machine_endian() {
         return
     fi
 
-    case "$(printf '\1' | od -An -tx1 2>/dev/null | tr -d ' ')" in
-        01) echo le ;;
-        *) echo be ;;
+    case "$(printf '\001\000' | od -An -tu2 2>/dev/null | tr -d ' ')" in
+        1) echo le ;;
+        256) echo be ;;
+        *) die "无法识别字节序，请手动指定 UDP2RAW_BIN" ;;
     esac
 }
 
@@ -187,20 +224,25 @@ install_udp2raw_bin() {
 
 install_wrapper() {
     info "覆盖安装 $LIBEXEC_DIR/udp2raw-systemd"
-    mkdir -p "$LIBEXEC_DIR"
-    cat > "$LIBEXEC_DIR/udp2raw-systemd" <<'EOF'
+    write_asset "$LIBEXEC_DIR/udp2raw-systemd" 0755 <<'EOF'
 #!/bin/sh
+set +x +a
 set -eu
+umask 077
+unset line words word
 
 usage() {
     echo "用法：$0 server|client 实例名" >&2
     exit 2
 }
 
+validate_only=0
+if [ "${1:-}" = --check ]; then validate_only=1; shift; fi
 [ "$#" -eq 2 ] || usage
 
 mode="$1"
 instance="$2"
+case "$instance" in ''|*[!A-Za-z0-9_.:-]*) usage ;; esac
 
 case "$mode" in
     server|client) ;;
@@ -209,18 +251,18 @@ esac
 
 config="/etc/udp2raw/$mode"
 
-if [ ! -r "$config" ]; then
+if [ ! -f "$config" ] || [ -L "$config" ] || [ -L /etc/udp2raw ]; then
     echo "udp2raw：配置文件不存在或不可读：$config" >&2
     exit 1
 fi
 
 line=$(
-    awk -v name="$instance" '
+    LC_ALL=C awk -v name="$instance" '
         /^[[:space:]]*($|#)/ { next }
         {
             key = $1
             sub(/=$/, "", key)
-            if (key == name) {
+            if ("=" key == "=" name) {
                 sub(/^[[:space:]]*[^[:space:]=]+[[:space:]]*=?[[:space:]]*/, "")
                 print
                 found = 1
@@ -241,17 +283,50 @@ if [ -z "$line" ]; then
     exit 1
 fi
 
-eval "set -- $line"
+# Read the established single/double-quote argument format as data. No
+# variable expansion, command substitution, redirection or pathname expansion.
+words="$(printf '%s\n' "$line" | LC_ALL=C awk '
+    function emit() { if (started) print ":" word; started=0; word="" }
+    {
+        single=sprintf("%c", 39)
+        for (i=1; i<=length($0); i++) {
+            c=substr($0,i,1)
+            if (c=="\\" && quote!=single) {
+                if (++i > length($0)) exit 1
+                c=substr($0,i,1)
+                if (quote=="\"" && c !~ /[\\$"`]/) word=word "\\"
+                word=word c; started=1
+            } else if (quote!="") {
+                if (c==quote) quote=""
+                else word=word c
+            } else if (c=="\"" || c==single) {
+                quote=c; started=1
+            } else if (c ~ /[[:space:]]/) {
+                emit()
+            } else {
+                word=word c; started=1
+            }
+        }
+        if (quote!="") exit 1
+        emit()
+    }
+')" || { echo "udp2raw：参数引号或转义不完整" >&2; exit 1; }
+[ -n "$words" ] || exit 1
+set --
+while IFS= read -r word; do
+    set -- "$@" "${word#:}"
+done <<WORDS
+$words
+WORDS
+[ "$validate_only" = 0 ] || exit 0
 exec /usr/local/bin/udp2raw "$@"
 EOF
-    chmod 0755 "$LIBEXEC_DIR/udp2raw-systemd"
 }
 
 install_units() {
     info "覆盖安装 systemd 模板服务"
-    mkdir -p "$SYSTEMD_DIR"
 
-    cat > "$SYSTEMD_DIR/udp2raw-server@.service" <<'EOF'
+    write_asset "$SYSTEMD_DIR/udp2raw-server@.service" 0644 <<'EOF'
 [Unit]
 Description=udp2raw server instance %i
 Documentation=https://github.com/wangyu-/udp2raw
@@ -270,7 +345,7 @@ RestartSec=5s
 WantedBy=multi-user.target
 EOF
 
-    cat > "$SYSTEMD_DIR/udp2raw-client@.service" <<'EOF'
+    write_asset "$SYSTEMD_DIR/udp2raw-client@.service" 0644 <<'EOF'
 [Unit]
 Description=udp2raw client instance %i
 Documentation=https://github.com/wangyu-/udp2raw
@@ -292,13 +367,14 @@ EOF
 
 install_openwrt_init() {
     info "覆盖安装 OpenWrt init 脚本 $OPENWRT_INIT"
-    cat > "$OPENWRT_INIT" <<'EOF'
+    write_asset "$OPENWRT_INIT" 0755 <<'EOF'
 #!/bin/sh /etc/rc.common
 
 START=99
 STOP=10
 
 BIN="/usr/local/bin/udp2raw"
+WRAPPER="/usr/local/libexec/udp2raw-systemd"
 CONFIG_DIR="/etc/udp2raw"
 PID_DIR="/var/run/udp2raw"
 
@@ -308,66 +384,39 @@ EXTRA_HELP="        start_instance <server|client> <name>   Start one udp2raw ru
         restart_instance <server|client> <name> Restart one udp2raw rule
         status_instance <server|client> <name>  Show one udp2raw rule status"
 
-get_args() {
-    mode="$1"
-    name="$2"
-    config="$CONFIG_DIR/$mode"
-
-    [ -r "$config" ] || return 1
-    awk -v name="$name" '
-        /^[[:space:]]*($|#)/ { next }
-        {
-            key = $1
-            sub(/=$/, "", key)
-            if (key == name) {
-                sub(/^[[:space:]]*[^[:space:]=]+[[:space:]]*=?[[:space:]]*/, "")
-                print
-                found = 1
-                exit
-            }
-        }
-        END {
-            if (!found) exit 1
-        }
-    ' "$config"
-}
-
 pid_file() {
-    echo "$PID_DIR/udp2raw-$1-$2.pid"
+    case "$1" in server|client) ;; *) return 1 ;; esac
+    case "$2" in ''|*[!A-Za-z0-9_.:-]*) return 1 ;; esac
+    printf '%s\n' "$PID_DIR/udp2raw-$1-$2.pid"
 }
 
 start_one() {
     mode="$1"
     name="$2"
-    args="$(get_args "$mode" "$name")" || {
-        echo "udp2raw: rule not found: $mode/$name" >&2
-        return 1
-    }
-
-    [ -x "$BIN" ] || {
-        echo "udp2raw: binary not executable: $BIN" >&2
-        return 1
-    }
-
-    mkdir -p "$PID_DIR"
-    pid="$(pid_file "$mode" "$name")"
-    eval "set -- $args"
-    start-stop-daemon -S -q -b -m -p "$pid" -x "$BIN" -- "$@"
+    pid="$(pid_file "$mode" "$name")" || return 1
+    [ -x "$BIN" ] || { echo "udp2raw: binary not executable: $BIN" >&2; return 1; }
+    "$WRAPPER" --check "$mode" "$name" || return 1
+    [ ! -L "$PID_DIR" ] && [ ! -L "$pid" ] || return 1
+    mkdir -p "$PID_DIR" || return 1
+    chmod 0700 "$PID_DIR" || return 1
+    start-stop-daemon -S -q -b -m -p "$pid" -x "$WRAPPER" -- "$mode" "$name"
 }
 
 stop_one() {
     mode="$1"
     name="$2"
-    pid="$(pid_file "$mode" "$name")"
+    pid="$(pid_file "$mode" "$name")" || return 1
+    [ ! -L "$PID_DIR" ] && [ ! -L "$pid" ] || return 1
     [ -e "$pid" ] || return 0
-    start-stop-daemon -K -q -p "$pid" || true
+    start-stop-daemon -K -q -p "$pid" -x "$BIN" || return 1
     rm -f "$pid"
 }
 
 status_one() {
     mode="$1"
     name="$2"
-    pid="$(pid_file "$mode" "$name")"
+    pid="$(pid_file "$mode" "$name")" || return 1
+    [ ! -L "$PID_DIR" ] && [ ! -L "$pid" ] || return 1
     if [ -s "$pid" ] && kill -0 "$(cat "$pid")" 2>/dev/null; then
         echo "running: udp2raw-$mode@$name pid $(cat "$pid")"
     else
@@ -385,7 +434,7 @@ each_rule() {
         {
             key = $1
             sub(/=$/, "", key)
-            print key
+            if (key ~ /^[A-Za-z0-9_.:-]+$/) print key
         }
     ' "$config"
 }
@@ -439,13 +488,14 @@ status_instance() {
     status_one "$1" "$2"
 }
 EOF
-    chmod 0755 "$OPENWRT_INIT"
 }
 
 init_configs() {
     info "初始化 $CONFIG_DIR"
+    check_target "$CONFIG_DIR/server"
+    check_target "$CONFIG_DIR/client"
     mkdir -p "$CONFIG_DIR"
-    chmod 0755 "$CONFIG_DIR"
+    chmod 0700 "$CONFIG_DIR"
 
     refresh_config_file server
     refresh_config_file client
@@ -454,33 +504,15 @@ init_configs() {
 refresh_config_file() {
     mode="$1"
     file="$CONFIG_DIR/$mode"
-    tmp="$(mktemp)"
-
-    if [ "$mode" = server ]; then
-        cat > "$tmp" <<'EOF'
-# 格式：
-# 名称 udp2raw参数...
-#
-# 示例：
-# homelab -s -l0.0.0.0:23002 -r127.0.0.1:12312 -k 'change-me' --raw-mode faketcp --cipher-mode xor -a
-EOF
-    else
-        cat > "$tmp" <<'EOF'
-# 格式：
-# 名称 udp2raw参数...
-#
-# 示例：
-# homelab -c -l127.0.0.1:12312 -rSERVER_IP:23002 -k 'change-me' --raw-mode faketcp --cipher-mode xor -a
-EOF
+    if [ -f "$file" ]; then
+        # Preserve administrator comments and mode-independent literal text.
+        write_asset "$file" 0600 "$file"
+        return 0
     fi
-
-    if [ -e "$file" ]; then
-        awk 'NF && $1 !~ /^#/' "$file" >> "$tmp"
-    fi
-
-    cat "$tmp" > "$file"
-    rm -f "$tmp"
-    chmod 0644 "$file"
+    write_asset "$file" 0600 <<'EOF'
+# 每行写一条规则，依次填写名称和 udp2raw 参数。
+# 参数支持单引号、双引号和反斜线转义。变量与命令按字面量处理。
+EOF
 }
 
 reload_systemd() {
@@ -496,7 +528,7 @@ reload_systemd() {
 
 managed_service_installed() {
     case "$(service_backend)" in
-        openwrt) [ -x "$OPENWRT_INIT" ] ;;
+        openwrt) [ -x "$OPENWRT_INIT" ] && [ -x "$LIBEXEC_DIR/udp2raw-systemd" ] ;;
         systemd) [ -x "$LIBEXEC_DIR/udp2raw-systemd" ] && [ -e "$SYSTEMD_DIR/udp2raw-server@.service" ] && [ -e "$SYSTEMD_DIR/udp2raw-client@.service" ] ;;
         *) return 1 ;;
     esac
@@ -504,18 +536,13 @@ managed_service_installed() {
 
 install_all() {
     need_root
+    backend="$(service_backend)"
+    [ "$backend" != none ] || die "未检测到支持的服务管理器：需要 systemd 或 OpenWrt procd/rc.common"
     install_udp2raw_bin
-    case "$(service_backend)" in
-        openwrt)
-            install_openwrt_init
-            ;;
-        systemd)
-            install_wrapper
-            install_units
-            ;;
-        *)
-            die "未检测到支持的服务管理器：需要 systemd 或 OpenWrt procd/rc.common"
-            ;;
+    install_wrapper
+    case "$backend" in
+        openwrt) install_openwrt_init ;;
+        systemd) install_units ;;
     esac
     init_configs
     install_menu_command
@@ -539,7 +566,7 @@ EOF
 
 pause() {
     printf '\n按 Enter 返回菜单... '
-    read _ans || true
+    read -r _ans || true
 }
 
 clear_screen() {
@@ -551,7 +578,7 @@ ensure_installed_for_menu() {
     if ! managed_service_installed; then
         echo "udp2raw 服务文件尚未安装。"
         printf "现在安装/覆盖安装？[Y/n]: "
-        read ans || ans=y
+        read -r ans || ans=y
         case "$ans" in
             n|N) return ;;
             *) install_all ;;
@@ -601,10 +628,22 @@ prompt_required() {
     value=""
     while [ -z "$value" ]; do
         printf "%s: " "$text" >&2
-        IFS= read -r value
+        IFS= read -r value || return 1
     done
     printf '%s\n' "$value"
 }
+
+prompt_secret() (
+    if [ -t 0 ]; then
+        tty_mode="$(stty -g)" || return 1
+        trap 'stty "$tty_mode"; printf "\n" >&2' EXIT
+        trap 'exit 129' HUP
+        trap 'exit 130' INT
+        trap 'exit 143' TERM
+        stty -echo || return 1
+    fi
+    prompt_required "$1"
+)
 
 prompt_default() {
     text="$1"
@@ -625,7 +664,7 @@ prompt_port() {
         if [ -n "$default" ]; then
             value="$(prompt_default "$text" "$default")"
         else
-            value="$(prompt_required "$text")"
+            value="$(prompt_required "$text")" || return 1
         fi
         if valid_port "$value"; then
             printf '%s\n' "$value"
@@ -637,7 +676,7 @@ prompt_port() {
 
 read_mode() {
     printf "类型：1) server  2) client [1/2]: " >&2
-    read mode
+    read -r mode
     case "$mode" in
         1|s|server|服务端) echo server ;;
         2|c|client|客户端) echo client ;;
@@ -654,74 +693,49 @@ rule_exists() {
         {
             key = $1
             sub(/=$/, "", key)
-            if (key == name) found = 1
+            if ("=" key == "=" name) found = 1
         }
         END { exit found ? 0 : 1 }
     ' "$file"
 }
 
-get_rule_args() {
-    mode="$1"
-    name="$2"
-    file="$(mode_file "$mode")"
-    awk -v name="$name" '
-        /^[[:space:]]*($|#)/ { next }
-        {
-            key = $1
-            sub(/=$/, "", key)
-            if (key == name) {
-                sub(/^[[:space:]]*[^[:space:]=]+[[:space:]]*=?[[:space:]]*/, "")
-                print
-                exit
-            }
-        }
-    ' "$file"
-}
-
-set_rule() {
-    mode="$1"
-    name="$2"
-    args="$3"
-    file="$(mode_file "$mode")"
-    tmp="$(mktemp)"
-
-    awk -v name="$name" -v args="$args" '
-        BEGIN { written = 0 }
+update_rule() (
+    action="$1"
+    name="$3"
+    valid_name "$name" || die "名称无效"
+    file="$(mode_file "$2")" || die "类型无效"
+    check_target "$file"
+    tmp="$(mktemp "$CONFIG_DIR/.udp2raw.XXXXXX")"
+    trap 'rm -f "$tmp"' EXIT
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    # Pass the literal line over stdin. awk -v decodes backslash escapes and
+    # places secrets in the process arguments.
+    printf '%s\n' "${4:-}" | awk -v name="$name" -v action="$action" '
+        NR == 1 { args = $0; next }
         /^[[:space:]]*($|#)/ { print; next }
         {
             key = $1
             sub(/=$/, "", key)
-            if (key == name) {
+            if ("=" key != "=" name) print
+            else if (action == "set" && !written) {
                 print name " " args
                 written = 1
-            } else {
-                print
             }
         }
-        END {
-            if (!written) print name " " args
-        }
-    ' "$file" > "$tmp"
-    cat "$tmp" > "$file"
-    rm -f "$tmp"
+        END { if (action == "set" && !written) print name " " args }
+    ' - "$file" > "$tmp" || die "写入规则失败"
+    chmod 0600 "$tmp"
+    mv -f "$tmp" "$file"
+)
+
+set_rule() {
+    update_rule set "$1" "$2" "$3"
 }
 
 delete_rule_line() {
-    mode="$1"
-    name="$2"
-    file="$(mode_file "$mode")"
-    tmp="$(mktemp)"
-
-    awk -v name="$name" '
-        /^[[:space:]]*($|#)/ { print; next }
-        {
-            key = $1
-            sub(/=$/, "", key)
-            if (key != name) print
-        }
-    ' "$file" > "$tmp"
-    cat "$tmp" > "$file"
-    rm -f "$tmp"
+    update_rule delete "$1" "$2"
 }
 
 other_rules_exist() {
@@ -734,7 +748,7 @@ other_rules_exist() {
             {
                 key = $1
                 sub(/=$/, "", key)
-                if (!(candidate_mode == deleting_mode && key == deleting_name)) found = 1
+                if (!(candidate_mode == deleting_mode && "=" key == "=" deleting_name)) found = 1
             }
             END { exit found ? 0 : 1 }
         ' "$other_file" && return 0
@@ -774,8 +788,7 @@ list_rules() {
             {
                 key = $1
                 sub(/=$/, "", key)
-                sub(/^[[:space:]]*[^[:space:]=]+[[:space:]]*=?[[:space:]]*/, "")
-                printf "  %-20s %s\n", key, $0
+                if (key ~ /^[A-Za-z0-9_.:-]+$/) printf "  %s\n", key
             }
         ' "$file"
         echo
@@ -794,8 +807,7 @@ write_rule_index() {
             {
                 key = $1
                 sub(/=$/, "", key)
-                sub(/^[[:space:]]*[^[:space:]=]+[[:space:]]*=?[[:space:]]*/, "")
-                print mode "\t" key "\t" $0
+                if (key ~ /^[A-Za-z0-9_.:-]+$/) print mode "\t" key
             }
         ' "$file" >> "$index_source_tmp"
     done
@@ -818,11 +830,11 @@ select_rule() {
     awk -F '\t' '
         {
             title = ($2 == "server") ? "服务端" : "客户端"
-            printf "  %2d) %-6s %-20s %s\n", $1, title, $3, $4
+            printf "  %2d) %-6s %s\n", $1, title, $3
         }
     ' "$select_index_tmp" >&2
     printf "输入编号（直接回车取消）: " >&2
-    read choice || {
+    read -r choice || {
         rm -f "$select_index_tmp"
         return 1
     }
@@ -867,59 +879,71 @@ validate_rule_options() {
     case "$3" in aes128cbc|xor|none) ;; *) die "cipher-mode 必须是 aes128cbc、xor 或 none" ;; esac
 }
 
+udp_endpoint_host() (
+    case "$1" in
+        \[*\]) host="$1" ;;
+        *:*) host="[$1]" ;;
+        *) host="$1" ;;
+    esac
+    LINK42_SERVER_URL="http://$host" configure_download_urls
+    printf '%s' "$host"
+)
+
 build_server_args() {
     listen_port="$(prompt_port "监听 TCP 端口")"
     target_host="$(prompt_default "目标 UDP 地址" "127.0.0.1")"
     target_port="$(prompt_port "目标 UDP 端口")"
-    key="$(prompt_required "密码/密钥")"
+    key="$(prompt_secret "密码/密钥")" || return 1
+    case "$key" in *[[:cntrl:]]*) die "密码不能包含控制字符" ;; esac
     raw_mode="$(prompt_default "raw-mode" "faketcp")"
     cipher_mode="$(prompt_default "cipher-mode" "xor")"
     printf "自动添加 iptables 规则 -a？[Y/n]: " >&2
-    read auto_rule || auto_rule=y
+    read -r auto_rule || auto_rule=y
 
     validate_rule_options "$target_host" "$raw_mode" "$cipher_mode"
+    target_host="$(udp_endpoint_host "$target_host")" || return 1
     args="-s $(shell_quote "-l0.0.0.0:$listen_port") $(shell_quote "-r$target_host:$target_port") -k $(shell_quote "$key") --raw-mode $(shell_quote "$raw_mode") --cipher-mode $(shell_quote "$cipher_mode")"
     case "$auto_rule" in
         n|N) ;;
         *) args="$args -a" ;;
     esac
-    echo "$args"
+    printf '%s\n' "$args"
 }
 
 build_client_args() {
     local_port="$(prompt_port "本地 UDP 端口")"
     remote_host="$(prompt_required "远程 server 地址")"
     remote_port="$(prompt_port "远程 server TCP 端口")"
-    key="$(prompt_required "密码/密钥")"
+    key="$(prompt_secret "密码/密钥")" || return 1
+    case "$key" in *[[:cntrl:]]*) die "密码不能包含控制字符" ;; esac
     raw_mode="$(prompt_default "raw-mode" "faketcp")"
     cipher_mode="$(prompt_default "cipher-mode" "xor")"
     printf "自动添加 iptables 规则 -a？[Y/n]: " >&2
-    read auto_rule || auto_rule=y
+    read -r auto_rule || auto_rule=y
 
     validate_rule_options "$remote_host" "$raw_mode" "$cipher_mode"
+    remote_host="$(udp_endpoint_host "$remote_host")" || return 1
     args="-c $(shell_quote "-l127.0.0.1:$local_port") $(shell_quote "-r$remote_host:$remote_port") -k $(shell_quote "$key") --raw-mode $(shell_quote "$raw_mode") --cipher-mode $(shell_quote "$cipher_mode")"
     case "$auto_rule" in
         n|N) ;;
         *) args="$args -a" ;;
     esac
-    echo "$args"
+    printf '%s\n' "$args"
 }
 
 add_or_edit_rule() {
     mode="$(read_mode)" || return
     printf "规则名称（例如 homelab）: "
-    read name
+    read -r name
     valid_name "$name" || {
         echo "名称无效。只能使用字母、数字、点、下划线、冒号或横线。"
         return
     }
 
     if rule_exists "$mode" "$name"; then
-        old_args="$(get_rule_args "$mode" "$name")"
-        echo "当前规则："
-        echo "  $name $old_args"
+        printf '当前规则：%s（参数已隐藏）\n' "$name"
         printf "覆盖这条规则？[Y/n]: "
-        read ans || ans=y
+        read -r ans || ans=y
         case "$ans" in
             n|N) echo "已取消。"; return ;;
         esac
@@ -936,47 +960,46 @@ add_or_edit_rule() {
 
     set_rule "$mode" "$name" "$args"
     echo
-    echo "已保存：$name $args"
+    printf '已保存：%s\n' "$name"
     enable_and_start_rule "$mode" "$name"
 }
 
 add_raw_rule() {
     mode="$(read_mode)" || return
     printf "规则名称: "
-    read name
+    read -r name
     valid_name "$name" || {
         echo "名称无效。"
         return
     }
-    printf "完整 udp2raw 参数（不含规则名称）: "
-    read args
+    args="$(prompt_secret "完整 udp2raw 参数（不含规则名称）")" || return 1
     [ -n "$args" ] || {
         echo "参数为空，已取消。"
         return
     }
     set_rule "$mode" "$name" "$args"
-    echo "已保存：$name $args"
+    printf '已保存：%s\n' "$name"
     enable_and_start_rule "$mode" "$name"
 }
 
 delete_rule() {
     selection="$(select_rule)" || return
-    set -- $selection
-    mode="$1"
-    name="$2"
+    mode="${selection%% *}"
+    name="${selection#* }"
+    valid_name "$name" || return 1
 
     unit="$(unit_name "$mode" "$name")"
     if rule_is_active "$mode" "$name"; then
-        printf "$unit 正在运行。删除前停止它？[Y/n]: "
-        read ans || ans=y
+        printf '%s 正在运行。删除前停止它？[Y/n]: ' "$unit"
+        read -r ans || ans=y
         case "$ans" in
             n|N) echo "已取消。"; return ;;
             *) service_action_for "$mode" "$name" stop ;;
         esac
     fi
 
-    printf "确认删除 $mode 规则 '$name'？[y/N]: "
-    read confirm || confirm=n
+    printf "确认删除 %s 规则 '%s'？[y/N]: " "$mode" "$name"
+    read -r confirm || confirm=n
     case "$confirm" in
         y|Y)
             disable_deleted_rule_autostart "$mode" "$name"
@@ -996,7 +1019,7 @@ show_status() {
             "$OPENWRT_INIT" status_instance "$mode" "$name" || true
             ;;
         systemd)
-            systemctl status "$unit" --no-pager || true
+            systemctl show "$unit" --no-pager --property=ActiveState,SubState,MainPID,Result || true
             ;;
         *)
             echo "未检测到支持的服务管理器"
@@ -1027,9 +1050,9 @@ restart_rule_service() {
 service_action() {
     action="$1"
     selection="$(select_rule)" || return
-    set -- $selection
-    mode="$1"
-    name="$2"
+    mode="${selection%% *}"
+    name="${selection#* }"
+    valid_name "$name" || return 1
 
     service_action_for "$mode" "$name" "$action"
 }
@@ -1110,13 +1133,13 @@ install_menu_command() {
     target="/usr/local/bin/udp2raw-menu"
     info "覆盖安装 $target"
     saved_controller="$(shell_quote "$LINK42_SERVER_URL")"
-    mkdir -p "${target%/*}"
-    cat > "$target" <<EOF
+    {
+    cat <<EOF
 #!/bin/sh
 set -eu
 export LINK42_SERVER_URL=$saved_controller
 EOF
-    cat >> "$target" <<'EOF'
+    cat <<'EOF'
 # 保存安装时的主控地址；旧 UDP2RAW_* 下载覆盖变量不再生效。
 script_url="$LINK42_SERVER_URL/sh/udp2raw.sh"
 tmp_script="$(mktemp)"
@@ -1125,16 +1148,18 @@ trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 if command -v curl >/dev/null 2>&1; then
-    (ulimit -f 1024; curl -fsSL --connect-timeout 10 --max-time 60 --max-filesize 1048576 "$script_url" -o "$tmp_script")
+    (ulimit -f 1024; curl -q -fsSL --max-redirs 0 --globoff --retry 2 --retry-max-time 60 --connect-timeout 10 --max-time 60 --max-filesize 1048576 "$script_url" -o "$tmp_script")
 elif command -v wget >/dev/null 2>&1; then
-    (ulimit -f 1024; wget -T 30 -qO "$tmp_script" "$script_url")
+    (ulimit -f 1024; wget --max-redirect=0 -t 3 -T 30 -qO "$tmp_script" "$script_url")
 else
     echo "错误：需要安装 curl 或 wget" >&2
     exit 1
 fi
+[ -s "$tmp_script" ] || exit 1
+[ "$(wc -c < "$tmp_script")" -le 1048576 ] || exit 1
 sh "$tmp_script" menu "$@"
 EOF
-    chmod 0755 "$target"
+    } | write_asset "$target" 0755
 }
 
 menu() {
@@ -1166,7 +1191,7 @@ udp2raw 管理菜单
 
 EOF
         printf "请选择: "
-        read choice || exit 0
+        read -r choice || exit 0
         case "$choice" in
             1) install_all; print_next_steps; pause ;;
             2) list_rules; pause ;;

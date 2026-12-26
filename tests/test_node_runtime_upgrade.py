@@ -35,6 +35,9 @@ PAYLOAD = {
 def stage(tmp_path, monkeypatch):
     root = tmp_path / "upgrades"
     root.mkdir()
+    binary = tmp_path / "local-agent"
+    binary.write_bytes(b"previous version")
+    monkeypatch.setenv("LINK42_AGENT_BIN", str(binary))
     monkeypatch.setattr(upgrade, "UPGRADE_DIR", root)
     for name, filename in [
         ("NEW_BINARY", "agent.new"), ("NEW_SOURCE_ARCHIVE", "archive.tar.gz"),
@@ -257,3 +260,31 @@ def test_source_dir_cannot_overlap_staging_or_be_an_unrelated_directory(stage, m
         upgrade._validate_upgrade_paths(source)
     monkeypatch.setattr(upgrade, "__file__", str(source / "src/apps/agent/link42_agent/upgrade.py"))
     assert upgrade._default_source_dir() == source / "src"
+
+
+def test_legacy_install_hint_cannot_override_local_agent_path(stage, monkeypatch):
+    local = stage.parent / "local-agent"
+    legacy = {"install_path": "/usr/local/bin/link42-agent"}
+    assert upgrade._local_binary_path(legacy, dry_run=False) == local
+    with pytest.raises(ValueError, match="unsupported agent install path"):
+        upgrade._local_binary_path({"install_path": str(local)}, dry_run=False)
+    monkeypatch.setattr(upgrade.sys, "frozen", True, raising=False)
+    with pytest.raises(RuntimeError, match="running executable"):
+        upgrade._local_binary_path(legacy, dry_run=False)
+
+
+@pytest.mark.parametrize("kind", ["symlink", "symlink-parent", "directory", "relative", "staging", "missing"])
+def test_unsafe_agent_path_fails_before_download(stage, monkeypatch, kind):
+    local = stage.parent / "local-agent"
+    link = stage.parent / "linked"
+    link.symlink_to(local if kind != "symlink-parent" else stage.parent)
+    value = {
+        "symlink": link, "symlink-parent": link / local.name, "directory": stage.parent,
+        "relative": Path("local-agent"), "staging": upgrade.NEW_BINARY, "missing": stage.parent / "missing",
+    }[kind]
+    monkeypatch.setenv("LINK42_AGENT_BIN", str(value))
+    with pytest.raises((ValueError, RuntimeError)):
+        upgrade.self_upgrade(PAYLOAD, CONFIG)
+    assert not list(stage.iterdir())
+    assert local.read_bytes() == b"previous version"
+    upgrade.open_controller_asset.assert_not_called()

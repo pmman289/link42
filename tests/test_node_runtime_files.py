@@ -296,3 +296,15 @@ def test_wireguard_structured_values_can_only_render_one_line(entry):
     with pytest.raises(ValueError):
         render_wg_quick(entry, [])
     assert "First = yes\nSecond = yes" in render_wg_quick({"custom_config": "First = yes\nSecond = yes"}, [])
+
+
+@pytest.mark.parametrize("key", ["LINK42_UDP2RAW_CONFIG_DIR", "LINK42_MIMIC_CONFIG_DIR", "LINK42_MIMIC_SYSTEM_CONFIG_DIR"])
+def test_middleware_directories_are_selected_locally(key, tmp_path, monkeypatch):
+    from link42_agent.middleware import _configured_directory
+
+    monkeypatch.setenv(key, str(tmp_path / "instance"))
+    assert _configured_directory(key, "/fallback") == tmp_path / "instance"
+    for invalid in ("", "/", "./state", "/srv/example/../state"):
+        monkeypatch.setenv(key, invalid)
+        with pytest.raises(ValueError, match=key):
+            _configured_directory(key, "/fallback")

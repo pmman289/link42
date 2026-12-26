@@ -6,6 +6,7 @@ import json
 import os
 import platform
 import re
+import shlex
 import shutil
 import sys
 import tempfile
@@ -19,6 +20,7 @@ from .config import AgentConfig
 from .controller_http import open_controller_asset
 from .service_manager import OpenWrtUciManager, detect_service_manager
 from .system import kernel_newer_than, mimic_runtime_health, read_os_release, run_command
+from .udp2raw_wrapper import procd_command, systemd_wrapper
 from .validation import (
     atomic_write_text,
     ensure_managed_directory,
@@ -30,7 +32,18 @@ from .validation import (
 
 
 UDP2RAW_BIN = Path(os.getenv("LINK42_UDP2RAW_BIN", "/usr/local/bin/udp2raw"))
-UDP2RAW_CONFIG_DIR = Path(os.getenv("LINK42_UDP2RAW_CONFIG_DIR", "/etc/link42/middleware/udp2raw"))
+
+
+def _configured_directory(key: str, default: str) -> Path:
+    """由安装位置决定实例目录，禁止模糊的相对位置和根目录。"""
+
+    directory = Path(os.environ.get(key, default))
+    if not directory.is_absolute() or directory == directory.parent or ".." in directory.parts:
+        raise ValueError(f"{key} must be an absolute directory below root")
+    return directory
+
+
+UDP2RAW_CONFIG_DIR = _configured_directory("LINK42_UDP2RAW_CONFIG_DIR", "/etc/link42/middleware/udp2raw")
 UDP2RAW_LIBEXEC = Path(os.getenv("LINK42_UDP2RAW_LIBEXEC", "/usr/local/libexec/link42-udp2raw-systemd"))
 UDP2RAW_SERVICE_PREFIX = os.getenv("LINK42_UDP2RAW_SERVICE_PREFIX", "link42-udp2raw")
 UDP2RAW_SERVER_UNIT = Path(
@@ -40,8 +53,8 @@ UDP2RAW_CLIENT_UNIT = Path(
     os.getenv("LINK42_UDP2RAW_CLIENT_UNIT", f"/etc/systemd/system/{UDP2RAW_SERVICE_PREFIX}-client@.service")
 )
 OPENWRT_INIT_DIR = Path("/etc/init.d")
-MIMIC_CONFIG_DIR = Path("/etc/link42/middleware/mimic")
-MIMIC_SYSTEM_CONFIG_DIR = Path("/etc/mimic")
+MIMIC_CONFIG_DIR = _configured_directory("LINK42_MIMIC_CONFIG_DIR", "/etc/link42/middleware/mimic")
+MIMIC_SYSTEM_CONFIG_DIR = _configured_directory("LINK42_MIMIC_SYSTEM_CONFIG_DIR", "/etc/mimic")
 MIMIC_BIN = Path("/usr/bin/mimic")
 MIMIC_BLOCK_BEGIN = "# BEGIN Link42 managed mimic filters"
 MIMIC_BLOCK_END = "# END Link42 managed mimic filters"
@@ -727,19 +740,7 @@ def write_wrapper() -> None:
 
     config_root = shell_quote(str(UDP2RAW_CONFIG_DIR))
     binary_path = shell_quote(str(UDP2RAW_BIN))
-    atomic_write_text(UDP2RAW_LIBEXEC,
-        """#!/bin/sh
-set -eu
-mode="$1"
-instance="$2"
-config_dir=CONFIG_ROOT
-config="$config_dir/$mode"
-line=$(awk -v name="$instance" 'NF && $1 !~ /^#/ { key=$1; sub(/=$/, "", key); if (key == name) { sub(/^[[:space:]]*[^[:space:]=]+[[:space:]]*=?[[:space:]]*/, ""); print; found=1; exit } } END { if (!found) exit 1 }' "$config")
-eval "set -- $line"
-exec UDP2RAW_BINARY "$@"
-""".replace("CONFIG_ROOT", config_root).replace("UDP2RAW_BINARY", binary_path),
-        mode=0o700,
-    )
+    atomic_write_text(UDP2RAW_LIBEXEC, systemd_wrapper(config_root, binary_path), mode=0o700)
 
 
 def write_units() -> None:
@@ -1033,12 +1034,17 @@ def instance_args_from_config(path: Path, instance: str) -> Optional[str]:
 def parse_udp2raw_args(mode: str, instance: str, args: str) -> dict[str, Any]:
     """把已有 udp2raw 命令行参数反解析为结构化 payload。"""
 
-    payload: dict[str, Any] = {"mode": mode, "instance": instance, "auto_rule": "-a" in args or "--keep-rule" in args}
-    tokens = args.split()
+    payload: dict[str, Any] = {"mode": mode, "instance": instance, "auto_rule": False}
+    tokens = shlex.split(args)
     index = 0
     while index < len(tokens):
         token = tokens[index]
-        if token.startswith("-l"):
+        if token in ("-k", "--key"):
+            # 跳过密码，不能把它的内容误认为参数，也不将其返回主控。
+            index += 1
+        elif token in ("-a", "--keep-rule"):
+            payload["auto_rule"] = True
+        elif token.startswith("-l"):
             payload["listen_host"], payload["listen_port"] = split_host_port(token[2:])
         elif token.startswith("-r"):
             payload["remote_host"], payload["remote_port"] = split_host_port(token[2:])
@@ -1070,15 +1076,6 @@ def write_openwrt_init(mode: str, instance: str) -> None:
 
     path = init_path(mode, instance)
     config = config_file_for_mode(mode)
-    awk_script = (
-        "NF && $1 !~ /^#/ { "
-        'key=$1; sub(/=$/, "", key); '
-        "if (key == name) { "
-        'sub(/^[[:space:]]*[^[:space:]=]+[[:space:]]*=?[[:space:]]*/, ""); '
-        "print; found=1; exit "
-        "} "
-        "} END { if (!found) exit 1 }"
-    )
     atomic_write_text(path,
         f"""#!/bin/sh /etc/rc.common
 
@@ -1093,11 +1090,7 @@ UDP2RAW_BIN={shell_quote(str(UDP2RAW_BIN))}
 
 start_service() {{
   procd_open_instance "$MODE-$INSTANCE"
-  procd_set_param command /bin/sh -c 'set -eu
-bin="$3"
-line=$(awk -v name="$1" '"'"'{awk_script}'"'"' "$2")
-eval "set -- $line"
-exec "$bin" "$@"' -- "$INSTANCE" "$CONFIG" "$UDP2RAW_BIN"
+  {procd_command()}
   procd_set_param respawn 10 5 5
   procd_set_param stdout 1
   procd_set_param stderr 1

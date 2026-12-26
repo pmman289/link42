@@ -1,89 +1,105 @@
-# 主控托管安装脚本与资源
+# 从自己的主控安装和升级节点
 
-Link42 主控从 `0.6.27` 起直接提供 Agent 和 UDP2RAW 的安装脚本与资源，节点不需要访问额外的项目资源站点。系统软件源和 mimic 官方 GitHub 下载仍保留。
+适用 Link42 0.7.0，兼容 0.6.34 安装器写入的环境文件。Agent 与独立 UDP2RAW 菜单都从自己的主控获取安装资源。节点安装依赖时还需访问系统软件源，mimic 的安装使用官方 GitHub 发布资源。
 
-## 主控部署
+## 准备主控
 
-标准 Docker 镜像内置安装脚本、Agent x64 二进制、musl/OpenWrt 源码包及 UDP2RAW 白名单二进制。升级主控镜像即可更新这些资源。
+1. 使用包含安装资源的主控镜像，或按 [Agent 构建](agent-binary-build.md) 准备源码部署的发布目录。
+2. 在系统设置中填写节点能够访问的 HTTP(S) 地址。可用域名、IPv4 或带方括号的 IPv6，例如 `https://panel.example.com:8443`、`https://[2001:db8::42]:8443`。不要包含用户名、密码、路径前缀、查询参数或片段。
+3. 将 `/sh/`、`/res/` 和 `/api/` 直接反代到同一主控。禁止返回登录页、浏览器质询或 SPA 兜底。安装器下载程序和摘要时拒绝重定向。避免单独缓存 latest 文件或摘要。
+4. 正式部署使用节点信任的 HTTPS 证书，私有 CA 需预先导入。HTTP 保留给既有环境，无法保护令牌或安装脚本的传输。资源和摘要由同一主控提供，SHA-256 仅用于核对文件完整性。
 
-在系统设置中填写**节点能够访问的完整主控地址**，例如 `https://panel.example.com:8443`。仅支持 HTTP/HTTPS，不支持凭据、路径前缀、查询参数或片段。新建节点时可以填写该节点实际使用的主控地址。
-
-Nginx、Caddy 或 CDN 应将 `/sh/`、`/res/`、`/api/` 一并转发到主控；这些资源不可返回前端页面兜底，安装资源应遵循主控的缓存响应头，避免缓存旧版本与摘要。
-
-源码部署时，保留仓库中的 `deploy/sh/link42-agent.sh`、`udp2raw_sh/udp2raw.sh` 和 `udp2raw_sh/udp2raw_bin/`。准备并指定 Agent 发布目录：
+源码部署在仓库根目录保留 `deploy/sh/link42-agent.sh`、`udp2raw_sh/udp2raw.sh` 和 `udp2raw_sh/udp2raw_bin/`。准备好编译依赖、Python 环境和主控配置后执行以下命令。
 
 ```bash
 scripts/agent/prepare-release-assets.sh
 export LINK42_AGENT_RELEASE_DIR="$PWD/dist/controller-agent-releases"
-# 使用仓库源码启动主控，例如激活开发环境后执行：
 uvicorn link42_api.main:app --host 0.0.0.0 --port 8000
 ```
 
-## 下载接口
+## 准备节点
 
-以下路径均以自己的主控地址为前缀，无需 Web 登录：
-
-| 路径 | 内容 |
+| 目标 | 安装方式和依赖 |
 | --- | --- |
-| `/sh/link42-agent.sh` | Agent 安装、覆盖升级和卸载脚本 |
-| `/sh/udp2raw.sh` | UDP2RAW 独立安装与菜单脚本 |
-| `/res/link42/link42-agent-linux-x64` | manifest latest 对应的 x64 二进制 |
-| `/res/link42/link42-agent-source.tar.gz` | manifest latest 对应的源码包 |
-| `/res/link42/<version>/<filename>` | manifest 中指定版本的资源 |
-| `/res/link42/<filename>.sha256` | 对应资源的 SHA256；固定版本路径同样支持 |
-| `/sh/udp2raw_bin/<filename>` | 固定白名单中的 UDP2RAW 二进制 |
+| glibc Linux x86_64 / amd64 | 使用主控提供的 x64 版本，要求系统 glibc 满足该资产的构建要求。安装器支持 systemd、OpenRC。 |
+| Alpine 或其他 musl 环境 | 使用源码包，需要 Python 3.9 及以上的标准库、SSL、IDNA 和 WireGuard 工具。 |
+| OpenWrt | 使用源码包及 UCI/procd，需要 `uci`、`ifup`、`ifdown`、`/etc/rc.common`。安装器适配 opkg 和 apk，并检查 Python 拆分包。 |
+| 其他 glibc 架构 | 当前公共安装入口没有对应的预编译程序。不要强行使用 x64 资产。 |
 
-下载仅解析已知文件名与 manifest 资产，目录不会直接公开。不存在的版本、文件以及越界或符号链接路径会报错，不会转向其它站点。`/api/agent/releases` 的 manifest 管理接口仍需登录，原 Agent 自升级下载接口保持兼容；UDP2RAW Agent API 仍需节点凭据。
+下载下方脚本前先准备 `curl` 和 CA 证书。离线传入经核验的脚本时，安装器可以先从系统软件源安装依赖。下载资源还需 `sha256sum`。缺少 curl 时可用支持 `--max-redirect=0` 的 wget，常见精简版 wget 不支持此选项。OpenWrt 若缺少 curl，可先按系统版本使用 `opkg update && opkg install ca-bundle curl` 或 `apk update && apk add ca-bundle curl`。
 
-## 安装、升级与卸载
+## 首次安装
 
-将以下示例中的 `http://controller:8000` 替换为自己的主控地址，节点 ID 和令牌从面板获取：
+在主控新建节点，复制对应平台的命令和单独显示的令牌。下面的命令仅作示例，替换主控地址和节点 ID。运行后，安装器会从当前终端读取令牌，不回显输入。令牌不会出现在这条命令或 shell 历史中。精简系统缺少 `stty` 或会话没有控制终端时，请使用下方令牌文件方式。
 
 ```bash
-curl -fsSL http://controller:8000/sh/link42-agent.sh | sudo env \
-  LINK42_SERVER_URL=http://controller:8000 \
-  LINK42_NODE_ID=1 LINK42_AGENT_TOKEN=token sh
+controller='https://panel.example.com:8443'
+curl -qfsSL --max-redirs 0 --globoff --proto '=https' "$controller/sh/link42-agent.sh" |
+  sudo env LINK42_SERVER_URL="$controller" LINK42_NODE_ID=42 LINK42_AGENT_TOKEN_PROMPT=1 sh
 ```
 
-OpenWrt 以 root 执行，将 `sudo env` 改为 `env`。主控地址同时用于连接 API 和下载资源。
+OpenWrt 请以 root 身份执行，去掉 `sudo`。如果使用兼容的 HTTP 环境，需要同步修改协议限制。收到脚本后，可在受限目录保存并核对脚本，再通过 `sh /path/to/link42-agent.sh` 运行。
 
-旧节点覆盖安装会从已有 `agent.env` 恢复主控地址和凭据，命令行显式提供的值优先。指定版本示例：
+无人值守部署使用预先通过受信渠道交付的令牌文件。文件需由 root 所有，权限为 `0400` 或 `0600`，只能有一个硬链接，路径中不得包含符号链接。内容为一行令牌，可以有一个结尾换行。文件由调用方保管，安装器不会删除它。
 
 ```bash
-curl -fsSL http://controller:8000/sh/link42-agent.sh | sudo env \
-  LINK42_SERVER_URL=http://controller:8000 LINK42_AGENT_VERSION=0.6.23 sh
+sudo env LINK42_SERVER_URL="$controller" LINK42_NODE_ID=42 \
+  LINK42_AGENT_TOKEN_FILE=/root/link42-token sh /path/to/link42-agent.sh
 ```
 
-该版本必须存在于主控 manifest。摘要校验失败会终止安装；资源不存在时应检查主控镜像或挂载的发布目录。
+兼容已有的 `LINK42_AGENT_TOKEN` 环境变量入口。三种显式输入方式只能选一种。避免将真实令牌直接拼进 `sudo env` 参数、脚本日志或工单。若令牌已意外暴露，请在主控轮换并重新覆盖安装。服务启动仍需读取令牌，默认保存在权限为 `0600` 的 `/etc/link42/agent.env`。
 
-卸载无需给脚本传入主控地址或节点凭据：
+## 覆盖升级与回退
+
+优先在主控查看节点的 [升级计划和回执](agent-versioning-and-upgrade.md)。需要人工覆盖时，安装器可以从已有服务和环境文件恢复主控地址、节点 ID、令牌、目录及轮询参数。显式传入的值优先，使用自定义服务名时请一并传入 `LINK42_AGENT_SERVICE_NAME`。不要同时发起主控自升级和人工覆盖。
 
 ```bash
-curl -fsSL http://controller:8000/sh/link42-agent.sh | sudo sh -s -- uninstall
+curl -qfsSL --max-redirs 0 --globoff --proto '=https' "$controller/sh/link42-agent.sh" |
+  sudo env LINK42_SERVER_URL="$controller" LINK42_AGENT_VERSION=0.7.0 sh
 ```
 
-卸载默认清理 Link42 管理的中间层；需保留时传入 `LINK42_KEEP_MIDDLEWARE=1`。也可执行已保存的本地脚本卸载，无需下载资源。
+指定版本必须存在于主控发布清单中。省略 `LINK42_AGENT_VERSION` 默认使用 latest。准备升级前另行备份 `agent.env`、服务定义、现有程序或源码、WireGuard 和 GRE 配置。私密文件的备份应保持相同的访问限制。
 
-UDP2RAW 独立安装：
+- 默认安装目录为 `/opt/link42-agent`，程序为 `/usr/local/bin/link42-agent`，服务名为 `link42-agent`。可用 `LINK42_INSTALL_DIR`、`LINK42_AGENT_BIN`、`LINK42_ENV_DIR` 和 `LINK42_AGENT_SERVICE_NAME` 指定独立位置。服务名以 ASCII 字母或数字开头，余下字符只接受字母、数字、点、下划线和连字符，总长不超过 64。
+- 安装器先校验下载大小、摘要和版本，再停止旧服务。安装失败会尝试恢复源码、程序、服务、环境文件以及原启用和运行状态。系统包管理器的改动不会被回滚。
+- 遇到断电、强制终止或回滚失败，先确认当前没有安装进程，保留安装目录下的 `.rollback.*`、`.src.bak` 和 `.link42-install.lock`。从备份核对并恢复原来的 `bin`、`env`、`loader`、`unit` 和 `src`，重新加载服务定义并核对旧版本。确认恢复成功后再清理残留锁和备份。不要直接删除整个安装目录。
+- 随仓库提供的 `deploy/systemd/link42-agent.service` 使用默认程序和环境文件路径。旧版手写服务若使用 `/opt/link42/.venv/bin/python`，应先迁移到已安装的可执行文件，或保留自己的 `ExecStart` 并将凭据迁至受限环境文件。
+
+## 检查安装
+
+先核对 `/usr/local/bin/link42-agent --version`，再根据平台检查 `systemctl is-active link42-agent.service`、`rc-service link42-agent status` 或 `/etc/init.d/link42-agent status`。最后在主控核对节点的版本、心跳时间和真实连接状态。安装时的服务检查无法判断主控认证是否成功。更多说明见 [节点运行与故障处理](agent-runtime.md)。
+
+## 卸载
 
 ```bash
-curl -fsSL http://controller:8000/sh/udp2raw.sh | sudo env \
-  LINK42_SERVER_URL=http://controller:8000 sh -s -- install
+curl -qfsSL --max-redirs 0 --globoff --proto '=https' "$controller/sh/link42-agent.sh" |
+  sudo sh -s -- uninstall
 ```
 
-生成的 `udp2raw-menu` 保存安装时的主控地址，后续进入菜单或更新均使用该地址。更换主控后，重新执行安装命令更新菜单入口。
+可使用保存的脚本离线执行 `sudo sh /path/to/link42-agent.sh uninstall`。卸载不需要传入令牌。若服务使用自定义名称，应传入相同的 `LINK42_AGENT_SERVICE_NAME`。没有可识别的环境文件时会保留未核实的安装内容。
 
-## 从旧配置迁移
+卸载默认清理 Link42 管理的中间层，保留 WireGuard、GRE 配置及安装目录内的其他文件。mimic 只移除标记的受管段落，保留用户过滤器。需要保留全部中间层时使用 `sudo env LINK42_KEEP_MIDDLEWARE=1 sh /path/to/link42-agent.sh uninstall`。节点本地卸载与主控里的节点退役分开执行。
 
-- 旧主控配置 `LINK42_AGENT_INSTALL_SCRIPT_URL`、`LINK42_AGENT_RES_BASE_URL` 仍可被读取，但不再用于生成下载地址，可删除。
-- 安装脚本不再使用 `LINK42_RES_BASE_URL`；UDP2RAW 不再使用 `UDP2RAW_BASE_URL`、`UDP2RAW_BIN_DIR_URL` 或 `UDP2RAW_SCRIPT_URL`。
-- 重新从面板复制命令，或从自己的主控重新下载脚本；之前保存的旧脚本和旧菜单无法被主控远程替换。
-- 不需要数据库迁移或轮换现有节点凭据。已运行的 Agent 无需仅为本次 URL 迁移重新安装。
-
-## 验证
+## 独立 UDP2RAW
 
 ```bash
-python3 scripts/controller/verify-downloads.py http://controller:8000 0.6.23
+curl -qfsSL --max-redirs 0 --globoff --proto '=https' "$controller/sh/udp2raw.sh" |
+  sudo env LINK42_SERVER_URL="$controller" sh -s -- install
 ```
 
-第二个参数替换为镜像中实际的 Agent latest 版本。检查会下载脚本、latest/固定版本资源和摘要，以及 UDP2RAW 二进制，不会在本机安装服务。
+安装后使用 `udp2raw-menu`。该命令保留安装时的主控地址，每次运行都会重新下载菜单脚本。改用其他主控时需重新安装菜单。规则保存在 `/etc/udp2raw/server` 和 `/etc/udp2raw/client`，权限为 `0600`。高级参数支持单引号、双引号和反斜线转义。变量、命令替换及通配符按字面量处理。请将旧配置中的动态表达式改成实际值。
+
+独立安装与 Agent 默认共用 `/usr/local/bin/udp2raw`。安装器在检测到独立配置或菜单时会保留该程序。UDP2RAW 程序的 `-k` 参数仍可能被有权查看进程信息的用户看到。请限制节点本地访问和日志导出。
+
+## 主控公开资源与旧配置
+
+| 无需 Web 登录的路径 | 内容 |
+| --- | --- |
+| `/sh/link42-agent.sh`、`/sh/udp2raw.sh` | 两个安装入口 |
+| `/res/link42/link42-agent-linux-x64`、`/res/link42/link42-agent-source.tar.gz` | latest 对应的二进制和源码包 |
+| `/res/link42/<version>/<filename>` | 指定版本资产 |
+| `/sh/udp2raw_bin/<filename>` | 白名单中的 UDP2RAW 二进制 |
+
+以上二进制和源码包路径均可追加 `.sha256` 获取摘要。管理接口 `/api/agent/releases` 需要登录，UDP2RAW 的 Agent API 仍要求节点凭据。验证发布目录可执行 `python3 scripts/controller/verify-downloads.py "$controller" 0.7.0`，版本替换为清单里的实际 latest。
+
+自 0.6.27 起，旧的 `LINK42_AGENT_INSTALL_SCRIPT_URL`、`LINK42_AGENT_RES_BASE_URL`、`LINK42_RES_BASE_URL`、`UDP2RAW_BASE_URL`、`UDP2RAW_BIN_DIR_URL` 与 `UDP2RAW_SCRIPT_URL` 不再决定下载地址。改用自己主控提供的最新脚本即可，无需为本次安装器迁移改动数据库。

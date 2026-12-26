@@ -146,10 +146,18 @@ def test_menu_rejects_invalid_host_and_modes(tmp_path, field):
     assert not marker.exists()
 
 
+def add_source_version(archive, version="0.2.0"):
+    data = f'AGENT_VERSION = "{version}"\n'.encode()
+    info = tarfile.TarInfo("packages/link42_common/version.py")
+    info.size = len(data)
+    archive.addfile(info, io.BytesIO(data))
+
+
 def make_release(tmp_path, source):
     payload = tmp_path / "release"
     if source:
         with tarfile.open(payload, "w:gz") as archive:
+            add_source_version(archive)
             archive.addfile(tarfile.TarInfo("apps/agent/link42_agent/__init__.py"), io.BytesIO(b""))
             data = b"print('0.2.0')\n"
             info = tarfile.TarInfo("apps/agent/link42_agent/main.py")
@@ -177,6 +185,7 @@ case "$1" in
   is-active)
     if [ -e "$STARTED" ]; then [ "$FAILURE" != health ]; else [ "$EXISTING" = 1 ]; fi ;;
   is-enabled) [ "$EXISTING" = 1 ] ;;
+  start) rm -f "$STARTED" ;;
   enable)
     if [ "${2:-}" = --now ]; then touch "$STARTED"; [ "$FAILURE" != start ]; fi ;;
 esac
@@ -189,13 +198,17 @@ esac
     env_file = tmp_path / "env/agent.env"
     env_file.parent.mkdir()
     source_dir = tmp_path / "install/src"
+    old_unit = "[Unit]\nDescription=Link42 Agent\n# old service\n"
     if existing:
         target.write_text("#!/bin/sh\necho 0.1.0\n")
         target.chmod(0o700)
-        unit.write_text("old service\n")
+        unit.write_text(old_unit)
         env_file.write_text("LINK42_AGENT_TOKEN='old-token'\n")
         if source:
-            source_dir.mkdir(parents=True)
+            (source_dir / "apps/agent/link42_agent").mkdir(parents=True)
+            (source_dir / "apps/agent/link42_agent/main.py").write_text("print('0.1.0')\n")
+            (source_dir / "packages/link42_common").mkdir(parents=True)
+            (source_dir / "packages/link42_common/version.py").write_text("AGENT_VERSION='0.1.0'\n")
             (source_dir / "old.py").write_text("old source")
     result = run('sh "$TEST_SCRIPT" install', tmp_path,
                  PATH=f"{commands}:{os.environ['PATH']}", TEST_SCRIPT=script, TEST_UNIT=unit,
@@ -203,14 +216,20 @@ esac
                  CALLS=tmp_path / "calls", STARTED=tmp_path / "started", FAILURE=failure,
                  EXISTING="1" if existing else "0", TMPDIR=tmp_path)
     assert result.returncode == (0 if failure == "none" else 1), (result.stdout, result.stderr)
+    assert "test-token" not in result.stdout + result.stderr
+    assert "old-token" not in result.stdout + result.stderr
     if failure == "none":
         assert "version: 0.2.0" in result.stdout
         assert "test-token" in env_file.read_text()
+        assert env_file.stat().st_mode & 0o777 == 0o600
+        assert (env_file.parent / "load-env.sh").stat().st_mode & 0o777 == 0o600
         assert "ExecStart=" in unit.read_text()
+        assert "LINK42_AGENT_TOKEN" not in unit.read_text()
+        assert "LINK42_AGENT_SERVICE_NAME='link42-agent'" in env_file.read_text()
     elif existing:
         assert target.read_text() == "#!/bin/sh\necho 0.1.0\n"
         assert env_file.read_text() == "LINK42_AGENT_TOKEN='old-token'\n"
-        assert unit.read_text() == "old service\n"
+        assert unit.read_text() == old_unit
         assert "start link42-agent.service" in (tmp_path / "calls").read_text()
         if source:
             assert (source_dir / "old.py").read_text() == "old source"
@@ -218,6 +237,9 @@ esac
         assert not target.exists() and not env_file.exists() and not unit.exists()
         assert not source_dir.exists()
     assert not list(tmp_path.glob("install/.rollback.*"))
+    assert not list(tmp_path.glob("install/.src.new.*"))
+    assert not list(tmp_path.glob("**/.link42-write.*"))
+    assert not (tmp_path / "install/.link42-install.lock").exists()
     assert not (tmp_path / "install/.src.new").exists()
     assert not list(tmp_path.glob("link42-agent.*"))
 
@@ -231,15 +253,41 @@ def test_invalid_node_id_is_rejected_before_install(tmp_path, node_id):
     assert "positive integer" in result.stderr
 
 
-@pytest.mark.parametrize("damage", ["unsafe-archive", "broken-module"])
+@pytest.mark.parametrize("damage", [
+    "unsafe-archive", "broken-module", "missing-version", "symbolic-link", "hard-link", "duplicate",
+    "oversize", "directory-with-content", "absolute-path", "deep-path", "mismatched-version",
+])
 def test_failed_source_preflight_cleans_staging_without_touching_old_agent(tmp_path, damage):
     payload, checksum = make_release(tmp_path, True)
     with tarfile.open(payload, "w:gz") as archive:
+        if damage != "missing-version":
+            add_source_version(archive, "0.3.0" if damage == "mismatched-version" else "0.2.0")
         archive.addfile(tarfile.TarInfo("apps/agent/link42_agent/__init__.py"), io.BytesIO(b""))
-        data = b"raise SystemExit(1)\n"
+        data = b"raise SystemExit(1)\n" if damage == "broken-module" else b"print('0.2.0')\n"
         info = tarfile.TarInfo("../outside" if damage == "unsafe-archive" else "apps/agent/link42_agent/main.py")
         info.size = len(data)
         archive.addfile(info, io.BytesIO(data))
+        if damage in {"symbolic-link", "hard-link"}:
+            link = tarfile.TarInfo("apps/suspicious")
+            link.type = tarfile.SYMTYPE if damage == "symbolic-link" else tarfile.LNKTYPE
+            link.linkname = "../outside"
+            archive.addfile(link)
+        elif damage == "duplicate":
+            archive.addfile(tarfile.TarInfo("apps/./agent/link42_agent/__init__.py"))
+        elif damage == "oversize":
+            oversized = tarfile.TarInfo("apps/oversized")
+            # The PAX size is honored before reading the member body.
+            oversized.pax_headers = {"size": str(64 * 1024 * 1024 + 1)}
+            archive.addfile(oversized)
+        elif damage == "directory-with-content":
+            directory = tarfile.TarInfo("apps/nested/")
+            directory.type = tarfile.DIRTYPE
+            directory.size = 1
+            archive.addfile(directory, io.BytesIO(b"x"))
+        elif damage == "absolute-path":
+            archive.addfile(tarfile.TarInfo(str(tmp_path / "outside")))
+        elif damage == "deep-path":
+            archive.addfile(tarfile.TarInfo("a/" * 33 + "outside"))
     checksum.write_text(hashlib.sha256(payload.read_bytes()).hexdigest() + "  release\n")
     commands = tmp_path / "commands"
     fake_command(commands, "curl", CURL_STUB)
@@ -252,10 +300,16 @@ AGENT_FILE=link42-agent-source.tar.gz
 configure_download_urls
 download_agent
 '''
-    result = run(code, tmp_path, PATH=f"{commands}:{os.environ['PATH']}", PAYLOAD=payload, CHECKSUM=checksum, TMPDIR=tmp_path)
+    result = run(code, tmp_path, PATH=f"{commands}:{os.environ['PATH']}", PAYLOAD=payload,
+                 CHECKSUM=checksum, TMPDIR=tmp_path, LINK42_AGENT_VERSION="0.2.0")
     assert result.returncode != 0
+    if damage == "broken-module":
+        assert "version check" in result.stderr
+    else:
+        assert "unsafe agent source archive" in result.stderr
     assert target.read_text() == "old program"
     assert not (tmp_path / "install/.src.new").exists()
+    assert not list(tmp_path.glob("install/.src.new.*"))
     assert not (tmp_path / "outside").exists()
     assert not list(tmp_path.glob("link42-agent.*"))
 

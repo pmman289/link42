@@ -8,6 +8,7 @@ import logging
 import os
 import re
 import shutil
+import sys
 import subprocess
 import tarfile
 import tempfile
@@ -22,7 +23,7 @@ from .config import AgentConfig, controller_origin
 from .commands import run_bounded_command, subprocess_env
 from .controller_http import open_controller_asset
 from .system import get_service_manager_name
-from .validation import atomic_write_text, ensure_managed_directory, read_existing_bytes
+from .validation import atomic_write_text, ensure_managed_directory, managed_child_path, read_existing_bytes
 
 
 def _default_source_dir() -> Path:
@@ -46,6 +47,7 @@ NEW_BINARY = UPGRADE_DIR / "link42-agent.new"
 NEW_SOURCE_ARCHIVE = UPGRADE_DIR / "link42-agent-source.new.tar.gz"
 UPGRADE_SCRIPT = UPGRADE_DIR / "upgrade.sh"
 STATE_FILE = UPGRADE_DIR / "upgrade-state.json"
+DEFAULT_BINARY_PATH = Path("/usr/local/bin/link42-agent")
 AGENT_SERVICE_NAME = os.getenv("LINK42_AGENT_SERVICE_NAME", "link42-agent")
 # Prevent a malformed controller response (or a corrupted release manifest)
 # from filling the agent's filesystem even when the manifest omits ``size``.
@@ -114,6 +116,23 @@ def _validate_upgrade_paths(source_dir: Path | None) -> None:
     ensure_managed_directory(source_dir.parent)
 
 
+def _local_binary_path(payload: dict[str, Any], *, dry_run: bool) -> Path:
+    """协议 1 的旧安装路径只作兼容标识。实际替换目标只能来自本机安装配置。"""
+
+    if payload.get("install_path") not in (None, str(DEFAULT_BINARY_PATH)):
+        raise ValueError("unsupported agent install path")
+    path = Path(os.environ.get("LINK42_AGENT_BIN", str(DEFAULT_BINARY_PATH)))
+    if (not path.is_absolute() or path.parent == path or ".." in path.parts
+            or any(ord(char) < 32 for char in str(path)) or path.is_relative_to(UPGRADE_DIR)):
+        raise ValueError("invalid local agent binary path")
+    managed_child_path(path.parent, path.name)
+    if not dry_run and not path.is_file():
+        raise RuntimeError("current agent binary is missing or invalid")
+    if getattr(sys, "frozen", False) and not dry_run and not os.path.samefile(sys.executable, path):
+        raise RuntimeError("configured agent binary does not match the running executable")
+    return path
+
+
 def self_upgrade(payload: dict[str, Any], config: AgentConfig, dry_run: bool = False) -> dict[str, Any]:
     """按当前服务后端暂存二进制或源码包，并安排后台原子升级。"""
 
@@ -135,7 +154,6 @@ def self_upgrade(payload: dict[str, Any], config: AgentConfig, dry_run: bool = F
     if payload.get("binary_args", ["--version"]) != ["--version"]:
         raise ValueError("only the fixed --version check is supported")
     upgrade_mode = str(payload.get("upgrade_mode") or "binary")
-    install_path = Path(str(payload.get("install_path") or "/usr/local/bin/link42-agent"))
     source_dir = OPENWRT_SOURCE_DIR
     service_name = AGENT_SERVICE_NAME
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", service_name):
@@ -144,8 +162,8 @@ def self_upgrade(payload: dict[str, Any], config: AgentConfig, dry_run: bool = F
         raise ValueError("systemd agent upgrade requires binary asset")
     if service_manager == "openwrt-uci" and upgrade_mode != "source":
         raise ValueError("OpenWrt agent upgrade requires source asset")
-    if upgrade_mode == "binary" and install_path != Path("/usr/local/bin/link42-agent"):
-        raise ValueError("unsupported agent install path")
+    if upgrade_mode == "binary":
+        install_path = _local_binary_path(payload, dry_run=dry_run)
     if dry_run:
         return {
             "status": "staged",
@@ -345,8 +363,8 @@ STATE_DIR={shell_quote(str(UPGRADE_DIR))}
 NEW_BIN={shell_quote(str(NEW_BINARY))}
 BACKUP_BIN={shell_quote(str(backup_path))}
 STATE_FILE={shell_quote(str(STATE_FILE))}
-TEMP_BIN="$INSTALL_PATH.upgrade.$$"
-BACKUP_TMP="$BACKUP_BIN.$$"
+TEMP_BIN=""
+BACKUP_TMP=""
 SERVICE_STOPPED=0
 REPLACED=0
 
@@ -362,7 +380,8 @@ rollback() {{
       exit 1
     fi
   fi
-  rm -f "$TEMP_BIN" "$BACKUP_TMP"
+  if [ -n "$TEMP_BIN" ]; then rm -f "$TEMP_BIN"; fi
+  if [ -n "$BACKUP_TMP" ]; then rm -f "$BACKUP_TMP"; fi
   if [ "$SERVICE_STOPPED" = 1 ]; then
     if ! systemctl start "$SERVICE_NAME"; then
       write_state failed 'service rollback failed' || true
@@ -374,15 +393,20 @@ rollback() {{
 }}
 trap rollback 0 HUP INT TERM
 
-# Complete fallible preparation before stopping the running agent.
+# Recheck the target when the detached installer takes over.
+[ -f "$INSTALL_PATH" ] && [ ! -L "$INSTALL_PATH" ] || exit 1
+[ -f "$NEW_BIN" ] && [ ! -L "$NEW_BIN" ] || exit 1
+[ ! -L "$BACKUP_BIN" ] && [ ! -d "$BACKUP_BIN" ] || exit 1
+TEMP_BIN=$(mktemp "$INSTALL_PATH.upgrade.XXXXXX")
+BACKUP_TMP=$(mktemp "$BACKUP_BIN.XXXXXX")
 install -m 0755 "$INSTALL_PATH" "$BACKUP_TMP"
 mv -f "$BACKUP_TMP" "$BACKUP_BIN"
 install -m 0755 "$NEW_BIN" "$TEMP_BIN"
 write_state restarting
 SERVICE_STOPPED=1
 systemctl stop "$SERVICE_NAME"
-mv -f "$TEMP_BIN" "$INSTALL_PATH"
 REPLACED=1
+mv -f "$TEMP_BIN" "$INSTALL_PATH"
 
 if systemctl start "$SERVICE_NAME"; then
   sleep 5

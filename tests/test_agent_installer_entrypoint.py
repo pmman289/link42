@@ -25,7 +25,10 @@ def installer_environment(tmp_path):
         "curl": "echo unexpected-download >&2; exit 1",
         # Reach dependency installation, but do not install packages, download
         # an Agent, stop a service or write any system service definitions.
-        "apt-get": "echo dependency-stage-reached >&2; exit 37",
+        "apt-get": (
+            'if [ -n "${LINK42_AGENT_TOKEN-}" ]; then echo token-leaked >&2; exit 1; fi\n'
+            "echo dependency-stage-reached >&2; exit 37"
+        ),
     }
     for name, body in commands.items():
         path = fake_bin / name
@@ -67,7 +70,63 @@ def test_full_installer_reaches_dependency_stage(tmp_path, existing_install, arg
     assert "dependency-stage-reached" in result.stderr
     assert "required tools are missing" in result.stderr
     assert "unexpected-download" not in result.stderr
+    assert "token-leaked" not in result.stderr
+    assert credentials["LINK42_AGENT_TOKEN"] not in result.stdout + result.stderr
     assert not Path(env["LINK42_AGENT_BIN"]).exists()
+
+
+@pytest.mark.parametrize("mode", ["single-line", "no-newline", "multiple-lines", "symlink", "readable", "conflict"])
+def test_installer_private_token_file(tmp_path, mode):
+    env = installer_environment(tmp_path)
+    secret = "private-file-secret"
+    token_file = tmp_path / "secret"
+    token_file.write_text(secret + ("" if mode == "no-newline" else "\n") + ("bad" if mode == "multiple-lines" else ""))
+    token_file.chmod(0o644 if mode == "readable" else 0o600)
+    if mode == "symlink":
+        alias = tmp_path / "token-link"
+        alias.symlink_to(token_file)
+        token_file = alias
+    env.update({
+        "LINK42_SERVER_URL": "https://[2001:db8::42]:8443/",
+        "LINK42_NODE_ID": "9223372036854775807",
+        "LINK42_AGENT_TOKEN_FILE": str(token_file),
+    })
+    if mode == "conflict":
+        env["LINK42_AGENT_TOKEN"] = "other-token"
+    result = subprocess.run(["sh", str(SCRIPT)], env=env, capture_output=True, text=True, timeout=5)
+    assert result.returncode == 1
+    assert ("dependency-stage-reached" in result.stderr) == (mode in {"single-line", "no-newline"})
+    assert "token-leaked" not in result.stderr
+    assert secret not in result.stdout + result.stderr
+    assert "other-token" not in result.stdout + result.stderr
+
+
+@pytest.mark.parametrize(("key", "value"), [
+    ("LINK42_NODE_ID", "9223372036854775808"),
+    ("LINK42_AGENT_TOKEN", "two words"),
+    ("LINK42_AGENT_TOKEN", "a" * 1025),
+    ("LINK42_SERVER_URL", "https://[2001:::1]/"),
+    ("LINK42_SERVER_URL", "https://[2001::1::2]/"),
+    ("LINK42_SERVER_URL", "https://[2001:zz::1]/"),
+    ("LINK42_SERVER_URL", "https://{one,two}.example/"),
+    ("LINK42_AGENT_VERSION", "../outside"),
+    ("LINK42_AGENT_SERVICE_NAME", "--version"),
+    ("LINK42_LOG_LEVEL", "INFO\nLINK42_SERVER_URL=http://other"),
+    ("LINK42_POLL_JITTER", "nan"),
+    ("LINK42_POLL_INTERVAL", "3601"),
+    ("LINK42_COMMAND_TIMEOUT", "inf"),
+    ("LINK42_HEARTBEAT_TIMEOUT", "10.01"),
+    ("LINK42_AGENT_DRY_RUN", "yes"),
+])
+def test_invalid_settings_fail_before_packages_and_download(tmp_path, key, value):
+    env = installer_environment(tmp_path)
+    env.update({"LINK42_SERVER_URL": "https://controller.example/", "LINK42_NODE_ID": "3",
+                "LINK42_AGENT_TOKEN": "test-token", key: value})
+    result = subprocess.run(["sh", str(SCRIPT)], env=env, capture_output=True, text=True, timeout=5)
+    assert result.returncode == 1
+    assert "ERROR:" in result.stderr
+    assert "dependency-stage-reached" not in result.stderr
+    assert "unexpected-download" not in result.stderr
 
 
 def test_full_installer_reports_missing_settings_instead_of_silent_exit(tmp_path):
