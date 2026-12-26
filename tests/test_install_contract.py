@@ -152,6 +152,57 @@ def test_installer_rollback_uses_owned_targets_only():
     assert INSTALLER.index("INSTALL_COMMITTED=1") < INSTALLER.index('rm -rf "$backup_source"')
 
 
+def test_owner_checks_precede_packages_backup_and_service_operations():
+    restore = section(INSTALLER, "\nload_env_file() {\n  REGISTERED_KEYS=", "\nregistered() {")
+    assert 'REGISTERED_KEYS="$REGISTERED_KEYS:$env_key:"' in restore
+    assert 'REGISTERED_NODE_ID="$env_value"' in restore
+    assert "duplicate setting in agent.env" in restore
+    ownership = section(INSTALLER, "\ncheck_existing_installation() (", "\ncheck_file_layout() (")
+    for key, path in {
+        "LINK42_AGENT_BIN": "BIN_PATH", "LINK42_INSTALL_DIR": "INSTALL_DIR", "LINK42_ENV_DIR": "ENV_DIR",
+        "LINK42_UDP2RAW_BIN": "UDP2RAW_BIN", "LINK42_MIMIC_SYSTEM_CONFIG_DIR": "MIMIC_SYSTEM_CONFIG_DIR",
+        "LINK42_UDP2RAW_CONFIG_DIR": "UDP2RAW_CONFIG_DIR", "LINK42_MIMIC_CONFIG_DIR": "MIMIC_CONFIG_DIR",
+    }.items():
+        assert f'check_registered_path {key} "${{{key}-}}" "${path}"' in ownership
+    assert 'registered "$1" || return 0' in INSTALLER
+    assert 'recorded_path="$(normalize_install_path "$2")"' in INSTALLER
+    assert '[ "$recorded_path" = "$3" ]' in INSTALLER
+    for target in ("$BIN_PATH", "$ENV_FILE", "$ENV_DIR/load-env.sh", "$SERVICE_UNIT_PATH"):
+        assert f'check_managed_file "{target}"' in ownership
+    assert '[ -e "$BIN_PATH" ]' in ownership
+    assert 'case "$REGISTERED_NODE_ID" in' in ownership
+    assert 'verify_agent_unit' in ownership
+    unit = section(INSTALLER, "\nverify_agent_unit() (", "\ncheck_existing_installation() (")
+    for directive in ("EnvironmentFile", "ExecStart", "description", "command", "AGENT_ENV_FILE", "USE_PROCD"):
+        assert "unit_setting " + directive in unit
+    assert 'load_env_file $env_path' in unit  # 0.6.34 OpenRC
+    assert 'procd_set_param command $(shell_quote "$BIN_PATH")' in unit
+    assert '"$BIN_PATH" --version' not in unit
+    main = section(INSTALLER, '\nARCH="$(uname -m)"', '\ndependency_install_failed() {')
+    assert "select_service_unit\ncheck_file_layout\ncheck_existing_installation" in main
+    transaction = section(INSTALLER, "\nbegin_install_transaction() {", "\nrollback_install() {")
+    assert transaction.index("check_existing_installation") < transaction.index('ROLLBACK_DIR="$(mktemp') < transaction.index("systemctl is-active")
+    uninstall = section(INSTALLER, "\nuninstall_agent() {", '\ncase "$ACTION" in')
+    order = ["check_existing_installation", "acquire_install_lock", "check_udp2raw_ownership",
+             "uninstall_mimic_systemd check", "uninstall_systemd_service", "uninstall_middleware", 'rm -f "$BIN_PATH"']
+    assert [uninstall.index(step) for step in order] == sorted(uninstall.index(step) for step in order)
+
+
+def test_uninstall_checks_the_registered_middleware_before_deleting_shared_files():
+    checks = section(INSTALLER, "\ncheck_udp2raw_ownership() {", "\nuninstall_udp2raw_systemd() {")
+    assert 'config_dir=$(shell_quote "$UDP2RAW_CONFIG_DIR")' in checks
+    assert 'bin=$quoted_binary' in checks and 'exec $quoted_binary' in checks
+    assert 'ExecStart=$UDP2RAW_LIBEXEC $mode %i' in checks
+    assert 'CONFIG=$(shell_quote "$UDP2RAW_CONFIG_DIR/$mode")' in checks
+    assert 'UDP2RAW_BIN=$quoted_binary' in checks
+    assert 'grep -Fxq "# instance ${snippet_name%.*}" "$snippet"' in INSTALLER
+    cleanup = section(INSTALLER, "\nuninstall_middleware() {", "\nuninstall_agent() {")
+    assert cleanup.index('if [ "$UDP2RAW_BIN_OWNED" != 1 ]') < cleanup.index('rm -f "$UDP2RAW_BIN"')
+    for line in INSTALLER.splitlines():
+        if 'disable --now "$unit"' in line or '"$script" stop' in line:
+            assert "|| true" not in line
+
+
 @pytest.mark.parametrize("script", [INSTALLER, UDP2RAW], ids=["agent", "udp2raw"])
 def test_downloaders_limit_transfer_and_disallow_redirects(script):
     assert "umask 077" in script
@@ -176,3 +227,59 @@ def test_udp2raw_private_rule_format_is_data_on_both_backends():
     index = section(UDP2RAW, "\nwrite_rule_index() {", "\nselect_rule() {")
     assert 'print mode "\\t" key "\\t" $0' not in index
     assert "stty -echo" in UDP2RAW
+
+
+def test_standalone_udp2raw_assets_match_the_downloadable_installer():
+    assets = ROOT / "udp2raw_sh/systemd"
+    for name, target, permissions in (
+        ("udp2raw-systemd", "$LIBEXEC_DIR", "0755"),
+        ("udp2raw-server@.service", "$SYSTEMD_DIR", "0644"),
+        ("udp2raw-client@.service", "$SYSTEMD_DIR", "0644"),
+    ):
+        start = f'''write_asset "{target}/{name}" {permissions} <<'EOF'\n'''
+        embedded = section(UDP2RAW, start, "\nEOF\n") + "\n"
+        assert (assets / name).read_text(encoding="utf-8") == embedded
+        assert "eval " not in embedded
+
+
+def test_new_menu_requires_a_safe_launcher_before_rule_changes():
+    for component in ("wrapper", "rc.common"):
+        assert UDP2RAW.count(f"# Link42 standalone UDP2RAW {component} v2") == 2
+    check = section(UDP2RAW, "\nensure_installed_for_menu() {", "\nmode_file() {")
+    assert check.index("check_service_assets") < check.index("managed_service_installed") < check.index("init_configs")
+    assert "exit 0" in check.split("n|N)", 1)[1].split(";;", 1)[0]
+    install = section(UDP2RAW, "\ninstall_all() {", "\nprint_next_steps() {")
+    assert install.index("check_service_assets") < install.index("install_udp2raw_bin")
+
+
+def test_classic_openwrt_init_exposes_rc_common_actions_and_propagates_stop_failures():
+    init = section(UDP2RAW, '''write_asset "$OPENWRT_INIT" 0755 <<'EOF'\n''', "\nEOF\n")
+    assert init.startswith("#!/bin/sh /etc/rc.common\n")
+    assert "USE_PROCD=" not in init
+    assert "start() { all_instances start_one server client; }" in init
+    assert "stop() { all_instances stop_one client server; }" in init
+    assert '"$operation" "$mode" "$name" || failed=1' in init
+    assert 'return "$failed"' in init
+    assert "restart() { stop && start; }" in init
+    assert 'stop_one "$1" "$2" && start_one "$1" "$2"' in init
+    assert 'readlink "/proc/$running_pid/exe"' in init
+    assert 'while kill -0 "$running_pid"' in init
+
+
+def test_udp2raw_logs_never_print_legacy_messages_or_credential_fields():
+    for side, end in [("server", "build_client_args"), ("client", "add_or_edit_rule")]:
+        wizard = section(UDP2RAW, f"\nbuild_{side}_args() {{", f"\n{end}() {{")
+        assert "--log-level 3" in wizard
+    wrapper = (ROOT / "udp2raw_sh/systemd/udp2raw-systemd").read_text(encoding="utf-8")
+    assert 'set -- --log-level 3 "$@"' in wrapper
+    assert "-k) expect=key" in wrapper
+    assert "4|5|6) option=3" in wrapper
+    assert "--log-level=[4-6]) has_level=1; option=--log-level=3" in wrapper
+    logs = section(UDP2RAW, "\n        logs)", "\nedit_raw_file() {")
+    assert logs.count("| log_summary") == 2
+    assert "logread 2>/dev/null" in logs
+    assert 'journalctl -u "$unit" -n 80 --no-pager -o cat 2>/dev/null' in logs
+    summary = section(UDP2RAW, "\nlog_summary() {", "\nservice_action_for() {")
+    outputs = [line.strip() for line in summary.splitlines() if "print" in line]
+    assert len(outputs) == 2
+    assert all(line.startswith('printf "') and "$" not in line and "line" not in line for line in outputs)

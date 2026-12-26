@@ -133,7 +133,96 @@ def test_menu_password_shell_syntax_stays_literal(tmp_path, side):
     result = run(code, tmp_path, input="\n".join(inputs) + "\n")
     assert result.returncode == 0, result.stderr
     assert password in result.stdout.splitlines()
+    args = result.stdout.splitlines()
+    assert args[args.index("--log-level") + 1] == "3"
     assert not marker.exists()
+
+
+@pytest.mark.parametrize(("options", "expected"), [
+    ("", ["--log-level", "3"]),
+    ("--log-level 0", ["--log-level", "0"]),
+    ("--log-level 6", ["--log-level", "3"]),
+    ("--log-level=2", ["--log-level=2"]),
+    ("--log-level=4", ["--log-level=3"]),
+])
+@pytest.mark.parametrize("secret", ["--log-level", "--log-level=6", "-k", "", "a' $HOME * 中文"])
+def test_standalone_launcher_limits_legacy_logs_without_changing_passwords(tmp_path, options, expected, secret):
+    import shlex
+
+    wrapper = (ROOT / "udp2raw_sh/systemd/udp2raw-systemd").read_text()
+    wrapper = wrapper.replace("/etc/udp2raw", str(tmp_path))
+    wrapper = wrapper.replace('exec /usr/local/bin/udp2raw "$@"', 'printf "%s\\n" "$@"')
+    assert "exec /usr/local/bin/udp2raw" not in wrapper
+    config = tmp_path / "client"
+    original = f"01 -c -k ignored\n1= -c -k {shlex.quote(secret)} {options}\n"
+    config.write_text(original)
+    result = run("set -- client 1\n" + wrapper, tmp_path)
+    assert result.returncode == 0, result.stderr
+    base = ["-c", "-k", secret]
+    assert result.stdout.splitlines() == (base + expected if options else expected + base)
+    assert config.read_text() == original
+
+
+@pytest.mark.parametrize("backend", ["openwrt", "systemd"])
+def test_menu_log_summary_does_not_forward_historical_password_or_stderr(tmp_path, backend):
+    commands = tmp_path / "commands"
+    fake_command(commands, "logread" if backend == "openwrt" else "journalctl", '''
+printf '%s\\n' "udp2raw [INFO] args: -c -k 'secret words'" "udp2raw [WARN] --key=leaked" \
+    "udp2raw error password=hidden" "udp2raw started" "udp2raw connected"
+printf 'udp2raw sensitive stderr\\n' >&2
+''')
+    result = run(UDP + '\nservice_backend() { echo "$TEST_BACKEND"; }\nservice_action_for client demo logs',
+                 tmp_path, TEST_BACKEND=backend, PATH=f"{commands}:{os.environ['PATH']}")
+    assert result.returncode == 0, result.stderr
+    assert "最近 5 条记录" in result.stdout
+    assert "启动 1，停止 0，连接 1，警告 1，错误 1，其他 1" in result.stdout
+    for literal in ("secret", "words", "leaked", "hidden", "sensitive", "password", "stderr", "-k"):
+        assert literal not in result.stdout + result.stderr
+
+
+@pytest.mark.parametrize(("action", "failure", "expected"), [
+    ("start", "", ["start server a", "start server b", "start client c"]),
+    ("stop", "", ["stop client c", "stop server a", "stop server b"]),
+    ("restart", "c", ["stop client c", "stop server a", "stop server b"]),
+    ("restart_instance server b", "b", ["stop server b"]),
+    ("restart_instance server b", "", ["stop server b", "start server b"]),
+])
+def test_classic_openwrt_callbacks_never_restart_after_a_failed_stop(tmp_path, action, failure, expected):
+    init = UDP.split('''write_asset "$OPENWRT_INIT" 0755 <<'EOF'\n''', 1)[1].split("\nEOF\n", 1)[0]
+    # rc.common sources this file. Invoke only the public callbacks with
+    # inert replacements for process and configuration handling.
+    callbacks = '''
+each_rule() { if [ "$1" = server ]; then echo "a b"; else echo c; fi; }
+start_one() { echo "start $1 $2"; }
+stop_one() { echo "stop $1 $2"; [ "$2" != "$FAILURE" ]; }
+'''
+    result = run(init + callbacks + action, tmp_path, FAILURE=failure)
+    assert result.returncode == (1 if failure else 0), result.stderr
+    assert result.stdout.splitlines() == expected
+
+
+@pytest.mark.parametrize("backend", ["openwrt", "systemd"])
+def test_menu_declining_an_upgrade_never_uses_the_old_launcher(tmp_path, backend):
+    binary = fake_command(tmp_path, "udp2raw", 'exit 80')
+    wrapper = fake_command(tmp_path, "udp2raw-systemd", 'config="/etc/udp2raw/$mode"\nexit 81')
+    init = fake_command(tmp_path, "udp2raw-init", 'CONFIG_DIR="/etc/udp2raw"\nexit 82')
+    for mode in ("server", "client"):
+        (tmp_path / f"udp2raw-{mode}@.service").write_text(f"ExecStart={wrapper} {mode} %i\n")
+    code = UDP + '''
+service_backend() { echo "$TEST_BACKEND"; }
+INSTALL_BIN="$TEST_BIN"
+LIBEXEC_DIR="$TEST_DIR"
+SYSTEMD_DIR="$TEST_DIR"
+OPENWRT_INIT="$TEST_INIT"
+CONFIG_DIR="$TEST_DIR/config"
+install_all() { exit 83; }
+ensure_installed_for_menu
+exit 84
+'''
+    result = run(code, tmp_path, input="n\n", TEST_BACKEND=backend, TEST_BIN=binary, TEST_INIT=init, TEST_DIR=tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert "未启动旧版服务" in result.stdout
+    assert not (tmp_path / "config").exists()
 
 
 @pytest.mark.parametrize("field", [1, 4, 5])
@@ -171,8 +260,10 @@ def make_release(tmp_path, source):
 
 
 @pytest.mark.parametrize("source", [False, True])
-@pytest.mark.parametrize("existing", [False, True])
-@pytest.mark.parametrize("failure", ["health", "start", "none"])
+@pytest.mark.parametrize(("existing", "failure"), [
+    (False, "health"), (False, "start"), (False, "none"),
+    (True, "health"), (True, "start"), (True, "none"), (True, "stop"),
+])
 def test_full_systemd_install_rolls_back_or_commits(tmp_path, source, existing, failure):
     payload, checksum = make_release(tmp_path, source)
     commands = tmp_path / "commands"
@@ -185,6 +276,7 @@ case "$1" in
   is-active)
     if [ -e "$STARTED" ]; then [ "$FAILURE" != health ]; else [ "$EXISTING" = 1 ]; fi ;;
   is-enabled) [ "$EXISTING" = 1 ] ;;
+  stop) [ "$FAILURE" != stop ] ;;
   start) rm -f "$STARTED" ;;
   enable)
     if [ "${2:-}" = --now ]; then touch "$STARTED"; [ "$FAILURE" != start ]; fi ;;
@@ -198,9 +290,14 @@ esac
     env_file = tmp_path / "env/agent.env"
     env_file.parent.mkdir()
     source_dir = tmp_path / "install/src"
-    old_unit = "[Unit]\nDescription=Link42 Agent\n# old service\n"
+    old_unit = ("[Unit]\nDescription=Link42 Agent\n# old service\n"
+                f'[Service]\nEnvironmentFile={env_file}\nExecStart="{target}"\n')
+    old_binary = "#!/bin/sh\necho 0.1.0\n"
+    if source:
+        old_binary = (f"#!/bin/sh\nexport PYTHONPATH='{source_dir}/apps/agent:{source_dir}/packages'\n"
+                      'exec python3 -m link42_agent.main "$@"\n')
     if existing:
-        target.write_text("#!/bin/sh\necho 0.1.0\n")
+        target.write_text(old_binary)
         target.chmod(0o700)
         unit.write_text(old_unit)
         env_file.write_text("LINK42_AGENT_TOKEN='old-token'\n")
@@ -227,10 +324,17 @@ esac
         assert "LINK42_AGENT_TOKEN" not in unit.read_text()
         assert "LINK42_AGENT_SERVICE_NAME='link42-agent'" in env_file.read_text()
     elif existing:
-        assert target.read_text() == "#!/bin/sh\necho 0.1.0\n"
+        assert target.read_text() == old_binary
         assert env_file.read_text() == "LINK42_AGENT_TOKEN='old-token'\n"
         assert unit.read_text() == old_unit
-        assert "start link42-agent.service" in (tmp_path / "calls").read_text()
+        calls = (tmp_path / "calls").read_text()
+        if failure == "stop":
+            assert calls.count("stop link42-agent.service") == 1
+            assert "start link42-agent.service" not in calls
+            assert "disable link42-agent.service" not in calls
+            assert "enable --now" not in calls
+        else:
+            assert "start link42-agent.service" in calls
         if source:
             assert (source_dir / "old.py").read_text() == "old source"
     else:

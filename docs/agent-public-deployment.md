@@ -54,7 +54,7 @@ sudo env LINK42_SERVER_URL="$controller" LINK42_NODE_ID=42 \
 
 ## 覆盖升级与回退
 
-优先在主控查看节点的 [升级计划和回执](agent-versioning-and-upgrade.md)。需要人工覆盖时，安装器可以从已有服务和环境文件恢复主控地址、节点 ID、令牌、目录及轮询参数。显式传入的值优先，使用自定义服务名时请一并传入 `LINK42_AGENT_SERVICE_NAME`。不要同时发起主控自升级和人工覆盖。
+优先在主控查看节点的 [升级计划和回执](agent-versioning-and-upgrade.md)。需要人工覆盖时，安装器可以从已有服务和环境文件恢复主控地址、节点 ID、令牌、目录及轮询参数。已登记的安装目录和程序路径必须保持一致。其他显式传入的值优先，使用自定义服务名时请一并传入 `LINK42_AGENT_SERVICE_NAME`。不要同时发起主控自升级和人工覆盖。
 
 ```bash
 curl -qfsSL --max-redirs 0 --globoff --proto '=https' "$controller/sh/link42-agent.sh" |

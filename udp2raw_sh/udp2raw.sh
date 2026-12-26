@@ -3,7 +3,7 @@ set +x +a
 set -eu
 umask 077
 
-unset LINK42_AGENT_TOKEN key args line token
+unset LINK42_AGENT_TOKEN key args line token value
 BASE_URL=""
 BIN_DIR_URL=""
 INSTALL_BIN="/usr/local/bin/udp2raw"
@@ -110,8 +110,21 @@ check_target() (
     path="$1"
     case "$path" in /*) ;; *) die "安装路径必须是绝对路径" ;; esac
     [ ! -e "$path" ] || [ -f "$path" ] || die "目标不是普通文件"
+    owner="$(id -u)"
     while [ -n "$path" ] && [ "$path" != / ]; do
         [ ! -L "$path" ] || die "安装路径不能包含符号链接"
+        if [ -e "$path" ] && [ "$path" != /tmp ] && [ "$path" != /var/tmp ]; then
+            metadata="$(LC_ALL=C ls -ldn "$path")" || die "无法检查安装路径的权限"
+            printf '%s\n' "$metadata" | awk -v owner="$owner" '
+                NR == 1 {
+                    if ($3 != owner && $3 != 0) exit 1
+                    if (substr($1, 6, 1) == "w" || substr($1, 9, 1) == "w") exit 1
+                    if (substr($1, 1, 1) == "-" && $2 != 1) exit 1
+                    ok=1
+                }
+                END { if (!ok) exit 1 }
+            ' || die "安装文件或目录的所有者、权限或硬链接不安全"
+        fi
         path="${path%/*}"
     done
 )
@@ -226,10 +239,11 @@ install_wrapper() {
     info "覆盖安装 $LIBEXEC_DIR/udp2raw-systemd"
     write_asset "$LIBEXEC_DIR/udp2raw-systemd" 0755 <<'EOF'
 #!/bin/sh
+# Link42 standalone UDP2RAW wrapper v2
 set +x +a
 set -eu
 umask 077
-unset line words word
+unset LINK42_AGENT_TOKEN line words word option
 
 usage() {
     echo "用法：$0 server|client 实例名" >&2
@@ -318,6 +332,38 @@ while IFS= read -r word; do
 done <<WORDS
 $words
 WORDS
+# Older rules have no log level. udp2raw's info output can contain the
+# complete command line. Clamp old verbose settings without rewriting files.
+expect=option
+has_level=0
+for option do
+    # The loop iterates over the original positional arguments. Rotate each
+    # argument once to keep quotes, empty words and passwords intact.
+    shift
+    case "$expect" in
+        key) expect=option ;;
+        level)
+            case "$option" in
+                0|1|2|3) ;;
+                4|5|6) option=3 ;;
+                *) echo 'udp2raw：日志等级无效' >&2; exit 1 ;;
+            esac
+            expect=option
+            ;;
+        option)
+            case "$option" in
+                -k) expect=key ;;
+                --log-level) has_level=1; expect=level ;;
+                --log-level=[0-3]) has_level=1 ;;
+                --log-level=[4-6]) has_level=1; option=--log-level=3 ;;
+                --log-level=*) echo 'udp2raw：日志等级无效' >&2; exit 1 ;;
+            esac
+            ;;
+    esac
+    set -- "$@" "$option"
+done
+[ "$expect" = option ] || { echo 'udp2raw：参数缺少值' >&2; exit 1; }
+[ "$has_level" = 1 ] || set -- --log-level 3 "$@"
 [ "$validate_only" = 0 ] || exit 0
 exec /usr/local/bin/udp2raw "$@"
 EOF
@@ -369,6 +415,7 @@ install_openwrt_init() {
     info "覆盖安装 OpenWrt init 脚本 $OPENWRT_INIT"
     write_asset "$OPENWRT_INIT" 0755 <<'EOF'
 #!/bin/sh /etc/rc.common
+# Link42 standalone UDP2RAW rc.common v2
 
 START=99
 STOP=10
@@ -390,15 +437,34 @@ pid_file() {
     printf '%s\n' "$PID_DIR/udp2raw-$1-$2.pid"
 }
 
+# This is a classic rc.common service. start-stop-daemon backgrounds the
+# wrapper which execs BIN, so matching a running process by WRAPPER is wrong.
+read_instance_pid() {
+    [ ! -L "$PID_DIR" ] && [ ! -L "$1" ] || return 1
+    [ -e "$1" ] || return 0
+    [ -f "$1" ] || return 1
+    running_pid="$(cat "$1")" || return 1
+    case "$running_pid" in ''|0*|1|*[!0-9]*) return 1 ;; esac
+    if ! kill -0 "$running_pid" 2>/dev/null; then
+        running_pid=""
+        return 0
+    fi
+    executable="$(readlink "/proc/$running_pid/exe")" || return 1
+    case "$executable" in "$BIN"|"$BIN (deleted)") ;; *) return 1 ;; esac
+}
+
 start_one() {
     mode="$1"
     name="$2"
     pid="$(pid_file "$mode" "$name")" || return 1
     [ -x "$BIN" ] || { echo "udp2raw: binary not executable: $BIN" >&2; return 1; }
     "$WRAPPER" --check "$mode" "$name" || return 1
-    [ ! -L "$PID_DIR" ] && [ ! -L "$pid" ] || return 1
+    running_pid=""
+    read_instance_pid "$pid" || return 1
+    [ -z "$running_pid" ] || return 0
     mkdir -p "$PID_DIR" || return 1
     chmod 0700 "$PID_DIR" || return 1
+    rm -f "$pid" || return 1
     start-stop-daemon -S -q -b -m -p "$pid" -x "$WRAPPER" -- "$mode" "$name"
 }
 
@@ -406,9 +472,23 @@ stop_one() {
     mode="$1"
     name="$2"
     pid="$(pid_file "$mode" "$name")" || return 1
-    [ ! -L "$PID_DIR" ] && [ ! -L "$pid" ] || return 1
-    [ -e "$pid" ] || return 0
-    start-stop-daemon -K -q -p "$pid" -x "$BIN" || return 1
+    running_pid=""
+    read_instance_pid "$pid" || return 1
+    if [ -n "$running_pid" ]; then
+        # The executable may already have been atomically updated on disk.
+        # Wait for the old process to release its sockets before a restart.
+        if [ "$executable" = "$BIN" ]; then
+            start-stop-daemon -K -q -p "$pid" -x "$BIN" || return 1
+        else
+            kill -TERM "$running_pid" || return 1
+        fi
+        attempts=0
+        while kill -0 "$running_pid" 2>/dev/null; do
+            [ "$attempts" -lt 5 ] || return 1
+            sleep 1
+            attempts=$((attempts + 1))
+        done
+    fi
     rm -f "$pid"
 }
 
@@ -416,9 +496,10 @@ status_one() {
     mode="$1"
     name="$2"
     pid="$(pid_file "$mode" "$name")" || return 1
-    [ ! -L "$PID_DIR" ] && [ ! -L "$pid" ] || return 1
-    if [ -s "$pid" ] && kill -0 "$(cat "$pid")" 2>/dev/null; then
-        echo "running: udp2raw-$mode@$name pid $(cat "$pid")"
+    running_pid=""
+    read_instance_pid "$pid" || return 1
+    if [ -n "$running_pid" ]; then
+        echo "running: udp2raw-$mode@$name pid $running_pid"
     else
         echo "stopped: udp2raw-$mode@$name"
         return 1
@@ -428,7 +509,9 @@ status_one() {
 each_rule() {
     mode="$1"
     config="$CONFIG_DIR/$mode"
-    [ -r "$config" ] || return 0
+    [ ! -L "$CONFIG_DIR" ] && [ ! -L "$config" ] || return 1
+    [ -e "$config" ] || return 0
+    [ -f "$config" ] && [ -r "$config" ] || return 1
     awk '
         /^[[:space:]]*($|#)/ { next }
         {
@@ -439,21 +522,23 @@ each_rule() {
     ' "$config"
 }
 
-start_service() {
-    for mode in server client; do
-        for name in $(each_rule "$mode"); do
-            start_one "$mode" "$name"
+all_instances() {
+    operation="$1"
+    shift
+    failed=0
+    for mode do
+        names="$(each_rule "$mode")" || { failed=1; continue; }
+        for name in $names; do
+            "$operation" "$mode" "$name" || failed=1
         done
     done
+    return "$failed"
 }
 
-stop_service() {
-    for mode in client server; do
-        for name in $(each_rule "$mode"); do
-            stop_one "$mode" "$name"
-        done
-    done
-}
+start() { all_instances start_one server client; }
+stop() { all_instances stop_one client server; }
+restart() { stop && start; }
+status() { all_instances status_one server client; }
 
 start_instance() {
     [ "$#" -eq 2 ] || {
@@ -476,8 +561,7 @@ restart_instance() {
         echo "usage: $0 restart_instance <server|client> <name>" >&2
         return 2
     }
-    stop_one "$1" "$2"
-    start_one "$1" "$2"
+    stop_one "$1" "$2" && start_one "$1" "$2"
 }
 
 status_instance() {
@@ -527,17 +611,57 @@ reload_systemd() {
 }
 
 managed_service_installed() {
+    # The menu is downloaded anew, while the launcher survives upgrades.
+    # Do not feed new rules to a legacy launcher that interprets shell code.
+    [ -x "$INSTALL_BIN" ] || return 1
+    [ -x "$LIBEXEC_DIR/udp2raw-systemd" ] || return 1
+    grep -Fxq '# Link42 standalone UDP2RAW wrapper v2' "$LIBEXEC_DIR/udp2raw-systemd" || return 1
     case "$(service_backend)" in
-        openwrt) [ -x "$OPENWRT_INIT" ] && [ -x "$LIBEXEC_DIR/udp2raw-systemd" ] ;;
-        systemd) [ -x "$LIBEXEC_DIR/udp2raw-systemd" ] && [ -e "$SYSTEMD_DIR/udp2raw-server@.service" ] && [ -e "$SYSTEMD_DIR/udp2raw-client@.service" ] ;;
+        openwrt)
+            [ -x "$OPENWRT_INIT" ] && grep -Fxq '# Link42 standalone UDP2RAW rc.common v2' "$OPENWRT_INIT" ;;
+        systemd)
+            [ -f "$SYSTEMD_DIR/udp2raw-server@.service" ] && [ -f "$SYSTEMD_DIR/udp2raw-client@.service" ] ;;
         *) return 1 ;;
     esac
 }
+
+check_service_assets() (
+    check_target "$INSTALL_BIN"
+    wrapper="$LIBEXEC_DIR/udp2raw-systemd"
+    check_target "$wrapper"
+    if [ -f "$wrapper" ] && ! grep -Fxq "config=\"/etc/udp2raw/\$mode\"" "$wrapper"; then
+        die "已有启动器不属于本安装，保留原文件"
+    fi
+    case "$1" in
+        openwrt)
+            check_target "$OPENWRT_INIT"
+            if [ -f "$OPENWRT_INIT" ] && ! grep -Fxq 'CONFIG_DIR="/etc/udp2raw"' "$OPENWRT_INIT"; then
+                die "已有 OpenWrt 服务使用其他配置，保留原文件"
+            fi
+            ;;
+        systemd)
+            for mode in server client; do
+                unit="$SYSTEMD_DIR/udp2raw-$mode@.service"
+                check_target "$unit"
+                if [ -f "$unit" ] && ! grep -Fxq "ExecStart=$wrapper $mode %i" "$unit"; then
+                    die "已有 systemd 模板使用其他启动器，保留原文件"
+                fi
+            done
+            ;;
+    esac
+)
 
 install_all() {
     need_root
     backend="$(service_backend)"
     [ "$backend" != none ] || die "未检测到支持的服务管理器：需要 systemd 或 OpenWrt procd/rc.common"
+    check_service_assets "$backend"
+    check_target "$CONFIG_DIR/server"
+    check_target "$CONFIG_DIR/client"
+    check_target /usr/local/bin/udp2raw-menu
+    if [ -f /usr/local/bin/udp2raw-menu ] && ! grep -Fq '/sh/udp2raw.sh' /usr/local/bin/udp2raw-menu; then
+        die "菜单命令已被其他程序占用，保留原文件"
+    fi
     install_udp2raw_bin
     install_wrapper
     case "$backend" in
@@ -574,15 +698,17 @@ clear_screen() {
 }
 
 ensure_installed_for_menu() {
-    init_configs >/dev/null
+    check_service_assets "$(service_backend)"
     if ! managed_service_installed; then
-        echo "udp2raw 服务文件尚未安装。"
+        echo "udp2raw 服务文件缺失或版本过旧。更新会保留规则，运行中的实例需重启才能应用新启动器。"
         printf "现在安装/覆盖安装？[Y/n]: "
-        read -r ans || ans=y
+        read -r ans || ans=n
         case "$ans" in
-            n|N) return ;;
+            n|N) echo "已取消，未启动旧版服务。"; exit 0 ;;
             *) install_all ;;
         esac
+    else
+        init_configs >/dev/null
     fi
 }
 
@@ -902,7 +1028,7 @@ build_server_args() {
 
     validate_rule_options "$target_host" "$raw_mode" "$cipher_mode"
     target_host="$(udp_endpoint_host "$target_host")" || return 1
-    args="-s $(shell_quote "-l0.0.0.0:$listen_port") $(shell_quote "-r$target_host:$target_port") -k $(shell_quote "$key") --raw-mode $(shell_quote "$raw_mode") --cipher-mode $(shell_quote "$cipher_mode")"
+    args="-s $(shell_quote "-l0.0.0.0:$listen_port") $(shell_quote "-r$target_host:$target_port") -k $(shell_quote "$key") --raw-mode $(shell_quote "$raw_mode") --cipher-mode $(shell_quote "$cipher_mode") --log-level 3"
     case "$auto_rule" in
         n|N) ;;
         *) args="$args -a" ;;
@@ -923,7 +1049,7 @@ build_client_args() {
 
     validate_rule_options "$remote_host" "$raw_mode" "$cipher_mode"
     remote_host="$(udp_endpoint_host "$remote_host")" || return 1
-    args="-c $(shell_quote "-l127.0.0.1:$local_port") $(shell_quote "-r$remote_host:$remote_port") -k $(shell_quote "$key") --raw-mode $(shell_quote "$raw_mode") --cipher-mode $(shell_quote "$cipher_mode")"
+    args="-c $(shell_quote "-l127.0.0.1:$local_port") $(shell_quote "-r$remote_host:$remote_port") -k $(shell_quote "$key") --raw-mode $(shell_quote "$raw_mode") --cipher-mode $(shell_quote "$cipher_mode") --log-level 3"
     case "$auto_rule" in
         n|N) ;;
         *) args="$args -a" ;;
@@ -1057,6 +1183,26 @@ service_action() {
     service_action_for "$mode" "$name" "$action"
 }
 
+# Older udp2raw versions log complete arguments, sometimes on multiple
+# lines. Only emit fixed descriptions and counts, never any input text.
+log_summary() {
+    LC_ALL=C awk '
+        {
+            line=tolower($0)
+            if (line ~ /(fatal|error|failed|failure)/) errors++
+            else if (line ~ /warn/) warnings++
+            else if (line ~ /(stopped|stopping|exited|terminated)/) stops++
+            else if (line ~ /(started|starting|listening)/) starts++
+            else if (line ~ /(connected|connection|handshake)/) connections++
+            else other++
+        }
+        END {
+            printf "最近 %d 条记录（隐藏原文）\n", NR
+            printf "启动 %d，停止 %d，连接 %d，警告 %d，错误 %d，其他 %d\n", starts, stops, connections, warnings, errors, other
+        }
+    '
+}
+
 service_action_for() {
     mode="$1"
     name="$2"
@@ -1100,13 +1246,16 @@ service_action_for() {
             case "$(service_backend)" in
                 openwrt)
                     if have_cmd logread; then
-                        logread | grep -i udp2raw | tail -n 80 || true
+                        echo "OpenWrt 系统日志汇总所有 udp2raw 实例。"
+                        { logread 2>/dev/null || echo "无法读取系统日志" >&2; } |
+                            grep -i udp2raw | tail -n 80 | log_summary
                     else
                         echo "未找到 logread"
                     fi
                     ;;
                 systemd)
-                    journalctl -u "$unit" -n 80 --no-pager || true
+                    { journalctl -u "$unit" -n 80 --no-pager -o cat 2>/dev/null ||
+                        echo "无法读取服务日志" >&2; } | log_summary
                     ;;
                 *)
                     echo "未检测到支持的服务管理器"
@@ -1184,7 +1333,7 @@ udp2raw 管理菜单
 8) 查看服务状态
 9) 设置开机自启
 10) 取消开机自启
-11) 查看日志
+11) 查看日志摘要（隐藏原文）
 12) 编辑原始配置文件
 13) 高级：直接填写完整参数
 0) 退出

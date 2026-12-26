@@ -1,15 +1,22 @@
 #!/bin/sh
+# Link42 standalone UDP2RAW wrapper v2
+set +x +a
 set -eu
+umask 077
+unset LINK42_AGENT_TOKEN line words word option
 
 usage() {
-    echo "usage: $0 server|client instance-name" >&2
+    echo "用法：$0 server|client 实例名" >&2
     exit 2
 }
 
+validate_only=0
+if [ "${1:-}" = --check ]; then validate_only=1; shift; fi
 [ "$#" -eq 2 ] || usage
 
 mode="$1"
 instance="$2"
+case "$instance" in ''|*[!A-Za-z0-9_.:-]*) usage ;; esac
 
 case "$mode" in
     server|client) ;;
@@ -18,18 +25,18 @@ esac
 
 config="/etc/udp2raw/$mode"
 
-if [ ! -r "$config" ]; then
-    echo "udp2raw: config file not found or not readable: $config" >&2
+if [ ! -f "$config" ] || [ -L "$config" ] || [ -L /etc/udp2raw ]; then
+    echo "udp2raw：配置文件不存在或不可读：$config" >&2
     exit 1
 fi
 
 line=$(
-    awk -v name="$instance" '
+    LC_ALL=C awk -v name="$instance" '
         /^[[:space:]]*($|#)/ { next }
         {
             key = $1
             sub(/=$/, "", key)
-            if (key == name) {
+            if ("=" key == "=" name) {
                 sub(/^[[:space:]]*[^[:space:]=]+[[:space:]]*=?[[:space:]]*/, "")
                 print
                 found = 1
@@ -41,16 +48,81 @@ line=$(
         }
     ' "$config"
 ) || {
-    echo "udp2raw: instance '$instance' not found in $config" >&2
+    echo "udp2raw：实例 '$instance' 不存在于 $config" >&2
     exit 1
 }
 
 if [ -z "$line" ]; then
-    echo "udp2raw: instance '$instance' has empty arguments in $config" >&2
+    echo "udp2raw：实例 '$instance' 的参数为空" >&2
     exit 1
 fi
 
-# The mapping files are root-owned service configuration. Parse the selected
-# argument line as shell syntax so quoted keys and options work as expected.
-eval "set -- $line"
+# Read the established single/double-quote argument format as data. No
+# variable expansion, command substitution, redirection or pathname expansion.
+words="$(printf '%s\n' "$line" | LC_ALL=C awk '
+    function emit() { if (started) print ":" word; started=0; word="" }
+    {
+        single=sprintf("%c", 39)
+        for (i=1; i<=length($0); i++) {
+            c=substr($0,i,1)
+            if (c=="\\" && quote!=single) {
+                if (++i > length($0)) exit 1
+                c=substr($0,i,1)
+                if (quote=="\"" && c !~ /[\\$"`]/) word=word "\\"
+                word=word c; started=1
+            } else if (quote!="") {
+                if (c==quote) quote=""
+                else word=word c
+            } else if (c=="\"" || c==single) {
+                quote=c; started=1
+            } else if (c ~ /[[:space:]]/) {
+                emit()
+            } else {
+                word=word c; started=1
+            }
+        }
+        if (quote!="") exit 1
+        emit()
+    }
+')" || { echo "udp2raw：参数引号或转义不完整" >&2; exit 1; }
+[ -n "$words" ] || exit 1
+set --
+while IFS= read -r word; do
+    set -- "$@" "${word#:}"
+done <<WORDS
+$words
+WORDS
+# Older rules have no log level. udp2raw's info output can contain the
+# complete command line. Clamp old verbose settings without rewriting files.
+expect=option
+has_level=0
+for option do
+    # The loop iterates over the original positional arguments. Rotate each
+    # argument once to keep quotes, empty words and passwords intact.
+    shift
+    case "$expect" in
+        key) expect=option ;;
+        level)
+            case "$option" in
+                0|1|2|3) ;;
+                4|5|6) option=3 ;;
+                *) echo 'udp2raw：日志等级无效' >&2; exit 1 ;;
+            esac
+            expect=option
+            ;;
+        option)
+            case "$option" in
+                -k) expect=key ;;
+                --log-level) has_level=1; expect=level ;;
+                --log-level=[0-3]) has_level=1 ;;
+                --log-level=[4-6]) has_level=1; option=--log-level=3 ;;
+                --log-level=*) echo 'udp2raw：日志等级无效' >&2; exit 1 ;;
+            esac
+            ;;
+    esac
+    set -- "$@" "$option"
+done
+[ "$expect" = option ] || { echo 'udp2raw：参数缺少值' >&2; exit 1; }
+[ "$has_level" = 1 ] || set -- --log-level 3 "$@"
+[ "$validate_only" = 0 ] || exit 0
 exec /usr/local/bin/udp2raw "$@"

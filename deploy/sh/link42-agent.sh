@@ -53,6 +53,10 @@ staged_write=""
 backup_source=""
 SERVICE_WAS_ACTIVE=0
 SERVICE_WAS_ENABLED=0
+SERVICE_UNIT_PATH=""
+REGISTERED_KEYS=""
+REGISTERED_NODE_ID=""
+UDP2RAW_BIN_OWNED=0
 
 # Keep the caller's explicit values separate from values restored from an
 # existing installation.  During uninstall the service environment is the
@@ -239,6 +243,7 @@ check_owned_path() (
     NR == 1 {
       if ($3 != owner && $3 != 0) exit 1
       if (substr($1, 6, 1) == "w" || substr($1, 9, 1) == "w") exit 1
+      if (visibility == "single" && ($2 != 1 || substr($1, 1, 1) != "-")) exit 1
       if (visibility == "private" && ($2 != 1 || substr($1, 1, 10) !~ /^-r[w-]-------$/)) exit 1
       ok=1
     }
@@ -262,6 +267,11 @@ check_install_directory() (
 check_regular_target() {
   reject_symlink_path "$1"
   [ ! -e "$1" ] || [ -f "$1" ] || fail "expected a regular file: $1"
+}
+
+check_managed_file() {
+  check_regular_target "$1"
+  if [ -f "$1" ]; then check_owned_path "$1" single; fi
 }
 
 read_token_file() (
@@ -354,10 +364,12 @@ validate_agent_settings() {
 }
 
 load_env_file() {
+  REGISTERED_KEYS=""
+  REGISTERED_NODE_ID=""
   check_regular_target "$1"
   [ -f "$1" ] || return 0
   check_install_directory "$(dirname "$1")"
-  check_owned_path "$1"
+  check_owned_path "$1" single
   [ "$(wc -c < "$1")" -le 65536 ] || fail "agent.env exceeds 64 KiB"
   while IFS= read -r env_line || [ -n "$env_line" ]; do
     case "$env_line" in 'export '*) env_line="${env_line#export }" ;; esac
@@ -367,6 +379,12 @@ load_env_file() {
       LINK42_SERVER_URL|LINK42_NODE_ID|LINK42_AGENT_TOKEN|LINK42_WIREGUARD_DIR|LINK42_GRE_DIR|LINK42_AGENT_DRY_RUN|LINK42_POLL_INTERVAL|LINK42_HTTP_TIMEOUT|LINK42_HEARTBEAT_TIMEOUT|LINK42_POLL_JITTER|LINK42_COMMAND_TIMEOUT|LINK42_LOG_LEVEL|LINK42_INSTALL_DIR|LINK42_AGENT_BIN|LINK42_ENV_DIR|LINK42_UDP2RAW_BIN|LINK42_MIMIC_SYSTEM_CONFIG_DIR|LINK42_AGENT_UPGRADE_DIR|LINK42_LINK_MONITOR_WORKERS|LINK42_AGENT_SERVICE_NAME|LINK42_UDP2RAW_CONFIG_DIR|LINK42_MIMIC_CONFIG_DIR) ;;
       *) continue ;;
     esac
+    # Only the file can attest to an existing installation. A caller's
+    # environment may contain every one of these variables as well.
+    case "$REGISTERED_KEYS" in
+      *":$env_key:"*) fail "duplicate setting in agent.env: $env_key" ;;
+    esac
+    REGISTERED_KEYS="$REGISTERED_KEYS:$env_key:"
     env_value="${env_line#*=}"
     case "$env_value" in
       \'*\')
@@ -378,6 +396,7 @@ load_env_file() {
         env_value="$(printf '%s' "$env_value" | sed 's/\\\([\\"$`]\)/\1/g')"
         ;;
     esac
+    if [ "$env_key" = LINK42_NODE_ID ]; then REGISTERED_NODE_ID="$env_value"; fi
     case "$env_key" in
       LINK42_AGENT_TOKEN) LINK42_AGENT_TOKEN="$env_value" ;;
       *) export "$env_key=$env_value" ;;
@@ -393,6 +412,157 @@ load_env_file() {
   fi
 }
 
+registered() {
+  case "$REGISTERED_KEYS" in *":$1:"*) return 0 ;; *) return 1 ;; esac
+}
+
+check_registered_path() (
+  registered "$1" || return 0
+  [ -n "$2" ] || fail "missing registered path: $1"
+  recorded_path="$(normalize_install_path "$2")"
+  [ "$recorded_path" = "$3" ] || fail "path conflicts with registered Agent setting: $1"
+)
+
+select_service_unit() {
+  case "$SERVICE_BACKEND" in
+    systemd) SERVICE_UNIT_PATH="/etc/systemd/system/$SERVICE_NAME.service" ;;
+    openrc|openwrt-procd) SERVICE_UNIT_PATH="/etc/init.d/$SERVICE_NAME" ;;
+    *)
+      SERVICE_UNIT_PATH=""
+      if [ -e "/etc/systemd/system/$SERVICE_NAME.service" ] || [ -e "/etc/init.d/$SERVICE_NAME" ]; then
+        fail "cannot safely remove an installed service without its service manager"
+      fi
+      ;;
+  esac
+}
+
+# Compare literal, generated directives. Never source an init script or run
+# an unknown binary to determine its identity. Reject duplicate directives.
+unit_setting() (
+  directive="$1"
+  shift
+  [ "$(grep -Ec "^[[:space:]]*${directive}[[:space:]]*=" "$SERVICE_UNIT_PATH")" = 1 ] || return 1
+  for literal do
+    if grep -Fxq "$directive=$literal" "$SERVICE_UNIT_PATH"; then return 0; fi
+  done
+  return 1
+)
+
+verify_agent_unit() (
+  case "$SERVICE_BACKEND" in
+    systemd)
+      env_path="$(systemd_env_file_path "$ENV_FILE")"
+      quoted_env="$(systemd_quote "$ENV_FILE")"
+      set -- "$(systemd_exec_quote "$BIN_PATH")"
+      case "$BIN_PATH" in *[!A-Za-z0-9._/-]*) ;; *) set -- "$@" "$BIN_PATH" ;; esac
+      if ! unit_setting Description 'Link42 Agent' ||
+         ! unit_setting EnvironmentFile "$env_path" "-$env_path" "$quoted_env" "-$quoted_env" ||
+         ! unit_setting ExecStart "$@"; then
+        fail "systemd unit does not match the Agent environment and binary"
+      fi
+      ;;
+    openrc)
+      if ! unit_setting description '"Link42 Agent"' || ! unit_setting command "$(shell_quote "$BIN_PATH")"; then
+        fail "OpenRC service does not match the Agent binary"
+      fi
+      env_path="$(shell_quote "$ENV_FILE")"
+      if grep -Eq '^[[:space:]]*AGENT_ENV_FILE[[:space:]]*=' "$SERVICE_UNIT_PATH"; then
+        unit_setting AGENT_ENV_FILE "$env_path" || fail "OpenRC service uses another environment"
+      else
+        # 0.6.34 wrote the literal path inside start_pre().
+        grep -Fxq "    load_env_file $env_path" "$SERVICE_UNIT_PATH" ||
+          fail "unrecognized OpenRC service environment"
+      fi
+      ;;
+    openwrt-procd)
+      if ! unit_setting USE_PROCD 1 || ! unit_setting AGENT_ENV_FILE "$(shell_quote "$ENV_FILE")" ||
+         [ "$(grep -Ec '^[[:space:]]*procd_set_param[[:space:]]+command[[:space:]]' "$SERVICE_UNIT_PATH")" != 1 ] ||
+         ! grep -Fxq "  procd_set_param command $(shell_quote "$BIN_PATH")" "$SERVICE_UNIT_PATH"; then
+        fail "procd service does not match the Agent environment and binary"
+      fi
+      ;;
+  esac
+)
+
+check_existing_installation() (
+  check_managed_file "$ENV_FILE"
+  check_managed_file "$BIN_PATH"
+  check_managed_file "$ENV_DIR/load-env.sh"
+  if [ -n "$SERVICE_UNIT_PATH" ]; then
+    check_install_directory "$(dirname "$SERVICE_UNIT_PATH")"
+    check_managed_file "$SERVICE_UNIT_PATH"
+  fi
+  if [ ! -f "$ENV_FILE" ]; then
+    if [ -n "$REGISTERED_KEYS" ] || [ -e "$BIN_PATH" ] || [ -e "$ENV_DIR/load-env.sh" ] ||
+       [ -e "$SERVICE_UNIT_PATH" ]; then
+      fail "refusing to replace files without an Agent environment"
+    fi
+    return 0
+  fi
+
+  check_registered_path LINK42_ENV_DIR "${LINK42_ENV_DIR-}" "$ENV_DIR"
+  check_registered_path LINK42_AGENT_BIN "${LINK42_AGENT_BIN-}" "$BIN_PATH"
+  check_registered_path LINK42_INSTALL_DIR "${LINK42_INSTALL_DIR-}" "$INSTALL_DIR"
+  check_registered_path LINK42_UDP2RAW_BIN "${LINK42_UDP2RAW_BIN-}" "$UDP2RAW_BIN"
+  check_registered_path LINK42_MIMIC_SYSTEM_CONFIG_DIR "${LINK42_MIMIC_SYSTEM_CONFIG_DIR-}" "$MIMIC_SYSTEM_CONFIG_DIR"
+  check_registered_path LINK42_UDP2RAW_CONFIG_DIR "${LINK42_UDP2RAW_CONFIG_DIR-}" "$UDP2RAW_CONFIG_DIR"
+  check_registered_path LINK42_MIMIC_CONFIG_DIR "${LINK42_MIMIC_CONFIG_DIR-}" "$MIMIC_CONFIG_DIR"
+  if ! registered LINK42_AGENT_BIN && ! registered LINK42_AGENT_TOKEN; then
+    fail "unrecognized Agent environment"
+  fi
+  if [ -f "$SERVICE_UNIT_PATH" ]; then
+    verify_agent_unit
+  elif [ -f "$BIN_PATH" ] || [ -f "$ENV_DIR/load-env.sh" ] || [ "$ACTION" != install ]; then
+    if ! registered LINK42_AGENT_BIN || ! registered LINK42_INSTALL_DIR || ! registered LINK42_ENV_DIR; then
+      fail "no matching service or registered Agent paths"
+    fi
+  else
+    # A credentials-only legacy file is sufficient to bootstrap empty targets.
+    if ! registered LINK42_SERVER_URL || ! registered LINK42_AGENT_TOKEN; then
+      fail "unrecognized Agent environment"
+    fi
+  fi
+  if [ "$ACTION" != install ] || [ ! -f "$SERVICE_UNIT_PATH" ]; then
+    case "$REGISTERED_NODE_ID" in ''|*[!0-9]*) fail "unrecognized Agent environment" ;; esac
+    case "$REGISTERED_NODE_ID" in *[1-9]*) ;; *) fail "unrecognized Agent environment" ;; esac
+  fi
+  if [ -f "$ENV_DIR/load-env.sh" ]; then
+    if ! grep -Fxq 'load_env_file() {' "$ENV_DIR/load-env.sh" ||
+       ! grep -Fq 'LINK42_AGENT_TOKEN' "$ENV_DIR/load-env.sh"; then
+      fail "refusing to replace an unrecognized environment loader"
+    fi
+  fi
+  if [ -f "$INSTALL_DIR/src/apps/agent/link42_agent/main.py" ] &&
+     [ -f "$INSTALL_DIR/src/packages/link42_common/version.py" ]; then
+    check_install_directory "$INSTALL_DIR/src"
+    if ! registered LINK42_INSTALL_DIR; then
+      old_pythonpath="$(shell_quote "$INSTALL_DIR/src/apps/agent:$INSTALL_DIR/src/packages")"
+      if [ ! -f "$BIN_PATH" ] || ! grep -Fxq "export PYTHONPATH=$old_pythonpath" "$BIN_PATH"; then
+        fail "source directory is not linked to this Agent"
+      fi
+    fi
+  fi
+)
+
+check_file_layout() (
+  set -- "$BIN_PATH" "$ENV_FILE" "$ENV_DIR/load-env.sh" "$UDP2RAW_BIN"
+  if [ -n "$SERVICE_UNIT_PATH" ]; then set -- "$@" "$SERVICE_UNIT_PATH"; fi
+  while [ "$#" -gt 0 ]; do
+    file="$1"
+    shift
+    for other do
+      case "$other/" in "$file/"*) fail "conflicting Agent file paths" ;; esac
+      case "$file/" in "$other/"*) fail "conflicting Agent file paths" ;; esac
+    done
+    for directory in "$INSTALL_DIR" "$ENV_DIR" "$WIREGUARD_DIR" "$GRE_DIR" "$MIMIC_SYSTEM_CONFIG_DIR" "$UPGRADE_DIR"; do
+      case "$directory/" in "$file/"*) fail "Agent file conflicts with a directory" ;; esac
+    done
+    case "$file/" in
+      "$MIDDLEWARE_DIR/"*|"$INSTALL_DIR/.link42-install.lock/"*|"$INSTALL_DIR/src/"*)
+        fail "Agent file conflicts with a managed directory" ;;
+    esac
+  done
+)
 
 # File limits apply during transfer for curl AND BusyBox/GNU wget. Using 1 KiB
 # blocks is conservative on POSIX shells whose ulimit -f units are 512 bytes.
@@ -502,11 +672,10 @@ write_atomic() {
 }
 
 begin_install_transaction() {
+  # Downloads and package installation can take minutes. Recheck the files
+  # under the install lock before making backups or contacting the service.
+  check_existing_installation
   ROLLBACK_DIR="$(mktemp -d "$INSTALL_DIR/.rollback.XXXXXX")"
-  SERVICE_UNIT_PATH="/etc/init.d/$SERVICE_NAME"
-  if [ "$SERVICE_BACKEND" = systemd ]; then
-    SERVICE_UNIT_PATH="/etc/systemd/system/$SERVICE_NAME.service"
-  fi
   for backup_key in bin env unit loader; do
     case "$backup_key" in
       bin) backup_path="$BIN_PATH" ;;
@@ -520,10 +689,6 @@ begin_install_transaction() {
       cp -p "$backup_path" "$ROLLBACK_DIR/$backup_key"
     fi
   done
-  if [ -f "$SERVICE_UNIT_PATH" ]; then
-    grep -Eq '^(Description=Link42 Agent$|description="Link42 Agent"$|AGENT_ENV_FILE=)' "$SERVICE_UNIT_PATH" ||
-      fail "refusing to replace an unrelated service"
-  fi
   SERVICE_WAS_ACTIVE=0
   SERVICE_WAS_ENABLED=0
   case "$SERVICE_BACKEND" in
@@ -660,6 +825,9 @@ discover_uninstall_env_file() {
     check_regular_target "/etc/init.d/$SERVICE_NAME"
     check_owned_path "/etc/init.d/$SERVICE_NAME"
     candidate="$(sed -n 's/^AGENT_ENV_FILE=//p' "/etc/init.d/$SERVICE_NAME" | head -n 1)"
+    if [ -z "$candidate" ] && grep -Fxq 'description="Link42 Agent"' "/etc/init.d/$SERVICE_NAME"; then
+      candidate="$(sed -n 's/^    load_env_file //p' "/etc/init.d/$SERVICE_NAME" | head -n 1)"
+    fi
     case "$candidate" in
       \'*\')
         candidate="${candidate#\'}"
@@ -670,9 +838,7 @@ discover_uninstall_env_file() {
   fi
 
   case "$candidate" in
-    /*/agent.env)
-      if [ -f "$candidate" ]; then ENV_DIR="$(dirname "$candidate")"; fi
-      ;;
+    /*/agent.env) ENV_DIR="$(dirname "$candidate")" ;;
   esac
 }
 
@@ -690,7 +856,7 @@ check_regular_target "$ENV_DIR/agent.env"
 
 # A successful install records all paths needed by uninstall.  Load that
 # metadata before lexical normalization so custom paths are protected and
-# removed consistently.  Explicit command-line values still win.
+# removed consistently. Explicit paths must agree with recorded locations.
 if [ "$ACTION" = "uninstall" ] || [ "$ACTION" = "remove" ]; then
   ENV_FILE="$ENV_DIR/agent.env"
   if [ -f "$ENV_FILE" ]; then
@@ -771,24 +937,82 @@ uninstall_openwrt_service() {
   rm -f "$init_file"
 }
 
-uninstall_udp2raw_systemd() {
-  if command -v systemctl >/dev/null 2>&1; then
-    for unit in $(systemctl list-units --all 'link42-udp2raw-*.service' --no-legend --no-pager --plain 2>/dev/null | awk '$1 ~ /^link42-udp2raw-[a-z]+@[A-Za-z0-9_.:-]+[.]service$/ {print $1}'); do
-      [ -n "$unit" ] || continue
-      systemctl disable --now "$unit" >/dev/null 2>&1 || true
-      systemctl reset-failed "$unit" >/dev/null 2>&1 || true
+check_udp2raw_ownership() {
+  UDP2RAW_BIN_OWNED=0
+  [ -d "$UDP2RAW_CONFIG_DIR" ] || return 0
+  for entry in "$UDP2RAW_CONFIG_DIR"/* "$UDP2RAW_CONFIG_DIR"/.[!.]* "$UDP2RAW_CONFIG_DIR"/..?*; do
+    [ -e "$entry" ] || [ -L "$entry" ] || continue
+    case "${entry##*/}" in
+      server|client) check_managed_file "$entry" ;;
+      *) fail "unexpected UDP2RAW configuration file; use LINK42_KEEP_MIDDLEWARE=1" ;;
+    esac
+  done
+  # A configured binary path alone does not mean that the plugin was installed.
+  quoted_binary="$(shell_quote "$UDP2RAW_BIN")"
+  check_managed_file "$UDP2RAW_LIBEXEC"
+  if [ -f "$UDP2RAW_LIBEXEC" ]; then
+    grep -Fxq "config_dir=$(shell_quote "$UDP2RAW_CONFIG_DIR")" "$UDP2RAW_LIBEXEC" ||
+      fail "UDP2RAW wrapper belongs to another installation"
+    # 0.6.34 embedded the binary in exec instead of assigning bin.
+    if ! grep -Fxq "bin=$quoted_binary" "$UDP2RAW_LIBEXEC" &&
+       ! grep -Fxq "exec $quoted_binary \"\$@\"" "$UDP2RAW_LIBEXEC"; then
+      fail "UDP2RAW wrapper uses a different binary"
+    fi
+    UDP2RAW_BIN_OWNED=1
+  fi
+  for mode in server client; do
+    template="/etc/systemd/system/link42-udp2raw-$mode@.service"
+    check_managed_file "$template"
+    [ -f "$template" ] || continue
+    if [ "$UDP2RAW_BIN_OWNED" != 1 ] || ! command -v systemctl >/dev/null 2>&1 ||
+       ! grep -Fxq "Description=Link42 udp2raw $mode instance %i" "$template" ||
+       ! grep -Fxq "ExecStart=$UDP2RAW_LIBEXEC $mode %i" "$template"; then
+      fail "unverified UDP2RAW service template; use LINK42_KEEP_MIDDLEWARE=1"
+    fi
+    for override in /etc/systemd/system/link42-udp2raw-"$mode"@?*.service; do
+      [ -e "$override" ] || [ -L "$override" ] || continue
+      fail "unexpected instance-specific UDP2RAW service; use LINK42_KEEP_MIDDLEWARE=1"
     done
-    for unit in $(systemctl list-unit-files 'link42-udp2raw-*.service' --no-legend --no-pager --plain 2>/dev/null | awk '$1 ~ /^link42-udp2raw-[a-z]+@[A-Za-z0-9_.:-]+[.]service$/ {print $1}'); do
-      [ -n "$unit" ] || continue
-      systemctl disable --now "$unit" >/dev/null 2>&1 || true
+  done
+  for script in /etc/init.d/link42-udp2raw-*; do
+    [ -e "$script" ] || [ -L "$script" ] || continue
+    check_managed_file "$script"
+    suffix="${script##*/link42-udp2raw-}"
+    mode="${suffix%%-*}"
+    instance="${suffix#*-}"
+    case "$mode" in client|server) ;; *) fail "unrecognized UDP2RAW service" ;; esac
+    case "$instance" in ''|*[!A-Za-z0-9_.:-]*) fail "unrecognized UDP2RAW instance" ;; esac
+    if [ "$SERVICE_BACKEND" != openwrt-procd ] || [ ! -x "$script" ] ||
+       ! grep -Fxq "MODE=$(shell_quote "$mode")" "$script" ||
+       ! grep -Fxq "INSTANCE=$(shell_quote "$instance")" "$script" ||
+       ! grep -Fxq "CONFIG=$(shell_quote "$UDP2RAW_CONFIG_DIR/$mode")" "$script" ||
+       ! grep -Fxq "UDP2RAW_BIN=$quoted_binary" "$script"; then
+      fail "UDP2RAW init script belongs to another installation"
+    fi
+    UDP2RAW_BIN_OWNED=1
+  done
+}
+
+uninstall_udp2raw_systemd() {
+  if [ -f /etc/systemd/system/link42-udp2raw-server@.service ] ||
+     [ -f /etc/systemd/system/link42-udp2raw-client@.service ]; then
+    loaded="$(systemctl list-units --all 'link42-udp2raw-*.service' --no-legend --no-pager --plain)"
+    enabled="$(systemctl list-unit-files 'link42-udp2raw-*.service' --no-legend --no-pager --plain)"
+    units="$(printf '%s\n' "$loaded" "$enabled" | awk '
+      $1 ~ /^link42-udp2raw-(server|client)@[A-Za-z0-9_.:-]+[.]service$/ && !seen[$1]++ {print $1}
+    ')"
+    for unit in $units; do
+      [ -f "/etc/systemd/system/${unit%%@*}@.service" ] || continue
+      [ ! -e "/etc/systemd/system/$unit" ] || fail "unexpected instance-specific UDP2RAW service"
+      systemctl disable --now "$unit"
       systemctl reset-failed "$unit" >/dev/null 2>&1 || true
     done
   fi
   rm -f /etc/systemd/system/link42-udp2raw-server@.service
   rm -f /etc/systemd/system/link42-udp2raw-client@.service
   rm -f "$UDP2RAW_LIBEXEC"
-  if command -v systemctl >/dev/null 2>&1; then
-    systemctl daemon-reload >/dev/null 2>&1 || true
+  if [ "$UDP2RAW_BIN_OWNED" = 1 ] && command -v systemctl >/dev/null 2>&1; then
+    systemctl daemon-reload
   fi
 }
 
@@ -797,32 +1021,55 @@ uninstall_udp2raw_openwrt() {
     [ -e "$script" ] || continue
     check_regular_target "$script"
     check_owned_path "$script"
-    "$script" stop >/dev/null 2>&1 || true
-    "$script" disable >/dev/null 2>&1 || true
+    if "$script" status >/dev/null 2>&1; then "$script" stop; fi
+    if "$script" enabled >/dev/null 2>&1; then "$script" disable; fi
     rm -f "$script"
   done
 }
 
+strip_mimic_filters() {
+  awk '
+    /^# BEGIN Link42 managed mimic filters$/ {if (inside) exit 1; inside=1; next}
+    /^# END Link42 managed mimic filters$/ {if (!inside) exit 1; inside=0; next}
+    !inside {print}
+    END {if (inside) exit 1}
+  ' "$1" || fail "invalid managed mimic block"
+}
+
 uninstall_mimic_systemd() {
-  for config in "$MIMIC_CONFIG_DIR"/*; do
-    [ -d "$config" ] || continue
-    reject_symlink_path "$config"
+  if [ -d "$MIMIC_CONFIG_DIR" ] && ! registered LINK42_MIMIC_SYSTEM_CONFIG_DIR &&
+     [ "$MIMIC_SYSTEM_CONFIG_DIR" != /etc/mimic ]; then
+    fail "unregistered mimic system configuration directory"
+  fi
+  for config in "$MIMIC_CONFIG_DIR"/* "$MIMIC_CONFIG_DIR"/.[!.]* "$MIMIC_CONFIG_DIR"/..?*; do
+    [ -e "$config" ] || [ -L "$config" ] || continue
+    check_install_directory "$config"
     iface="${config##*/}"
     case "$iface" in ''|*[!A-Za-z0-9_.:-]*) fail "invalid mimic interface" ;; esac
+    for snippet in "$config"/* "$config"/.[!.]* "$config"/..?*; do
+      [ -e "$snippet" ] || [ -L "$snippet" ] || continue
+      check_managed_file "$snippet"
+      case "$snippet" in
+        *.conf|*.paused) ;;
+        *) fail "unexpected mimic configuration file; use LINK42_KEEP_MIDDLEWARE=1" ;;
+      esac
+      snippet_name="${snippet##*/}"
+      case "${snippet_name%.*}" in ''|.|..|*[!A-Za-z0-9_.:-]*) fail "invalid mimic instance" ;; esac
+      grep -Fxq "# instance ${snippet_name%.*}" "$snippet" ||
+        fail "unverified mimic snippet; use LINK42_KEEP_MIDDLEWARE=1"
+    done
     system_config="$MIMIC_SYSTEM_CONFIG_DIR/$iface.conf"
-    check_regular_target "$system_config"
+    check_managed_file "$system_config"
     [ -f "$system_config" ] || continue
-    check_owned_path "$system_config"
+    if [ "$1" = check ]; then
+      strip_mimic_filters "$system_config" >/dev/null
+      continue
+    fi
     # A system mimic instance can contain user filters alongside Link42 rules.
     # Keep the original mode and owner, and fail closed on an incomplete block.
     prepare_write "$system_config"
     cp -p "$system_config" "$staged_write"
-    awk '
-      /^# BEGIN Link42 managed mimic filters$/ {if (inside) exit 1; inside=1; next}
-      /^# END Link42 managed mimic filters$/ {if (!inside) exit 1; inside=0; next}
-      !inside {print}
-      END {if (inside) exit 1}
-    ' "$system_config" > "$staged_write" || fail "invalid managed mimic block"
+    strip_mimic_filters "$system_config" > "$staged_write"
     if ! grep -q '^# BEGIN Link42 managed mimic filters$' "$system_config"; then
       rm -f "$staged_write"
     elif grep -q '[^[:space:]]' "$staged_write"; then
@@ -852,7 +1099,9 @@ uninstall_middleware() {
     uninstall_udp2raw_systemd
     uninstall_udp2raw_openwrt
     rm -rf "$UDP2RAW_CONFIG_DIR"
-    if [ "$UDP2RAW_BIN" = /usr/local/bin/udp2raw ] &&
+    if [ "$UDP2RAW_BIN_OWNED" != 1 ]; then
+      log "keeping unverified UDP2RAW binary"
+    elif [ "$UDP2RAW_BIN" = /usr/local/bin/udp2raw ] &&
        { [ -e /etc/udp2raw/server ] || [ -e /etc/udp2raw/client ] || [ -e /usr/local/bin/udp2raw-menu ]; }; then
       log "keeping shared UDP2RAW binary for the standalone installation"
     else
@@ -860,7 +1109,7 @@ uninstall_middleware() {
     fi
   fi
   if [ -d "$MIMIC_CONFIG_DIR" ]; then
-    uninstall_mimic_systemd
+    uninstall_mimic_systemd apply
     rm -rf "$MIMIC_CONFIG_DIR"
   fi
   rmdir "$MIDDLEWARE_DIR" >/dev/null 2>&1 || true
@@ -871,23 +1120,26 @@ uninstall_agent() {
     log "no Agent environment found at $ENV_FILE; keeping unverified files"
     return 0
   fi
-  grep -Eq '^(export )?LINK42_NODE_ID=' "$ENV_FILE" || fail "unrecognized Agent environment"
-  [ "${LINK42_AGENT_SERVICE_NAME:-$SERVICE_NAME}" = "$SERVICE_NAME" ] ||
-    fail "Agent environment belongs to another service"
   check_install_directory "$INSTALL_DIR"
   check_install_directory "$(dirname "$BIN_PATH")"
-  check_regular_target "$BIN_PATH"
-  check_regular_target "$ENV_DIR/load-env.sh"
+  detect_service_backend
+  select_service_unit
+  check_file_layout
   check_source_layout
+  check_existing_installation
   if [ "$KEEP_MIDDLEWARE" != 1 ]; then
     check_install_directory "$UDP2RAW_CONFIG_DIR"
     check_install_directory "$MIMIC_CONFIG_DIR"
     check_install_directory "$MIMIC_SYSTEM_CONFIG_DIR"
-    check_regular_target "$UDP2RAW_BIN"
+    check_managed_file "$UDP2RAW_BIN"
     check_install_directory "$(dirname "$UDP2RAW_BIN")"
   fi
   acquire_install_lock
-  detect_service_backend
+  check_existing_installation
+  if [ "$KEEP_MIDDLEWARE" != 1 ]; then
+    check_udp2raw_ownership
+    uninstall_mimic_systemd check
+  fi
   case "$SERVICE_BACKEND" in
     systemd) uninstall_systemd_service ;;
     openrc) uninstall_openrc_service ;;
@@ -939,7 +1191,7 @@ INPUT_LINK42_LOG_LEVEL="${LINK42_LOG_LEVEL-}"
 
 if [ -f "$ENV_FILE" ]; then
   load_env_file "$ENV_FILE"
-  # Reinstall on the previously recorded paths, unless explicitly overridden.
+  # Keep explicit input for comparison with the registered paths before any write.
   INSTALL_DIR="$(normalize_install_path "${INPUT_LINK42_INSTALL_DIR:-${LINK42_INSTALL_DIR:-$INSTALL_DIR}}")"
   BIN_PATH="$(normalize_install_path "${INPUT_LINK42_AGENT_BIN:-${LINK42_AGENT_BIN:-$BIN_PATH}}")"
   UDP2RAW_BIN="$(normalize_install_path "${INPUT_LINK42_UDP2RAW_BIN:-${LINK42_UDP2RAW_BIN:-$UDP2RAW_BIN}}")"
@@ -1051,6 +1303,9 @@ detect_service_backend
 if [ "$SERVICE_BACKEND" = "none" ]; then
   fail "no supported service manager found; install systemd, OpenRC, or OpenWrt procd first"
 fi
+select_service_unit
+check_file_layout
+check_existing_installation
 
 if [ "$SERVICE_BACKEND" = openwrt-procd ]; then
   for tool in ifup ifdown; do
@@ -1430,20 +1685,22 @@ write_env_file() {
 }
 
 stop_existing_service() {
+  # A rejected stop precedes every file mutation. Do not retry it, disable
+  # the old service or start a second copy from the EXIT rollback hook.
   case "$SERVICE_BACKEND" in
     systemd)
       if [ -f "$SERVICE_UNIT_PATH" ] || systemctl is-active --quiet "$SERVICE_NAME.service"; then
-        systemctl stop "$SERVICE_NAME.service" || return 1
+        systemctl stop "$SERVICE_NAME.service" || { INSTALL_MUTATED=0; return 1; }
       fi
       ;;
     openrc)
       if rc-service "$SERVICE_NAME" status >/dev/null 2>&1; then
-        rc-service "$SERVICE_NAME" stop || return 1
+        rc-service "$SERVICE_NAME" stop || { INSTALL_MUTATED=0; return 1; }
       fi
       ;;
     openwrt-procd)
       if [ -x "$SERVICE_UNIT_PATH" ] && "$SERVICE_UNIT_PATH" status >/dev/null 2>&1; then
-        "$SERVICE_UNIT_PATH" stop || return 1
+        "$SERVICE_UNIT_PATH" stop || { INSTALL_MUTATED=0; return 1; }
       fi
       ;;
   esac
@@ -1540,8 +1797,7 @@ stop_service() {
 }
 
 reload_service() {
-  stop
-  start
+  stop && start
 }
 
 status_service() {
