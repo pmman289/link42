@@ -151,11 +151,12 @@ def _split_csv(value: str) -> list[str]:
 
 def _parse_int(value: str, field_name: str, line_no: int, warnings: list[str]) -> Optional[int]:
     """解析整数字段，失败时把警告写入解析结果而不是直接中断导入。"""
-    try:
-        return int(value)
-    except ValueError:
+    # ListenPort、MTU 和 PersistentKeepalive 均是有界的十进制字段。
+    # 老版本 Python 不限制 int() 输入长度，先限制文本再转换。
+    if not 1 <= len(value) <= 10 or not value.isascii() or not value.isdecimal():
         warnings.append(f"Line {line_no}: invalid integer for {field_name}")
         return None
+    return int(value)
 
 
 def _apply_interface_field(

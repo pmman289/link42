@@ -60,7 +60,7 @@ def read_network(run: CommandRunner, uci: str) -> str:
 
 
 def network_sections(output: str) -> dict[str, dict[str, str]]:
-    """只保留识别配置归属所需的字段，兼容命名和匿名 section。"""
+    """只解析归属和端口台账所需的非敏感字段，兼容命名和匿名 section。"""
 
     sections: dict[str, dict[str, str]] = {}
     for line in output.splitlines():
@@ -68,8 +68,10 @@ def network_sections(output: str) -> dict[str, dict[str, str]]:
         if not equals or not key.startswith("network."):
             continue
         name, _, field = key.removeprefix("network.").partition(".")
-        if name and field in ("", "proto", "link42_gre_name"):
-            sections.setdefault(name, {})[field] = value.strip("'")
+        if name and field in ("", "proto", "link42_gre_name", "listen_port"):
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+                value = value[1:-1]
+            sections.setdefault(name, {})[field] = value
     return sections
 
 

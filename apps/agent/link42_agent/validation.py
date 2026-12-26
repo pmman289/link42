@@ -34,7 +34,7 @@ def managed_child_path(root: str | Path, *parts: str) -> Path:
     """返回受管目录内的路径，并拒绝父目录或目标符号链接逃逸。"""
 
     root_path = Path(root)
-    _reject_symlink_components(root_path)
+    reject_symlink_components(root_path)
     resolved_root = root_path.resolve(strict=False)
     candidate = root_path.joinpath(*parts)
     resolved_candidate = candidate.resolve(strict=False)
@@ -50,7 +50,7 @@ def managed_child_path(root: str | Path, *parts: str) -> Path:
     return candidate
 
 
-def _reject_symlink_components(path: Path) -> None:
+def reject_symlink_components(path: Path) -> None:
     """拒绝路径中已经存在的符号链接，避免受管根目录被替换后逃逸。"""
 
     current = Path(path.anchor or "/")
@@ -71,9 +71,9 @@ def ensure_managed_directory(path: str | Path, mode: int = 0o700) -> Path:
     """创建受管目录并在创建前后拒绝符号链接组件。"""
 
     directory = Path(path)
-    _reject_symlink_components(directory)
+    reject_symlink_components(directory)
     directory.mkdir(parents=True, exist_ok=True, mode=mode)
-    _reject_symlink_components(directory)
+    reject_symlink_components(directory)
     if directory.is_symlink() or not directory.is_dir():
         raise ValueError("managed directory is invalid")
     return directory
@@ -88,9 +88,9 @@ def atomic_write_text(path: Path, content: str, mode: int = 0o600) -> None:
 def atomic_write_bytes(path: Path, content: bytes, mode: int = 0o600) -> None:
     """在目标目录内原子写入字节，避免跟随目标符号链接或留下半文件。"""
 
-    _reject_symlink_components(path.parent)
+    reject_symlink_components(path.parent)
     path.parent.mkdir(parents=True, exist_ok=True)
-    _reject_symlink_components(path.parent)
+    reject_symlink_components(path.parent)
     descriptor, temporary_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
     temporary = Path(temporary_name)
     try:
@@ -110,7 +110,7 @@ def read_existing_bytes(path: Path, *, max_bytes: int = MAX_EXISTING_FILE_BYTES)
 
     if not 0 < max_bytes <= MAX_EXISTING_FILE_BYTES:
         raise ValueError("invalid managed file limit")
-    _reject_symlink_components(path.parent)
+    reject_symlink_components(path.parent)
     flags = os.O_RDONLY
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW

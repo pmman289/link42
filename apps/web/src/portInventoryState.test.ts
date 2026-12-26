@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { acknowledgePurpose, filterPorts, insertPort, isPortResult, parsePortRange, portKey } from "./portInventoryState";
+import { acknowledgePurpose, filterPorts, insertPort, isPortResult, parsePortRange, portKey, scanReadings } from "./portInventoryState";
 import type { PortInventoryEntry } from "./types";
 
 const port: PortInventoryEntry = {
@@ -43,4 +43,15 @@ it("用途保存只移除对应版本的草稿，较新的编辑和显式清空�
 
 it("节点结果中单条异常不会影响其他端口", () => {
   expect([{}, null, "n/a", port, { ...port, port: 0 }, { ...port, detected_process: {} }].filter(isPortResult)).toEqual([port]);
+});
+
+it("缺失来源、截断和超出请求范围的端口不会被解释为完整的空闲检查", () => {
+  const range = parsePortRange("51900", "52000");
+  expect(scanReadings({ ports: [] }, range)).toEqual({ readings: [], partial: false });
+  for (const flag of ["partial", "truncated"]) {
+    expect(scanReadings({ ports: [], [flag]: true }, range)).toEqual({ readings: [], partial: true });
+  }
+  const ports = [null, port, { ...port, port: 51899 }, { ...port, port: 52001 }];
+  expect(scanReadings({ ports }, range)).toEqual({ readings: [port], partial: true });
+  expect(() => scanReadings(null, range)).toThrow("端口列表无效");
 });

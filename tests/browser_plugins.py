@@ -230,6 +230,10 @@ def test_scan_results_require_explicit_registration_by_protocol(panel, browser, 
     expect(dialog).to_contain_text("没有匹配的端口记录")
     search.clear()
     expect(dialog).to_contain_text("暂无端口记录")
+    again = tasks.claim("scan", button(dialog, "扫描占用").click, range_start=51000, range_end=51999)
+    tasks.report(again, {"ports": [], "partial": True, "truncated": False})
+    expect(dialog).to_contain_text("未列出的端口仍可能被占用")
+    expect(dialog).to_contain_text("本次扫描未返回占用记录")
 
 
 def bird_file(name, content):

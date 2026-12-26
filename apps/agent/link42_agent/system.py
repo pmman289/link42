@@ -28,7 +28,7 @@ from .service_manager import (
     detect_service_manager,
 )
 from .commands import MAX_COMMAND_OUTPUT_BYTES, interface_is_absent, require_cleanup_success, run_bounded_command, subprocess_env
-from .validation import atomic_write_bytes, atomic_write_text, ensure_managed_directory, managed_child_path, read_existing_bytes, read_existing_text, validate_interface_name
+from .validation import atomic_write_bytes, atomic_write_text, ensure_managed_directory, managed_child_path, read_existing_bytes, read_existing_text, reject_symlink_components, validate_interface_name
 
 
 # wg-quick 默认配置目录；可通过环境变量覆盖，便于测试和非标准系统布局。
@@ -258,20 +258,15 @@ def _wireguard_candidates(wireguard_dir: str) -> Iterator[dict[str, Any] | None]
         yield None
         return
     try:
+        reject_symlink_components(Path(wireguard_dir))
         paths = sorted(path for path in Path(wireguard_dir).iterdir() if path.suffix == ".conf")
-    except OSError:
+    except (OSError, ValueError):
         yield None
         return
     for path in paths:
         try:
             path = managed_child_path(wireguard_dir, path.name)
-            if path.stat().st_size > WIREGUARD_CONFIG_MAX_BYTES:
-                yield None
-                continue
-            content = read_existing_text(path)
-            if len(content.encode("utf-8")) > WIREGUARD_CONFIG_MAX_BYTES:
-                yield None
-                continue
+            content = read_existing_bytes(path, max_bytes=WIREGUARD_CONFIG_MAX_BYTES).decode("utf-8")
             parsed = parsed_interface_to_dict(parse_wg_quick(content, name=path.stem))
             yield {
                 "path": str(path),

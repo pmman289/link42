@@ -6,7 +6,7 @@ import { Field } from "./Fields";
 import { portInventoryEntryFormRule } from "./formRules";
 import { prepareForm } from "./formValidation";
 import type { LatestWrites } from "./latestWrites";
-import { acknowledgePurpose, filterPorts, insertPort, isPortResult, parsePortRange, portKey, portSourceLabel } from "./portInventoryState";
+import { acknowledgePurpose, filterPorts, insertPort, parsePortRange, portKey, portSourceLabel, scanReadings } from "./portInventoryState";
 import { StaleRequestError } from "./requestGeneration";
 import type { AgentTaskStatus, PortInventory, PortInventoryEntry, PortInventorySetting, PortScanResult, Toast } from "./types";
 
@@ -68,13 +68,14 @@ export default function PortInventoryPanel({ nodeId, available, writes, execute,
 
   async function scan() {
     if (!available) return;
-    const task = await execute(parsePortRange(portRangeStart, portRangeEnd));
+    const range = parsePortRange(portRangeStart, portRangeEnd);
+    resetResults();
+    const task = await execute(range);
     if (task?.status !== "succeeded" || !active.current) return;
-    if (!Array.isArray(task.result?.ports)) throw new Error("节点返回的端口列表无效");
-    const results = task.result.ports.filter(isPortResult);
-    setPartial(Boolean(task.result.truncated) || results.length !== task.result.ports.length);
-    setPortScanResults(results);
-    notify("success", `扫描完成，收到 ${results.length} 条占用记录。`);
+    const { readings, partial } = scanReadings(task.result, range);
+    setPartial(partial);
+    setPortScanResults(readings);
+    notify(partial ? "info" : "success", `${partial ? "扫描结果不完整" : "扫描完成"}，收到 ${readings.length} 条占用记录。`);
   }
 
   async function saveRange() {
@@ -191,7 +192,7 @@ export default function PortInventoryPanel({ nodeId, available, writes, execute,
         </div>
       </section>
 
-      {partial && <p role="status">扫描结果不完整，只显示节点返回的有效记录。</p>}
+      {partial && <p role="status">扫描结果不完整。未列出的端口仍可能被占用，请核对节点的监听工具、配置文件权限或缩小扫描范围。</p>}
       {portScanResults && (
         <section className="portInventoryPanel">
           <div className="portInventoryPanelHeader">

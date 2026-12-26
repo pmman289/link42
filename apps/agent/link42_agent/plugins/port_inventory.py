@@ -6,13 +6,25 @@ import shutil
 from typing import Any
 
 from link42_common.agent_protocol import bounded_list_result
+from link42_wireguard import parse_wg_quick
 
+from ..openwrt_network import network_sections
 from ..system import WIREGUARD_CONFIG_MAX_BYTES, run_command
-from ..validation import managed_child_path, read_existing_text
+from ..validation import read_existing_bytes, reject_symlink_components
 from .base import AgentNodePlugin, AgentPluginContext
 
 
 PORT_SCAN_MAX_RESULTS = 2000
+
+
+class PortReadings(list[dict[str, Any]]):
+    """保留逐项列表，同时区别没有监听记录和数据源不可用。"""
+
+    partial: bool = False
+
+    def include(self, source: list[dict[str, Any]]) -> None:
+        self.extend(source)
+        self.partial |= getattr(source, "partial", False)
 
 
 class PortInventoryAgentPlugin(AgentNodePlugin):
@@ -46,9 +58,9 @@ class PortInventoryAgentPlugin(AgentNodePlugin):
 
         if action != "scan":
             raise ValueError(f"unsupported port inventory action: {action}")
-        range_start = int(payload.get("range_start") or 0)
-        range_end = int(payload.get("range_end") or 0)
-        if not 1 <= range_start <= 65535 or not 1 <= range_end <= 65535 or range_start > range_end:
+        range_start = payload.get("range_start")
+        range_end = payload.get("range_end")
+        if type(range_start) is not int or type(range_end) is not int or not 1 <= range_start <= range_end <= 65535:
             raise ValueError("invalid port range")
         ports = scan_ports(range_start, range_end, context.config.wireguard_dir)
         return bounded_list_result(
@@ -56,252 +68,208 @@ class PortInventoryAgentPlugin(AgentNodePlugin):
             metadata={
                 "plugin_type": self.type, "action": action,
                 "range_start": range_start, "range_end": range_end,
+                "partial": getattr(ports, "partial", False),
             },
         )
 
 
-def scan_ports(range_start: int, range_end: int, wireguard_dir: str) -> list[dict[str, Any]]:
-    """合并系统监听端口和 WireGuard 配置端口扫描结果。"""
+def scan_ports(range_start: int, range_end: int, wireguard_dir: str) -> PortReadings:
+    """同一协议、端口和来源只列一次，保留不同配置来源便于排查。"""
 
-    entries: dict[tuple[str, int, str], dict[str, Any]] = {}
-
-    for entry in scan_socket_listeners(range_start, range_end):
-        key = (entry["protocol"], int(entry["port"]), str(entry.get("detected_source") or "socket"))
-        entries[key] = entry
-
-    for entry in scan_wireguard_ports(range_start, range_end, wireguard_dir):
-        key = (entry["protocol"], int(entry["port"]), str(entry.get("detected_source") or "wireguard"))
-        entries[key] = entry
-
-    ordered = sorted(entries.values(), key=lambda item: (int(item["port"]), str(item["protocol"]), str(item.get("detected_source") or "")))
-    return ordered
+    entries = PortReadings()
+    entries.include(scan_socket_listeners(range_start, range_end))
+    entries.include(scan_wireguard_ports(range_start, range_end, wireguard_dir))
+    unique: dict[tuple[int, str, str], dict[str, Any]] = {}
+    for entry in entries:
+        key = entry["port"], entry["protocol"], entry["detected_source"]
+        if key not in unique or not unique[key]["detected_process"]:
+            unique[key] = entry
+    entries[:] = [unique[key] for key in sorted(unique)]
+    return entries
 
 
-def scan_socket_listeners(range_start: int, range_end: int) -> list[dict[str, Any]]:
-    """使用 ss 或 netstat 扫描系统当前监听的 TCP/UDP 端口。"""
+def _reading(protocol: str, port: int, source: str, process: str | None, pid: str | None) -> dict[str, Any]:
+    return {
+        "protocol": protocol,
+        "port": port,
+        "purpose": "",
+        "source": "scan",
+        "detected_process": process[:255] if process else None,
+        "detected_pid": pid,
+        "detected_source": source[:255],
+    }
 
-    if shutil.which("ss"):
-        result = run_command(["ss", "-H", "-lntup"], allow_failure=True)
+
+def _complete_lines(result: dict[str, Any]) -> str:
+    """命令输出达到上限时，末尾不完整的端口数字不能作为独立记录。"""
+
+    output = str(result.get("stdout") or "")
+    return output.rpartition("\n")[0] if result.get("truncated") else output
+
+
+def scan_socket_listeners(range_start: int, range_end: int) -> PortReadings:
+    """读取本机监听表。首选工具失败时尝试备用工具，绝不发起网络连接。"""
+
+    readings = PortReadings()
+    readings.partial = True
+    for command, parser in (
+        (["ss", "-H", "-lntup"], parse_ss_output),
+        (["netstat", "-lntup"], parse_netstat_output),
+    ):
+        if not shutil.which(command[0]):
+            continue
+        result = run_command(command, allow_failure=True)
         if result["returncode"] == 0:
-            return parse_ss_output(str(result.get("stdout") or ""), range_start, range_end)
-    if shutil.which("netstat"):
-        result = run_command(["netstat", "-lntup"], allow_failure=True)
-        if result["returncode"] == 0:
-            return parse_netstat_output(str(result.get("stdout") or ""), range_start, range_end)
-    return []
+            entries = parser(_complete_lines(result), range_start, range_end)
+            entries.partial |= bool(result.get("truncated"))
+            if not entries.partial:
+                return entries
+            readings.include(entries)
+    return readings
 
 
-def parse_ss_output(output: str, range_start: int, range_end: int) -> list[dict[str, Any]]:
-    """解析 ss -lntup 输出中的端口、协议和进程信息。"""
+def parse_ss_output(output: str, range_start: int, range_end: int) -> PortReadings:
+    """只识别本地地址列，避免误读对端端口和进程名中的数字。"""
 
-    entries: list[dict[str, Any]] = []
+    entries = PortReadings()
     for line in output.splitlines():
         parts = line.split()
-        if len(parts) < 6:
+        protocol = protocol_from_token(parts[0]) if parts else None
+        if not protocol:
             continue
-        protocol = protocol_from_token(parts[0])
-        if protocol is None:
-            continue
-        # ss -H -lntup has a fixed Local Address:Port column (index 4).
-        # Scanning the full row may mistake a peer address or process name
-        # containing ':<port>' for a listening local port.
-        port = port_from_address(parts[4])
-        if port is None or not range_start <= port <= range_end:
-            continue
-        process, pid = parse_process_info(line)
-        entries.append({
-            "protocol": protocol,
-            "port": port,
-            "purpose": "",
-            "source": "scan",
-            "detected_process": process,
-            "detected_pid": pid,
-            "detected_source": "socket",
-        })
+        port = port_from_address(parts[4]) if len(parts) >= 6 else None
+        if port is None:
+            entries.partial = True
+        elif range_start <= port <= range_end:
+            entries.append(_reading(protocol, port, "socket", *parse_process_info(line)))
     return entries
 
 
-def parse_netstat_output(output: str, range_start: int, range_end: int) -> list[dict[str, Any]]:
-    """解析 netstat -lntup 输出中的端口、协议和进程信息。"""
+def parse_netstat_output(output: str, range_start: int, range_end: int) -> PortReadings:
+    """兼容 IPv4、IPv6 和无进程信息的 BusyBox 输出。"""
 
-    entries: list[dict[str, Any]] = []
+    entries = PortReadings()
     for line in output.splitlines():
         parts = line.split()
-        if len(parts) < 4:
+        protocol = protocol_from_token(parts[0]) if parts else None
+        if not protocol:
             continue
-        protocol = protocol_from_token(parts[0])
-        if protocol is None:
-            continue
-        port = port_from_address(parts[3])
-        if port is None or not range_start <= port <= range_end:
-            continue
-        process = None
-        pid = None
-        if parts and "/" in parts[-1]:
-            pid, process = parts[-1].split("/", 1)
-        entries.append({
-            "protocol": protocol,
-            "port": port,
-            "purpose": "",
-            "source": "scan",
-            "detected_process": process,
-            "detected_pid": pid,
-            "detected_source": "socket",
-        })
+        port = port_from_address(parts[3]) if len(parts) >= 4 else None
+        if port is None:
+            entries.partial = True
+        elif range_start <= port <= range_end:
+            match = re.fullmatch(r"([0-9]{1,10})/(.+)", parts[-1])
+            pid, process = match.groups() if match else (None, None)
+            entries.append(_reading(protocol, port, "socket", process, pid))
     return entries
 
 
-def scan_wireguard_ports(range_start: int, range_end: int, wireguard_dir: str) -> list[dict[str, Any]]:
-    """从运行态、wg-quick 文件和 OpenWrt UCI 中扫描 WireGuard 监听端口。"""
+def scan_wireguard_ports(range_start: int, range_end: int, wireguard_dir: str) -> PortReadings:
+    """合并运行态、wg-quick 文件和 OpenWrt UCI 的本机监听端口。"""
 
-    entries: list[dict[str, Any]] = []
-    entries.extend(scan_wg_show_ports(range_start, range_end))
-    entries.extend(scan_wg_quick_config_ports(range_start, range_end, wireguard_dir))
-    entries.extend(scan_openwrt_uci_wireguard_ports(range_start, range_end))
+    entries = PortReadings()
+    entries.include(scan_wg_show_ports(range_start, range_end))
+    entries.include(scan_wg_quick_config_ports(range_start, range_end, wireguard_dir))
+    entries.include(scan_openwrt_uci_wireguard_ports(range_start, range_end))
     return entries
 
 
-def scan_wg_show_ports(range_start: int, range_end: int) -> list[dict[str, Any]]:
-    """通过 wg show all listen-port 扫描运行中的 WireGuard 监听端口。"""
+def scan_wg_show_ports(range_start: int, range_end: int) -> PortReadings:
+    """从 wg 的只读监听端口输出识别运行态。"""
 
+    entries = PortReadings()
     if not shutil.which("wg"):
-        return []
-    result = run_command(["wg", "show", "all", "listen-port"], allow_failure=True)
-    if result["returncode"] != 0:
-        return []
-    entries: list[dict[str, Any]] = []
-    for line in str(result.get("stdout") or "").splitlines():
-        parts = line.split()
-        if len(parts) < 2:
-            continue
-        try:
-            port = int(parts[1])
-        except ValueError:
-            continue
-        if range_start <= port <= range_end:
-            entries.append({
-                "protocol": "UDP",
-                "port": port,
-                "purpose": "",
-                "source": "scan",
-                "detected_process": "wireguard",
-                "detected_pid": None,
-                "detected_source": f"wg:{parts[0]}",
-            })
-    return entries
-
-
-def scan_wg_quick_config_ports(range_start: int, range_end: int, wireguard_dir: str) -> list[dict[str, Any]]:
-    """从 wg-quick 配置文件 ListenPort 字段中扫描 WireGuard 端口。"""
-
-    entries: list[dict[str, Any]] = []
-    root = Path(wireguard_dir)
-    if not root.exists():
         return entries
-    for path in sorted(root.glob("*.conf")):
-        try:
-            if path.is_symlink():
-                continue
-            path = managed_child_path(root, path.name)
-            if path.stat().st_size > WIREGUARD_CONFIG_MAX_BYTES:
-                continue
-            text = read_existing_text(path)
-        except (OSError, ValueError, UnicodeDecodeError):
+    result = run_command(["wg", "show", "all", "listen-port"], allow_failure=True)
+    entries.partial = result["returncode"] != 0 or bool(result.get("truncated"))
+    if result["returncode"] != 0:
+        return entries
+    for line in _complete_lines(result).splitlines():
+        parts = line.split()
+        if not parts:
             continue
-        match = re.search(r"(?im)^\s*ListenPort\s*=\s*(\d+)\s*$", text)
-        if not match:
-            continue
-        port = int(match.group(1))
-        if range_start <= port <= range_end:
-            entries.append({
-                "protocol": "UDP",
-                "port": port,
-                "purpose": "",
-                "source": "scan",
-                "detected_process": "wireguard",
-                "detected_pid": None,
-                "detected_source": str(path),
-            })
+        port = _port_number(parts[1]) if len(parts) == 2 else None
+        if port is None:
+            entries.partial = True
+        elif range_start <= port <= range_end:
+            entries.append(_reading("UDP", port, f"wg:{parts[0]}", "wireguard", None))
     return entries
 
 
-def scan_openwrt_uci_wireguard_ports(range_start: int, range_end: int) -> list[dict[str, Any]]:
-    """从 OpenWrt UCI network 配置中扫描 WireGuard listen_port。"""
+def scan_wg_quick_config_ports(range_start: int, range_end: int, wireguard_dir: str) -> PortReadings:
+    """复用导入解析器，只读取受管目录中 Interface 节的 ListenPort。"""
 
+    entries = PortReadings()
+    root = Path(wireguard_dir)
+    try:
+        reject_symlink_components(root)
+        paths = sorted(path for path in root.iterdir() if path.suffix == ".conf")
+    except FileNotFoundError:
+        return entries
+    except (OSError, ValueError):
+        entries.partial = True
+        return entries
+    for path in paths:
+        try:
+            data = read_existing_bytes(path, max_bytes=WIREGUARD_CONFIG_MAX_BYTES)
+            parsed = parse_wg_quick(data.decode("utf-8"), name=path.stem)
+        except (OSError, ValueError):
+            entries.partial = True
+            continue
+        port = parsed.listen_port
+        if any("ListenPort" in warning for warning in parsed.warnings) or (port is not None and not 0 <= port <= 65535):
+            entries.partial = True
+        if port is not None and range_start <= port <= range_end:
+            entries.append(_reading("UDP", port, str(path), "wireguard", None))
+    return entries
+
+
+def scan_openwrt_uci_wireguard_ports(range_start: int, range_end: int) -> PortReadings:
+    """仅识别类型和协议均匹配的命名或匿名 UCI 接口。"""
+
+    entries = PortReadings()
     if not shutil.which("uci"):
-        return []
+        return entries
     result = run_command(["uci", "show", "network"], allow_failure=True)
+    entries.partial = result["returncode"] != 0 or bool(result.get("truncated"))
     if result["returncode"] != 0:
-        return []
-    entries: list[dict[str, Any]] = []
-    section_types: dict[str, str] = {}
-    section_proto: dict[str, str] = {}
-    section_ports: dict[str, int] = {}
-    for line in str(result.get("stdout") or "").splitlines():
-        type_match = re.match(r"^network\.([^.]+)=interface$", line)
-        if type_match:
-            section_types[type_match.group(1)] = "interface"
+        return entries
+    sections = network_sections(_complete_lines(result))
+    for name, fields in sections.items():
+        if fields.get("") != "interface" or fields.get("proto") != "wireguard" or "listen_port" not in fields:
             continue
-        proto_match = re.match(r"^network\.([^.]+)\.proto='?([^']+)'?$", line)
-        if proto_match:
-            section_proto[proto_match.group(1)] = proto_match.group(2)
-            continue
-        port_match = re.match(r"^network\.([^.]+)\.listen_port='?(\d+)'?$", line)
-        if port_match:
-            section_ports[port_match.group(1)] = int(port_match.group(2))
-    for section, port in section_ports.items():
-        if section_types.get(section) == "interface" and section_proto.get(section) == "wireguard" and range_start <= port <= range_end:
-            entries.append({
-                "protocol": "UDP",
-                "port": port,
-                "purpose": "",
-                "source": "scan",
-                "detected_process": "wireguard",
-                "detected_pid": None,
-                "detected_source": f"uci:network.{section}.listen_port",
-            })
+        port = _port_number(fields["listen_port"])
+        if port is None:
+            entries.partial = True
+        elif range_start <= port <= range_end:
+            entries.append(_reading("UDP", port, f"uci:network.{name}.listen_port", "wireguard", None))
     return entries
 
 
 def protocol_from_token(token: str) -> str | None:
-    """把 ss/netstat 协议列转换为 TCP 或 UDP。"""
-
-    token = token.lower()
-    if token.startswith("tcp"):
+    protocol = token.lower()
+    if protocol in {"tcp", "tcp4", "tcp6"}:
         return "TCP"
-    if token.startswith("udp"):
+    if protocol in {"udp", "udp4", "udp6"}:
         return "UDP"
     return None
 
 
-def first_port_in_range(parts: list[str], range_start: int, range_end: int) -> int | None:
-    """从命令输出分片中找出第一个落在指定范围内的端口。"""
-
-    for part in parts:
-        port = port_from_address(part)
-        if port is not None and range_start <= port <= range_end:
-            return port
-    return None
+def _port_number(candidate: str) -> int | None:
+    if not 1 <= len(candidate) <= 5 or not candidate.isascii() or not candidate.isdecimal():
+        return None
+    port = int(candidate)
+    return port if port <= 65535 else None
 
 
 def port_from_address(value: str) -> int | None:
-    """从 address:port 或 [IPv6]:port 字符串末尾解析端口。"""
+    """从 address:port、IPv6 区域地址或通配地址末尾解析端口。"""
 
-    value = value.strip().strip(",")
-    if ":" not in value:
-        return None
-    candidate = value.rsplit(":", 1)[-1]
-    if not candidate.isdigit():
-        return None
-    return int(candidate)
+    address, sep, port = value.strip().strip(",").rpartition(":")
+    return _port_number(port) if sep and address else None
 
 
 def parse_process_info(line: str) -> tuple[str | None, str | None]:
-    """从 ss 输出行中提取监听进程名和 pid。"""
-
-    process_match = re.search(r'users:\(\("([^"]+)"', line)
-    pid_match = re.search(r"pid=(\d+)", line)
-    return (
-        process_match.group(1) if process_match else None,
-        pid_match.group(1) if pid_match else None,
-    )
+    process = re.search(r'users:\(\("([^"]+)"', line)
+    pid = re.search(r"(?:,|\s)pid=([0-9]{1,10})\b", line)
+    return (process.group(1) if process else None, pid.group(1) if pid else None)

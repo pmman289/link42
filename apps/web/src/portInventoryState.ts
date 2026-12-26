@@ -62,3 +62,13 @@ export function isPortResult(value: unknown): value is PortScanResult {
     && [item.source, item.detected_pid, item.detected_process, item.detected_source, item.purpose]
       .every((field) => field == null || typeof field === "string");
 }
+
+/** 兼容旧 Agent 只报告 truncated。只允许登记当前请求区间里的有效记录。 */
+export function scanReadings(result: Record<string, unknown> | null, range: ReturnType<typeof parsePortRange>) {
+  if (!Array.isArray(result?.ports)) throw new Error("节点返回的端口列表无效");
+  const readings = result.ports.filter(isPortResult).filter(({ port }) => (
+    range.range_start <= port && port <= range.range_end
+  ));
+  const partial = Boolean(result.partial || result.truncated) || readings.length !== result.ports.length;
+  return { readings, partial };
+}
