@@ -8,7 +8,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from . import models
-from .connection_state import set_extra_value
+from .connection_state import _previous_name, active_interface_name as active_interface_name, set_extra_value
 from .database import ensure_sqlite_transaction
 from .task_queue import ConfigTarget, find_config_task
 
@@ -19,18 +19,6 @@ _DEVICE_WRITES = (
 _MIDDLEWARE_CLEANUP = (
     "middleware.udp2raw.stop", "middleware.udp2raw.delete", "middleware.mimic.stop", "middleware.mimic.delete",
 )
-
-
-def _previous_name(extras: object) -> str | None:
-    if isinstance(extras, dict) and isinstance(extras.get("previous_interface_name"), str):
-        return extras["previous_interface_name"].strip() or None
-    return None
-
-
-def active_interface_name(interface: models.WireGuardInterface) -> str:
-    """改名待部署时，查询、停止和删除仍针对已在节点上使用的名称。"""
-
-    return _previous_name(interface.extras) or interface.name
 
 
 def _active_node_writes(node_id: int, types: tuple[str, ...]):

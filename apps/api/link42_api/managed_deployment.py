@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from base64 import b64encode
+from ipaddress import IPv4Address, IPv6Address, ip_address
 from secrets import token_bytes
 
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
@@ -50,7 +51,7 @@ def get_replace_interface(
 
     if interface_id is None:
         return None
-    interface = db.get(models.WireGuardInterface, interface_id)
+    interface = db.get(models.WireGuardInterface, interface_id, with_for_update=True, populate_existing=True)
     if interface is None or interface.node_id != node_id:
         raise HTTPException(status_code=404, detail="replace interface not found")
     if interface.source != "imported" or interface.managed:
@@ -59,10 +60,25 @@ def get_replace_interface(
     return interface
 
 
+def _endpoint_identity(host: str) -> IPv4Address | IPv6Address | str:
+    """只比较地址本身，不经 DNS。IPv6 的接口作用域区分大小写。"""
+
+    value = host.strip()
+    if value.startswith("[") and value.endswith("]") and ":" in value:
+        value = value[1:-1]
+    try:
+        return ip_address(value)
+    except ValueError:
+        return value.removesuffix(".").casefold()
+
+
 def endpoint_points_to_node(endpoint_host: str | None, node: models.Node) -> bool:
     """判断旧导入配置中的 Endpoint 是否指向目标节点地址。"""
 
-    return bool(endpoint_host and endpoint_host in node_endpoint_hosts(node))
+    if not endpoint_host:
+        return False
+    target = _endpoint_identity(endpoint_host)
+    return bool(target) and any(target == _endpoint_identity(host) for host in node_endpoint_hosts(node))
 
 
 def node_endpoint_hosts(node: models.Node) -> list[str]:
@@ -76,7 +92,7 @@ def node_endpoint_hosts(node: models.Node) -> list[str]:
     ]
     hosts: list[str] = []
     for value in values:
-        if value and value not in hosts:
+        if isinstance(value, str) and value and value not in hosts:
             hosts.append(value)
     return hosts
 

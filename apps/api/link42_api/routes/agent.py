@@ -212,7 +212,7 @@ def agent_task_result(
 
     # import_scan 的结果由 Agent 返回候选配置，API 在这里转存为 ImportCandidate。
     if task.type == WIREGUARD_TASKS.import_scan and reported_status == "succeeded":
-        partial = merge_import_scan(db, payload.node_id, reported_result)
+        partial = merge_import_scan(db, payload.node_id, reported_result, scan=task)
         if partial and reported_result.get("partial") is not True:
             task.result = {**reported_result, "partial": True}
 

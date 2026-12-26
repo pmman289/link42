@@ -80,8 +80,12 @@ def create_managed_link(
         raise HTTPException(status_code=400, detail="peer node must be different")
     validate_wireguard_ipv6_mtu(payload.mtu, payload.local_tunnel_ips, payload.peer_tunnel_ips)
 
-    local_node = require_online_node(db, node_id)
-    peer_node = require_online_node(db, payload.peer_node_id)
+    # 两端都锁定后再检查导入记录，防止另一请求已经接管该记录或复用接口名称。
+    nodes = {
+        identifier: require_online_node(db, identifier, writing=True)
+        for identifier in sorted((node_id, payload.peer_node_id))
+    }
+    local_node, peer_node = nodes[node_id], nodes[payload.peer_node_id]
     replace_local = get_replace_interface(db, payload.replace_local_interface_id, node_id)
     replace_peer = get_replace_interface(db, payload.replace_peer_interface_id, payload.peer_node_id)
     replace_local_peer = get_unique_peer(replace_local.id, db) if replace_local else None
@@ -404,7 +408,7 @@ def delete_managed_link(
             cancel_pending_config_tasks(
                 db, interface, middleware_deployment_types(middleware["type"]), "managed link deleted",
             )
-        mark_import_candidate_available_for_interface(db, interface)
+        mark_import_candidate_available_for_interface(db, interface, remove=delete_node_config)
         if delete_node_config and should_delete_node_config_file(interface):
             enqueue_interface_task_once(
                 db, interface, WIREGUARD_TASKS.delete_config,

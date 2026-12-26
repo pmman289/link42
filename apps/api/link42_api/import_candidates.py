@@ -1,12 +1,15 @@
 """WireGuard 扫描候选的规范化、批量合并和重新导入。"""
 from __future__ import annotations
 
-from typing import Any
+from datetime import datetime
+from typing import Any, TypeGuard
 
-from sqlalchemy import select
+from link42_common.connection_types import WIREGUARD_TASKS
+from sqlalchemy import ColumnElement, select
 from sqlalchemy.orm import Session, load_only
 
 from . import models
+from .database import ensure_sqlite_transaction
 from .schemas import validation
 from .wireguard_service import split_endpoint
 
@@ -17,30 +20,52 @@ MAX_SCAN_CANDIDATES = 1000
 def mark_import_candidate_available_for_interface(
     db: Session,
     interface: models.WireGuardInterface,
+    *,
+    remove: bool = False,
 ) -> bool:
-    """删除导入配置时释放原扫描候选，允许用户再次导入同一 wg-quick 文件。"""
+    """撤销观察时释放候选。同步清理文件时原扫描结果已经失效，须重新扫描。"""
 
     if interface.source != "imported" or not interface.import_path:
         return False
+    ensure_sqlite_transaction(db, immediate=True)
     candidate = db.scalar(
-        select(models.ImportCandidate).where(
+        select(models.ImportCandidate)
+        .options(load_only(models.ImportCandidate.id, models.ImportCandidate.imported))
+        .where(
             models.ImportCandidate.node_id == interface.node_id,
             models.ImportCandidate.path == interface.import_path,
             models.ImportCandidate.imported.is_(True),
         )
+        .with_for_update()
+        .execution_options(populate_existing=True)
     )
     if candidate is None:
         return False
-    candidate.imported = False
+    if remove:
+        db.delete(candidate)
+    else:
+        candidate.imported = False
     return True
 
 
-def existing_interface_names(db: Session, node_id: int) -> set[str]:
-    """同一节点上的各协议设备共用接口名。"""
+def existing_interface_names(
+    db: Session, node_id: int, *, scan_started_at: datetime | None = None,
+) -> set[str]:
+    """同一节点上的各协议设备共用接口名，正在清理的文件也不能重新缓存。"""
 
     names = select(models.WireGuardInterface.name).where(models.WireGuardInterface.node_id == node_id)
     endpoints = select(models.ConnectionEndpoint.interface_name).where(models.ConnectionEndpoint.node_id == node_id)
-    return set(db.scalars(names.union(endpoints)))
+    reserved = set(db.scalars(names.union(endpoints)))
+    task = models.AgentTask
+    active: ColumnElement[bool] = task.status.in_(["pending", "running"])
+    if scan_started_at is not None:
+        # 同轮领取的删除任务可能先上报成功。扫描结果只代表开始读取时的文件。
+        active = active | ((task.status == "succeeded") & (task.finished_at >= scan_started_at))
+    cleanup = select(task.payload).where(task.node_id == node_id, task.type == WIREGUARD_TASKS.delete_config, active)
+    for payload in db.scalars(cleanup):
+        if isinstance(payload, dict) and isinstance(payload.get("interface_name"), str):
+            reserved.add(payload["interface_name"])
+    return reserved
 
 
 def imported_extras(parsed: dict[str, Any]) -> dict[str, Any]:
@@ -48,6 +73,86 @@ def imported_extras(parsed: dict[str, Any]) -> dict[str, Any]:
 
     extra = parsed.get("extras")
     return {"imported_fields": extra} if isinstance(extra, dict) and extra else {}
+
+
+def _single_line(value: str, limit: int) -> bool:
+    # 与 wg-quick 渲染器使用相同的换行边界，包括 Unicode 行、段分隔符。
+    return len(value) <= limit and not any(
+        ord(ch) < 32 or ch in "\x7f\x85\u2028\u2029" or 0xD800 <= ord(ch) <= 0xDFFF for ch in value
+    )
+
+
+def valid_import_path(path: object) -> TypeGuard[str]:
+    return isinstance(path, str) and bool(path.strip()) and _single_line(path, 512)
+
+
+def valid_import_config(value: object) -> TypeGuard[str]:
+    if not isinstance(value, str) or "\x00" in value or len(value) > MAX_CONFIG_BYTES:
+        return False
+    try:
+        return len(value.encode("utf-8")) <= MAX_CONFIG_BYTES
+    except UnicodeEncodeError:
+        return False
+
+
+def _key(value: object, label: str) -> str | None:
+    # 此处直接处理 Agent 的 JSON，不能依赖 Pydantic 已将密钥校验为字符串。
+    if value is None:
+        return None
+    if not isinstance(value, str) or not _single_line(value, 128):
+        raise ValueError(f"invalid import candidate {label}")
+    return validation._validate_wireguard_key(value, label)
+
+
+def _endpoint(value: object) -> str | None:
+    """保留旧版只有主机的导入，拒绝把显式的坏端口静默转换成缺省端口。"""
+
+    if value is None:
+        return None
+    # 255 字符的主机后还可以带冒号和 5 位十进制端口。
+    if not isinstance(value, str) or not _single_line(value, 261):
+        raise ValueError("invalid import candidate endpoint")
+    host, port = split_endpoint(value)
+    if not host or validation._validate_endpoint_host(host) != host or (value.startswith("[") and ":" not in host):
+        raise ValueError("invalid import candidate endpoint host")
+    if port is None:
+        if value not in (host, f"[{host}]"):
+            raise ValueError("invalid import candidate endpoint port")
+    else:
+        digits = value.rpartition(":")[2]
+        if not digits.isascii() or not digits.isdecimal() or not 1 <= port <= 65535:
+            raise ValueError("invalid import candidate endpoint port")
+    return value
+
+
+def _warnings(value: object) -> list[str]:
+    if not isinstance(value, list) or any(
+        not isinstance(item, str) or not _single_line(item, 500) for item in value[:100]
+    ):
+        raise ValueError("invalid import candidate warnings")
+    return validation.redact_wireguard_response_secrets(value[:100])
+
+
+def _peer(peer: object) -> dict[str, Any]:
+    if not isinstance(peer, dict):
+        raise ValueError("invalid import candidate peer")
+    allowed = peer.get("allowed_ips", [])
+    if not isinstance(allowed, list) or len(allowed) > 256 or any(
+        not isinstance(item, str) or not _single_line(item, 128) for item in allowed
+    ):
+        raise ValueError("invalid import candidate allowed_ips")
+    keepalive = peer.get("persistent_keepalive")
+    if keepalive is not None and (type(keepalive) is not int or not 0 <= keepalive <= 65535):
+        raise ValueError("invalid import candidate keepalive")
+    return {
+        "public_key": _key(peer.get("public_key"), "WireGuard public key"),
+        "preshared_key": _key(peer.get("preshared_key"), "WireGuard preshared key"),
+        "allowed_ips": validation._validate_cidrs(allowed),
+        "endpoint": _endpoint(peer.get("endpoint")),
+        "persistent_keepalive": keepalive,
+        "extras": peer.get("extras") if isinstance(peer.get("extras"), dict) else {},
+        "warnings": _warnings(peer.get("warnings", [])),
+    }
 
 
 def normalize_import_candidate_parsed(value: Any) -> dict[str, Any] | None:
@@ -65,11 +170,9 @@ def normalize_import_candidate_parsed(value: Any) -> dict[str, Any] | None:
             return None
         name = validation._validate_linux_interface_name(value["name"])
         raw = value.get("raw_config")
-        if raw is not None and (not isinstance(raw, str) or len(raw.encode("utf-8")) > MAX_CONFIG_BYTES):
+        if name != value["name"] or (raw is not None and not valid_import_config(raw)):
             return None
-        private_key = value.get("private_key")
-        if private_key is not None:
-            private_key = validation._validate_wireguard_key(private_key, "WireGuard private key")
+        private_key = _key(value.get("private_key"), "WireGuard private key")
 
         def text_list(key: str, max_items: int = 128, max_length: int = 4096) -> list[str]:
             items = value.get(key, [])
@@ -77,7 +180,7 @@ def normalize_import_candidate_parsed(value: Any) -> dict[str, Any] | None:
                 raise ValueError(f"invalid import candidate {key}")
             normalized: list[str] = []
             for item in items:
-                if not isinstance(item, str) or len(item) > max_length or any(ord(char) < 0x20 or ord(char) == 0x7F for char in item):
+                if not isinstance(item, str) or not _single_line(item, max_length):
                     raise ValueError(f"invalid import candidate {key}")
                 normalized.append(item)
             return normalized
@@ -101,57 +204,14 @@ def normalize_import_candidate_parsed(value: Any) -> dict[str, Any] | None:
         mtu = optional_int("mtu", 576, 9000)
         table = value.get("table")
         fwmark = value.get("fwmark")
-        if table is not None and (not isinstance(table, str) or len(table) > 64 or any(ord(char) < 0x20 or ord(char) == 0x7F for char in table)):
+        if table is not None and (not isinstance(table, str) or not _single_line(table, 64)):
             raise ValueError("invalid import candidate table")
-        if fwmark is not None and (not isinstance(fwmark, str) or len(fwmark) > 64 or any(ord(char) < 0x20 or ord(char) == 0x7F for char in fwmark)):
+        if fwmark is not None and (not isinstance(fwmark, str) or not _single_line(fwmark, 64)):
             raise ValueError("invalid import candidate fwmark")
 
         peers_value = value.get("peers", [])
         if not isinstance(peers_value, list) or len(peers_value) > 128:
             raise ValueError("invalid import candidate peers")
-        peers: list[dict[str, Any]] = []
-        for peer in peers_value:
-            if not isinstance(peer, dict):
-                raise ValueError("invalid import candidate peer")
-            public_key = peer.get("public_key")
-            if public_key is not None:
-                public_key = validation._validate_wireguard_key(public_key, "WireGuard public key")
-            preshared_key = peer.get("preshared_key")
-            if preshared_key is not None:
-                preshared_key = validation._validate_wireguard_key(preshared_key, "WireGuard preshared key")
-            allowed_ips_value = peer.get("allowed_ips", [])
-            if not isinstance(allowed_ips_value, list) or len(allowed_ips_value) > 256:
-                raise ValueError("invalid import candidate allowed_ips")
-            if any(not isinstance(item, str) for item in allowed_ips_value):
-                raise ValueError("invalid import candidate allowed_ips")
-            allowed_ips = validation._validate_cidrs(allowed_ips_value)
-            endpoint = peer.get("endpoint")
-            if endpoint is not None:
-                if not isinstance(endpoint, str) or len(endpoint) > 255 or any(ord(char) < 0x20 or ord(char) == 0x7F for char in endpoint):
-                    raise ValueError("invalid import candidate endpoint")
-                host, port = split_endpoint(endpoint)
-                if host is not None:
-                    validation._validate_endpoint_host(host)
-                if port is not None and not 1 <= port <= 65535:
-                    raise ValueError("invalid import candidate endpoint port")
-            keepalive = peer.get("persistent_keepalive")
-            if keepalive is not None and (isinstance(keepalive, bool) or not isinstance(keepalive, int) or not 0 <= keepalive <= 65535):
-                raise ValueError("invalid import candidate keepalive")
-            peer_warnings = peer.get("warnings", [])
-            if not isinstance(peer_warnings, list) or any(not isinstance(item, str) or len(item) > 500 for item in peer_warnings[:100]):
-                raise ValueError("invalid import candidate warnings")
-            peers.append({
-                "public_key": public_key,
-                "preshared_key": preshared_key,
-                "allowed_ips": allowed_ips,
-                "endpoint": endpoint,
-                "persistent_keepalive": keepalive,
-                "extras": peer.get("extras") if isinstance(peer.get("extras"), dict) else {},
-                "warnings": peer_warnings[:100],
-            })
-        warnings = value.get("warnings", [])
-        if not isinstance(warnings, list) or any(not isinstance(item, str) or len(item) > 500 for item in warnings[:100]):
-            raise ValueError("invalid import candidate warnings")
         extras = value.get("extras") if isinstance(value.get("extras"), dict) else {}
         return {
             "name": name,
@@ -167,8 +227,9 @@ def normalize_import_candidate_parsed(value: Any) -> dict[str, Any] | None:
             "pre_down": pre_down,
             "post_down": post_down,
             "extras": extras,
-            "warnings": warnings[:100],
-            "peers": peers,
+            "warnings": _warnings(value.get("warnings", [])),
+            "peers": [_peer(peer) for peer in peers_value],
+            "raw_config": raw,
         }
     except (TypeError, ValueError):
         return None
@@ -179,11 +240,7 @@ def _candidate(raw: object) -> tuple[str, dict[str, Any]] | None:
         return None
     path = raw.get("path")
     content = raw.get("content")
-    if (
-        not isinstance(path, str) or not path.strip() or len(path) > 512
-        or any(ord(ch) < 32 or ord(ch) == 127 for ch in path)
-        or not isinstance(content, str) or len(content.encode("utf-8")) > MAX_CONFIG_BYTES
-    ):
+    if not valid_import_path(path) or not valid_import_config(content):
         return None
     parsed = normalize_import_candidate_parsed(raw.get("parsed"))
     if parsed is None:
@@ -192,7 +249,9 @@ def _candidate(raw: object) -> tuple[str, dict[str, Any]] | None:
     return path, parsed
 
 
-def merge_import_scan(db: Session, node_id: int, result: dict[str, Any]) -> bool:
+def merge_import_scan(
+    db: Session, node_id: int, result: dict[str, Any], *, scan: models.AgentTask | None = None,
+) -> bool:
     """每个路径只处理最后一份有效数据。只有完整扫描可以清理已消失的候选。"""
 
     raw = result.get("candidates")
@@ -208,18 +267,34 @@ def merge_import_scan(db: Session, node_id: int, result: dict[str, Any]) -> bool
         path, candidate_data = candidate
         scanned[path] = candidate_data
 
-    names = existing_interface_names(db, node_id)
+    ensure_sqlite_transaction(db, immediate=True)
+    started_at = None
+    if scan is not None:
+        # 兼容升级前已经下发的重复任务。晚到的旧扫描不能覆盖新快照或清空候选。
+        task = models.AgentTask
+        newer = select(task.id).where(
+            task.node_id == node_id, task.type == WIREGUARD_TASKS.import_scan,
+            task.id > scan.id, task.status == "succeeded",
+        ).limit(1)
+        if db.scalar(newer) is not None:
+            return True
+        started_at = scan.started_at or scan.created_at
+    names = existing_interface_names(db, node_id, scan_started_at=started_at)
     model = models.ImportCandidate
     current = db.scalars(
         select(model)
         .where(model.node_id == node_id)
-        .options(load_only(model.id, model.path, model.imported))
+        .options(load_only(model.id, model.path, model.interface_name, model.imported))
         .with_for_update()
         .execution_options(populate_existing=True)
     )
     for existing in current:
         parsed = scanned.pop(existing.path, None)
         if existing.imported:
+            # 保留已导入接口的快照和归属，只为撤销后再次导入缓存同一文件的新内容。
+            if parsed is not None and parsed["name"] == existing.interface_name:
+                existing.parsed = parsed
+                existing.warnings = parsed["warnings"]
             continue
         if parsed is None:
             if not partial:

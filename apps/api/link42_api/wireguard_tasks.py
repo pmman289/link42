@@ -298,7 +298,7 @@ def queue_replace_interface(db: Session, interface: models.WireGuardInterface) -
         payload_extra=delete_payload,
         update_pending_payload=True,
     )
-    mark_import_candidate_available_for_interface(db, interface)
+    mark_import_candidate_available_for_interface(db, interface, remove=True)
     delete_link_monitors_where(db, models.LinkMonitor.interface_id == interface.id)
     cancel_draft_interface_change_plans(db, interface.id)
     db.delete(interface)

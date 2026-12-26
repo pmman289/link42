@@ -7,6 +7,7 @@ import logging
 from fastapi import APIRouter, Depends, HTTPException
 from link42_common.connection_types import WIREGUARD_TASKS
 from link42_common.time import utc_now
+from link42_wireguard import parse_wg_quick
 from sqlalchemy import select, update
 from sqlalchemy.orm import Session, load_only, selectinload
 
@@ -18,6 +19,8 @@ from ..import_candidates import (
     existing_interface_names,
     imported_extras,
     normalize_import_candidate_parsed,
+    valid_import_config,
+    valid_import_path,
 )
 from ..interface_lifecycle import ensure_unique_interface_name
 from ..node_runtime import (
@@ -25,13 +28,13 @@ from ..node_runtime import (
     require_online_node,
     require_task_supported,
 )
-from ..node_tasks import enqueue_node_task
-from ..schemas.validation import PathId
+from ..node_tasks import enqueue_node_task, lock_node
+from ..schemas.validation import PathId, _validate_linux_interface_name, _validate_wireguard_key
 from ..task_summary import summarize_agent_task
-from ..wireguard_configs import imported_secret_ref
+from ..wireguard_configs import imported_secret_ref, validate_wireguard_ipv6_mtu
 from ..wireguard_plans import require_single_peer_import
 from ..wireguard_service import count_enabled_peers, deployment_preview, split_endpoint
-from ..write_conflicts import flush_unique_or_conflict
+from ..write_conflicts import commit_unique_or_conflict
 
 router = APIRouter(tags=["配置导入"])
 logger = logging.getLogger(__name__)
@@ -93,19 +96,26 @@ def import_candidate(
     db: Session = Depends(get_db),
 ) -> models.WireGuardInterface:
     """把某个导入候选保存为 Link42 中的未接管接口。"""
-    ensure_sqlite_transaction(db, immediate=True)
-    candidate = db.get(models.ImportCandidate, payload.candidate_id, with_for_update=True, populate_existing=True)
-    if candidate is None or candidate.node_id != node_id:
+    # 观察记录可以离线创建，但不能导入已退役节点的残留候选。锁顺序与扫描上报一致。
+    lock_node(db, node_id)
+    candidate = db.scalar(
+        select(models.ImportCandidate)
+        .where(models.ImportCandidate.node_id == node_id, models.ImportCandidate.id == payload.candidate_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if candidate is None:
         raise HTTPException(status_code=404, detail="import candidate not found")
     if candidate.imported:
         raise HTTPException(status_code=409, detail="candidate already imported")
 
     parsed = normalize_import_candidate_parsed(candidate.parsed)
-    if parsed is None:
+    if parsed is None or parsed["name"] != candidate.interface_name or not valid_import_path(candidate.path):
         raise HTTPException(status_code=409, detail="import candidate data is invalid")
     ensure_unique_interface_name(db, node_id, parsed["name"])
-    import_warnings = list(parsed.get("warnings", []))
-    if len(parsed.get("peers", [])) > 1:
+    import_warnings = list(parsed["warnings"])
+    raw = parsed["raw_config"]
+    if len(parsed["peers"]) > 1 or (raw and len(parse_wg_quick(raw).peers) > 1):
         import_warnings.append(
             "此配置包含多个 Peer，已按观察模式导入；请拆分为单对端配置后再接管管理。"
         )
@@ -126,7 +136,7 @@ def import_candidate(
         post_down=parsed.get("post_down", []),
         source="imported",
         managed=False,
-        deployed_config=candidate.parsed.get("raw_config"),
+        deployed_config=raw,
         import_path=candidate.path,
         extras=imported_extras(parsed),
         warnings=import_warnings,
@@ -146,16 +156,11 @@ def import_candidate(
     )
     if affected_rows(claimed) != 1:
         raise HTTPException(status_code=409, detail="candidate already imported")
-    candidate.imported = True
-
-    db.add(interface)
-    flush_unique_or_conflict(db, "interface name already exists on node")
-    for peer_data in parsed.get("peers", [])[:1]:
-        # 第一版只管理点对点配置；多 Peer 导入时只保留第一条用于观察，接管会被校验拦住。
+    for peer_data in parsed["peers"][:1]:
+        # 点对点模型只保存首条 Peer 供观察，接管时再核对原始文件。
         endpoint_host, endpoint_port = split_endpoint(peer_data.get("endpoint"))
-        db.add(
+        interface.peers.append(
             models.WireGuardPeer(
-                interface_id=interface.id,
                 public_key=peer_data.get("public_key") or "",
                 preshared_key_ref=imported_secret_ref(peer_data.get("preshared_key")),
                 preshared_key_value=peer_data.get("preshared_key"),
@@ -168,7 +173,8 @@ def import_candidate(
                 warnings=peer_data.get("warnings", []),
             )
         )
-    db.commit()
+    db.add(interface)
+    commit_unique_or_conflict(db, "failed to import interface or peer")
     db.refresh(interface)
     return interface
 
@@ -178,20 +184,31 @@ def import_candidate(
 def take_over_imported_interface(interface_id: PathId, db: Session = Depends(get_db)) -> models.ChangePlan:
     """为导入配置生成接管计划，确认后才会覆盖节点配置。"""
     ensure_sqlite_transaction(db, immediate=True)
+    # 与转受管连接保持一致的节点、接口锁顺序，再核对当前节点的归属。
+    node_id = db.scalar(
+        select(models.WireGuardInterface.node_id).where(models.WireGuardInterface.id == interface_id)
+    )
+    if node_id is None:
+        raise HTTPException(status_code=404, detail="interface not found")
+    node = require_online_node(db, node_id, writing=True)
     interface = db.scalar(
         select(models.WireGuardInterface)
         .options(selectinload(models.WireGuardInterface.peers))
-        .where(models.WireGuardInterface.id == interface_id)
+        .where(models.WireGuardInterface.id == interface_id, models.WireGuardInterface.node_id == node.id)
         .with_for_update()
         .execution_options(populate_existing=True)
     )
     if interface is None:
         raise HTTPException(status_code=404, detail="interface not found")
-    require_online_node(db, interface.node_id)
     if interface.source != "imported":
         raise HTTPException(status_code=400, detail="only imported interfaces need takeover")
     if interface.managed:
         raise HTTPException(status_code=409, detail="imported interface has already been taken over")
+    if node_uses_openwrt_uci(node):
+        raise HTTPException(status_code=409, detail="OpenWrt UCI nodes do not support wg-quick takeover")
+    require_task_supported(node, WIREGUARD_TASKS.apply_config)
+    if interface.deployed_config is not None and not valid_import_config(interface.deployed_config):
+        raise HTTPException(status_code=409, detail="imported config is invalid")
     require_single_peer_import(interface)
     enabled_peer_count = count_enabled_peers(interface)
     if enabled_peer_count != 1:
@@ -199,6 +216,13 @@ def take_over_imported_interface(interface_id: PathId, db: Session = Depends(get
             status_code=400,
             detail="imported config must have exactly one enabled peer before takeover",
         )
+    try:
+        if _validate_linux_interface_name(interface.name) != interface.name:
+            raise ValueError("interface name contains whitespace")
+        peer = next(peer for peer in interface.peers if peer.enabled)
+        _validate_wireguard_key(peer.public_key or "", "WireGuard public key")
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail="imported config is invalid") from exc
 
     if interface.deployed_config:
         # 已导入的 wg-quick 文件本来就在节点上；接管只是改变 Link42 管理状态，不应重写文件。
@@ -219,7 +243,12 @@ def take_over_imported_interface(interface_id: PathId, db: Session = Depends(get
         db.refresh(plan)
         return plan
 
-    task_payload, diff = deployment_preview(interface, takeover=True)
+    # 早期记录可能没有原始文件，只允许确认一份可实际渲染的部署草稿。
+    try:
+        validate_wireguard_ipv6_mtu(interface.mtu, interface.tunnel_ips)
+        task_payload, diff = deployment_preview(interface, takeover=True)
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(status_code=409, detail="imported config is invalid") from exc
     driver = connection_driver_for_interface(interface)
     plan = models.ChangePlan(
         title=f"Take over WireGuard interface {interface.name}",

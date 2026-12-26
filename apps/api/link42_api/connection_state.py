@@ -6,11 +6,23 @@ import json
 
 from link42_common.connection_types import CONNECTION_TYPE_GRE, GRE_TASKS, WIREGUARD_TASKS, ConnectionTaskSet
 from link42_common.diagnostics import scrub_text_for_log
-from sqlalchemy import ColumnElement, or_, select
+from sqlalchemy import ColumnElement, or_, select, union_all
 from sqlalchemy.orm import Session
 
 from . import models
 from .task_identity import task_dependency_id, task_targets
+
+
+def _previous_name(extras: object) -> str | None:
+    if isinstance(extras, dict) and isinstance(extras.get("previous_interface_name"), str):
+        return extras["previous_interface_name"].strip() or None
+    return None
+
+
+def active_interface_name(interface: models.WireGuardInterface) -> str:
+    """改名待部署时，查询、停止和删除仍针对已在节点上使用的名称。"""
+
+    return _previous_name(interface.extras) or interface.name
 
 
 def set_extra_value(
@@ -69,9 +81,14 @@ def gre_previous_config_cleanup_confirmed(task: models.AgentTask, result: dict) 
     if not previous_interface_name:
         return True
     cleanup = result.get("previous_config_cleanup")
-    if not isinstance(cleanup, dict):
-        return False
-    return not cleanup.get("dry_run")
+    # deleted=False 也可能表示文件已不存在。空结果、其他名称或演练不能释放旧名。
+    return (
+        isinstance(cleanup, dict)
+        and cleanup.get("interface_name", previous_interface_name) == previous_interface_name
+        and isinstance(cleanup.get("deleted"), bool)
+        and not cleanup.get("dry_run")
+        and not cleanup.get("error")
+    )
 
 
 def should_clear_previous_interface_name(db: Session, task: models.AgentTask, result: dict) -> bool:
@@ -99,36 +116,42 @@ def _superseded(
 ) -> bool:
     """分开判断已部署快照与运行状态，后排的停止不能抹掉此前真实写入的配置。"""
 
+    model = models.AgentTask
     key = "interface_id" if isinstance(target, models.WireGuardInterface) else "connection_endpoint_id"
-    later = models.AgentTask.id > task.id
-    conflict: ColumnElement[bool]
-    if baseline:
-        # 只有已成功的写入或读回才能取代实际部署快照。
-        conflict = (
-            later
-            & models.AgentTask.type.in_([tasks.apply_config, tasks.read_config])
-            & (models.AgentTask.status == "succeeded")
-        )
-    else:
-        control = models.AgentTask.type.in_([tasks.apply_config, tasks.start, tasks.stop])
-        conflict = later & control & (models.AgentTask.status != "cancelled")
-        if task.type == tasks.status:
-            # 状态查询即使更晚入队，也可能早于排队中的控制任务执行。
-            conflict = or_(
-                conflict,
-                control & models.AgentTask.status.in_(["pending", "running"]),
-                later & (models.AgentTask.type == tasks.status) & (models.AgentTask.status == "succeeded"),
-            )
-    query = select(models.AgentTask.id).where(
-        models.AgentTask.node_id == task.node_id,
-        models.AgentTask.payload[key].as_integer() == target.id,
-        conflict,
-    )
+    query = select(model.id).where(model.node_id == task.node_id)
     # 已有 pending start 可以在编辑后改为依赖更新的 apply，其 ID 可能反而更小。
     dependency = task_dependency_id(task)
     if dependency is not None:
-        query = query.where(models.AgentTask.id != dependency)
-    return db.scalar(query.limit(1)) is not None
+        query = query.where(model.id != dependency)
+
+    control = model.type.in_([tasks.apply_config] if baseline else [tasks.apply_config, tasks.start, tasks.stop])
+    succeeded = model.status == "succeeded"
+    later: ColumnElement[bool]
+    if baseline:
+        # 读回先于本次写入完成时，即使查询编号更大也不能取代已经写入的配置。
+        read: ColumnElement[bool] = model.type == tasks.read_config
+        if task.type == tasks.apply_config and task.finished_at is not None:
+            read = read & or_(model.started_at.is_(None), model.started_at > task.finished_at)
+        later = succeeded & (control | read)
+    else:
+        later = control & (model.status != "cancelled")
+        if task.type == tasks.status:
+            later = later | ((model.type == tasks.status) & succeeded)
+
+    # 新任务按节点、编号查找。在途查询还须检查同时领取的写操作，分别使用节点状态索引。
+    checks = [query.where(model.id > task.id, later)]
+    if task.type in (tasks.status, tasks.read_config):
+        active = ["running"] if baseline else ["pending", "running"]
+        checks.append(query.where(control, model.status.in_(active)))
+        if task.started_at is not None:
+            statuses = ["succeeded"] if baseline else ["succeeded", "failed"]
+            checks.append(query.where(
+                control, model.status.in_(statuses), model.finished_at >= task.started_at,
+            ))
+    # 先过滤索引列与时间窗口，避免为无关任务解析 JSON。
+    target_match = model.payload[key].as_integer() == target.id
+    exists = union_all(*(check.where(target_match) for check in checks)).exists()
+    return bool(db.scalar(select(exists)))
 
 
 def _record_baseline(
@@ -197,6 +220,10 @@ def apply_connection_result(db: Session, task: models.AgentTask) -> None:
         target.connection is None or target.connection.protocol_type != CONNECTION_TYPE_GRE
     ):
         return
+    if task.type in (tasks.read_config, tasks.status) and "interface_name" in payload:
+        expected = active_interface_name(target) if isinstance(target, models.WireGuardInterface) else target.interface_name
+        if payload["interface_name"] != expected:
+            return
     if task.status == "succeeded":
         _record_baseline(db, task, target, tasks, result)
     if task.type not in (tasks.apply_config, tasks.start, tasks.stop, tasks.status):

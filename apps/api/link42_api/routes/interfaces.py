@@ -282,7 +282,7 @@ def delete_interface(
     require_online_node(db, interface.node_id)
     require_stopped_for_delete(db, interface)
     cancel_pending_interface_deployment_tasks(db, interface)
-    mark_import_candidate_available_for_interface(db, interface)
+    mark_import_candidate_available_for_interface(db, interface, remove=delete_node_config)
     if delete_node_config and should_delete_node_config_file(interface):
         driver = connection_driver_for_interface(interface)
         enqueue_interface_task_once(

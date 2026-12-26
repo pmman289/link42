@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from ipaddress import ip_address
 import logging
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -42,13 +43,73 @@ from ..interface_lifecycle import (
     require_not_stopping,
 )
 from ..monitoring import delete_link_monitors_where, load_monitor_summaries
-from ..node_runtime import json_object, require_online_node
+from ..node_runtime import json_object, require_online_node, require_task_supported
 from ..schemas.validation import PathId
+from ..task_queue import cancel_pending_config_tasks
 from ..wireguard_configs import get_wireguard_config_or_404
 from ..write_conflicts import commit_unique_or_conflict, flush_unique_or_conflict
 
 router = APIRouter(tags=["连接"])
 logger = logging.getLogger(__name__)
+
+
+def _gre_id(ref: str) -> int:
+    protocol_type, item_id = parse_connection_ref(ref)
+    if protocol_type != CONNECTION_TYPE_GRE:
+        raise HTTPException(status_code=400, detail="use wireguard API for WireGuard connections")
+    return item_id
+
+
+def _deployment_mtu(mtu: int | None, version: int, *groups: list[str]) -> int:
+    """只有隧道内配置 IPv6 地址才要求最小 MTU，外层地址族决定默认值。"""
+
+    effective = gre_effective_mtu(mtu, version)
+    if effective < 1280 and any(":" in ip for group in groups for ip in group):
+        raise HTTPException(status_code=400, detail="IPv6 GRE MTU must be at least 1280")
+    return effective
+
+
+def _managed_settings(
+    db: Session, payload: schemas.GreManagedConnectionUpdate, local_id: int, peer_id: int,
+) -> tuple[dict[str, str], int]:
+    outer = gre_outer_mapping(payload)
+    version = gre_outer_ip_version(list(outer.values()))
+    mtu = _deployment_mtu(payload.mtu, version, payload.local_tunnel_ips, payload.peer_tunnel_ips)
+    # 两个方向的创建请求应按同一顺序取得节点锁，并在锁内复核在线状态、能力。
+    for node_id in sorted((local_id, peer_id)):
+        require_gre_supported(require_online_node(db, node_id, writing=True), version)
+    return outer, mtu
+
+
+def _manual_settings(db: Session, node_id: int, payload: schemas.GreManualConnectionCreate) -> int:
+    version = gre_outer_ip_version([payload.outer_local_ip, payload.outer_remote_ip])
+    mtu = _deployment_mtu(payload.mtu, version, payload.tunnel_ips)
+    require_gre_supported(require_online_node(db, node_id, writing=True), version)
+    return mtu
+
+
+def _save_connection(db: Session, connection: models.Connection) -> schemas.ConnectionRead:
+    """在锁内固定响应。提交后再按 ID 查询可能读到刚删除或复用主键的另一条连接。"""
+
+    response = gre_connection_read(db, connection)
+    commit_unique_or_conflict(db, "connection update conflicts with an existing record")
+    return response
+
+
+def _cancel_stale_reads(db: Session, endpoint: models.ConnectionEndpoint) -> None:
+    """改名或清理后旧查询不再代表期望设备，旧名称也可能被再次使用。"""
+
+    cancel_pending_config_tasks(
+        db, endpoint, [GRE_TASKS.status, GRE_TASKS.read_config], "GRE device changed or removed",
+    )
+
+
+def _rename_endpoint(db: Session, endpoint: models.ConnectionEndpoint, name: str) -> None:
+    if endpoint.interface_name == name:
+        return
+    record_rename(db, endpoint, name)
+    _cancel_stale_reads(db, endpoint)
+    endpoint.interface_name = name
 
 
 @router.get("/api/protocols", response_model=list[schemas.ConnectionProtocolRead])
@@ -105,7 +166,7 @@ def list_node_connections(node_id: PathId, db: Session = Depends(get_db)) -> lis
                 models.ConnectionEndpoint.node_id == node_id,
             )
             .order_by(models.Connection.id)
-        )
+        ).unique()
     )
     peer_ids = {
         p.peer_interface_id for interface in wireguard_interfaces for p in interface.peers
@@ -140,13 +201,7 @@ def create_managed_connection(
     if node_id == payload.peer_node_id:
         raise HTTPException(status_code=400, detail="peer node must be different")
     validate_gre_payload(payload)
-    local_node = require_online_node(db, node_id)
-    peer_node = require_online_node(db, payload.peer_node_id)
-    outer = gre_outer_mapping(payload)
-    outer_ip_version = gre_outer_ip_version(list(outer.values()))
-    mtu = gre_effective_mtu(payload.mtu, outer_ip_version)
-    require_gre_supported(local_node, outer_ip_version)
-    require_gre_supported(peer_node, outer_ip_version)
+    outer, mtu = _managed_settings(db, payload, node_id, payload.peer_node_id)
     ensure_unique_interface_name(db, node_id, payload.local_interface_name)
     ensure_unique_interface_name(db, payload.peer_node_id, payload.peer_interface_name)
     connection = models.Connection(
@@ -182,15 +237,9 @@ def create_managed_connection(
     flush_unique_or_conflict(db, "interface name already exists on node")
     enqueue_gre_apply_and_start(db, local_endpoint)
     enqueue_gre_apply_and_start(db, peer_endpoint)
-    commit_unique_or_conflict(db, "interface name already exists on node")
-    db.refresh(connection)
-    logger.info(
-        "创建 GRE 连接 connection_id=%s local_endpoint_id=%s peer_endpoint_id=%s",
-        connection.id,
-        local_endpoint.id,
-        peer_endpoint.id,
-    )
-    return gre_connection_read(db, get_gre_connection_or_404(db, connection.id))
+    response = _save_connection(db, connection)
+    logger.info("创建 GRE 连接 connection_id=%s node_ids=%s", response.id, [node_id, payload.peer_node_id])
+    return response
 
 
 @router.post("/api/nodes/{node_id}/connections/manual", response_model=schemas.ConnectionRead)
@@ -202,9 +251,7 @@ def create_manual_connection(
     """创建仅由当前节点 Agent 管理的单端 GRE 连接。"""
 
     validate_manual_gre_payload(payload)
-    node = require_online_node(db, node_id)
-    outer_ip_version = gre_outer_ip_version([payload.outer_local_ip, payload.outer_remote_ip])
-    require_gre_supported(node, outer_ip_version)
+    mtu = _manual_settings(db, node_id, payload)
     ensure_unique_interface_name(db, node_id, payload.interface_name)
     connection_name = payload.interface_name
     if payload.peer_interface_name:
@@ -222,7 +269,7 @@ def create_manual_connection(
         role="local",
         interface_name=payload.interface_name,
         tunnel_ips=payload.tunnel_ips,
-        mtu=gre_effective_mtu(payload.mtu, outer_ip_version),
+        mtu=mtu,
         routes=payload.routes,
         runtime_status="starting",
         protocol_config=manual_gre_protocol_config(payload),
@@ -230,9 +277,9 @@ def create_manual_connection(
     db.add_all([connection, endpoint])
     flush_unique_or_conflict(db, "interface name already exists on node")
     enqueue_gre_apply_and_start(db, endpoint)
-    commit_unique_or_conflict(db, "interface name already exists on node")
-    logger.info("创建手动 GRE 连接 connection_id=%s endpoint_id=%s node_id=%s", connection.id, endpoint.id, node_id)
-    return gre_connection_read(db, get_gre_connection_or_404(db, connection.id))
+    response = _save_connection(db, connection)
+    logger.info("创建手动 GRE 连接 connection_id=%s node_id=%s", response.id, node_id)
+    return response
 
 
 @router.get("/api/connections/{raw_connection_ref}", response_model=schemas.ConnectionRead)
@@ -254,24 +301,21 @@ def update_connection(
 ) -> schemas.ConnectionRead:
     """编辑双端受管 GRE 连接并重新下发双方配置。"""
 
-    protocol_type, item_id = parse_connection_ref(raw_connection_ref)
-    if protocol_type != CONNECTION_TYPE_GRE:
-        raise HTTPException(status_code=400, detail="use wireguard API for WireGuard connections")
+    item_id = _gre_id(raw_connection_ref)
     validate_gre_payload(payload)
     connection = get_gre_connection_or_404(db, item_id, writing=True)
     endpoints = sorted(connection.endpoints, key=lambda endpoint: 0 if endpoint.role == "local" else 1)
     if len(endpoints) != 2:
         raise HTTPException(status_code=400, detail="use manual GRE API for single-endpoint connections")
     local_endpoint, peer_endpoint = endpoints
+    if (
+        local_endpoint.role != "local" or peer_endpoint.role != "peer"
+        or local_endpoint.node_id == peer_endpoint.node_id
+    ):
+        raise HTTPException(status_code=409, detail="invalid managed GRE endpoints")
     require_not_stopping(db, local_endpoint)
     require_not_stopping(db, peer_endpoint)
-    local_node = require_online_node(db, local_endpoint.node_id)
-    peer_node = require_online_node(db, peer_endpoint.node_id)
-    outer = gre_outer_mapping(payload)
-    outer_ip_version = gre_outer_ip_version(list(outer.values()))
-    mtu = gre_effective_mtu(payload.mtu, outer_ip_version)
-    require_gre_supported(local_node, outer_ip_version)
-    require_gre_supported(peer_node, outer_ip_version)
+    outer, mtu = _managed_settings(db, payload, local_endpoint.node_id, peer_endpoint.node_id)
     ensure_unique_interface_name(
         db,
         local_endpoint.node_id,
@@ -284,14 +328,12 @@ def update_connection(
         payload.peer_interface_name,
         exclude_connection_endpoint_id=peer_endpoint.id,
     )
-    record_rename(db, local_endpoint, payload.local_interface_name)
-    record_rename(db, peer_endpoint, payload.peer_interface_name)
-    local_endpoint.interface_name = payload.local_interface_name
+    _rename_endpoint(db, local_endpoint, payload.local_interface_name)
+    _rename_endpoint(db, peer_endpoint, payload.peer_interface_name)
     local_endpoint.tunnel_ips = payload.local_tunnel_ips
     local_endpoint.mtu = mtu
     local_endpoint.routes = payload.local_routes
     local_endpoint.protocol_config = gre_protocol_config(outer["local_bind_ip"], outer["local_remote_ip"], payload)
-    peer_endpoint.interface_name = payload.peer_interface_name
     peer_endpoint.tunnel_ips = payload.peer_tunnel_ips
     peer_endpoint.mtu = mtu
     peer_endpoint.routes = payload.peer_routes
@@ -300,9 +342,9 @@ def update_connection(
     connection.status = "starting"
     enqueue_gre_apply_and_start(db, local_endpoint)
     enqueue_gre_apply_and_start(db, peer_endpoint)
-    commit_unique_or_conflict(db, "interface name already exists on node")
-    logger.info("更新 GRE 连接 connection_id=%s", connection.id)
-    return gre_connection_read(db, get_gre_connection_or_404(db, connection.id))
+    response = _save_connection(db, connection)
+    logger.info("更新 GRE 连接 connection_id=%s", response.id)
+    return response
 
 
 @router.patch("/api/connections/{raw_connection_ref}/manual", response_model=schemas.ConnectionRead)
@@ -313,9 +355,7 @@ def update_manual_connection(
 ) -> schemas.ConnectionRead:
     """编辑单端手动 GRE 连接并重新下发当前节点配置。"""
 
-    protocol_type, item_id = parse_connection_ref(raw_connection_ref)
-    if protocol_type != CONNECTION_TYPE_GRE:
-        raise HTTPException(status_code=400, detail="use wireguard API for WireGuard connections")
+    item_id = _gre_id(raw_connection_ref)
     validate_manual_gre_payload(payload)
     connection = get_gre_connection_or_404(db, item_id, writing=True)
     endpoints = list(connection.endpoints)
@@ -323,19 +363,16 @@ def update_manual_connection(
         raise HTTPException(status_code=400, detail="connection is not a manual GRE connection")
     endpoint = endpoints[0]
     require_not_stopping(db, endpoint)
-    node = require_online_node(db, endpoint.node_id)
-    outer_ip_version = gre_outer_ip_version([payload.outer_local_ip, payload.outer_remote_ip])
-    require_gre_supported(node, outer_ip_version)
+    mtu = _manual_settings(db, endpoint.node_id, payload)
     ensure_unique_interface_name(
         db,
         endpoint.node_id,
         payload.interface_name,
         exclude_connection_endpoint_id=endpoint.id,
     )
-    record_rename(db, endpoint, payload.interface_name)
-    endpoint.interface_name = payload.interface_name
+    _rename_endpoint(db, endpoint, payload.interface_name)
     endpoint.tunnel_ips = payload.tunnel_ips
-    endpoint.mtu = gre_effective_mtu(payload.mtu, outer_ip_version)
+    endpoint.mtu = mtu
     endpoint.routes = payload.routes
     endpoint.protocol_config = manual_gre_protocol_config(payload)
     connection.name = payload.interface_name
@@ -343,97 +380,119 @@ def update_manual_connection(
         connection.name = f"{payload.interface_name} -> {payload.peer_interface_name}"
     connection.status = "starting"
     enqueue_gre_apply_and_start(db, endpoint)
-    commit_unique_or_conflict(db, "interface name already exists on node")
-    logger.info("更新手动 GRE 连接 connection_id=%s endpoint_id=%s", connection.id, endpoint.id)
-    return gre_connection_read(db, get_gre_connection_or_404(db, connection.id))
+    response = _save_connection(db, connection)
+    logger.info("更新手动 GRE 连接 connection_id=%s", response.id)
+    return response
+
+
+def _validate_stored_endpoint(endpoint: models.ConnectionEndpoint) -> int:
+    """启动会重新部署持久化的端点。旧库也要校验完整的地址、路由和协议参数。"""
+
+    config = json_object(endpoint.protocol_config)
+    try:
+        key = config.get("key")
+        snapshot = schemas.GreManualConnectionCreate.model_validate({
+            "interface_name": endpoint.interface_name,
+            "tunnel_ips": endpoint.tunnel_ips,
+            "routes": endpoint.routes,
+            "mtu": endpoint.mtu,
+            "outer_local_ip": config.get("outer_local_ip"),
+            "outer_remote_ip": config.get("outer_remote_ip"),
+            "gre_key": str(key) if type(key) is int else key,
+            "ttl": config.get("ttl"),
+            "pmtudisc": config.get("pmtudisc", True),
+            "encaplimit": config.get("encaplimit"),
+        }, strict=True)
+        local = ip_address(snapshot.outer_local_ip)
+        remote = ip_address(snapshot.outer_remote_ip)
+        if local == remote or local.version != remote.version:
+            raise ValueError("invalid GRE address pair")
+        if local.version == 4 and (
+            snapshot.encaplimit is not None or (snapshot.ttl is not None and not snapshot.pmtudisc)
+        ):
+            raise ValueError("invalid IPv4 GRE options")
+        _deployment_mtu(snapshot.mtu, local.version, snapshot.tunnel_ips)
+        return local.version
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail="invalid stored GRE endpoint") from exc
+
+
+def _control_connection(db: Session, ref: str, task_type: str) -> models.Connection:
+    """先校验所有端点，再取消或创建任务，避免第二端不可用时更改第一端。"""
+
+    connection = get_gre_connection_or_404(db, _gre_id(ref), writing=True)
+    if not connection.endpoints and task_type != GRE_TASKS.delete_config:
+        raise HTTPException(status_code=409, detail="GRE connection has no endpoints")
+    for endpoint in connection.endpoints:
+        node = require_online_node(db, endpoint.node_id)
+        require_task_supported(node, task_type)
+        if task_type == GRE_TASKS.start:
+            require_not_stopping(db, endpoint)
+            require_gre_supported(node, _validate_stored_endpoint(endpoint))
+    return connection
+
+
+def _queue_stop(db: Session, endpoint: models.ConnectionEndpoint) -> models.AgentTask:
+    cancel_pending_gre_deployment_tasks(db, endpoint.id)
+    running_id = running_gre_deployment_task_id(db, endpoint.id)
+    # 重复停止时旧部署可能刚失败。保留原有等待关系及失败后的清理许可。
+    options: dict[str, int | bool] = {"continue_after_dependency_failure": True}
+    if running_id is not None:
+        options["depends_on_task_id"] = running_id
+    return create_connection_endpoint_task(db, endpoint, GRE_TASKS.stop, options, update_pending_payload=True)
 
 
 @router.post("/api/connections/{raw_connection_ref}/start", response_model=schemas.ConnectionRead)
 def start_connection(raw_connection_ref: str, db: Session = Depends(get_db)) -> schemas.ConnectionRead:
     """启动 GRE 连接的全部受管端点。"""
 
-    protocol_type, item_id = parse_connection_ref(raw_connection_ref)
-    if protocol_type != CONNECTION_TYPE_GRE:
-        raise HTTPException(status_code=400, detail="use wireguard API for WireGuard connections")
-    connection = get_gre_connection_or_404(db, item_id, writing=True)
+    connection = _control_connection(db, raw_connection_ref, GRE_TASKS.start)
     for endpoint in connection.endpoints:
-        node = require_online_node(db, endpoint.node_id)
-        outer_local_ip = str(json_object(endpoint.protocol_config).get("outer_local_ip") or "").strip()
-        outer_ip_version = gre_outer_ip_version([outer_local_ip]) if outer_local_ip else 4
-        require_gre_supported(node, outer_ip_version)
-        require_not_stopping(db, endpoint)
         if endpoint.runtime_status != "running":
             create_connection_endpoint_task(db, endpoint, GRE_TASKS.start)
             endpoint.runtime_status = "starting"
     connection.status = gre_connection_status(connection)
-    db.commit()
-    logger.info("启动 GRE 连接 connection_id=%s", connection.id)
-    return gre_connection_read(db, get_gre_connection_or_404(db, connection.id))
+    response = _save_connection(db, connection)
+    logger.info("启动 GRE 连接 connection_id=%s", response.id)
+    return response
 
 
 @router.post("/api/connections/{raw_connection_ref}/stop", response_model=schemas.ConnectionRead)
 def stop_connection(raw_connection_ref: str, db: Session = Depends(get_db)) -> schemas.ConnectionRead:
     """停止 GRE 连接的全部受管端点。"""
 
-    protocol_type, item_id = parse_connection_ref(raw_connection_ref)
-    if protocol_type != CONNECTION_TYPE_GRE:
-        raise HTTPException(status_code=400, detail="use wireguard API for WireGuard connections")
-    connection = get_gre_connection_or_404(db, item_id, writing=True)
+    connection = _control_connection(db, raw_connection_ref, GRE_TASKS.stop)
     for endpoint in connection.endpoints:
-        require_online_node(db, endpoint.node_id)
-        cancel_pending_gre_deployment_tasks(db, endpoint.id)
-        running_id = running_gre_deployment_task_id(db, endpoint.id)
-        create_connection_endpoint_task(
-            db,
-            endpoint,
-            GRE_TASKS.stop,
-            {"depends_on_task_id": running_id, "continue_after_dependency_failure": True} if running_id is not None else None,
-            update_pending_payload=True,
-        )
+        _queue_stop(db, endpoint)
         endpoint.runtime_status = "stopping"
     connection.status = "stopping"
-    db.commit()
-    logger.info("停止 GRE 连接 connection_id=%s", connection.id)
-    return gre_connection_read(db, get_gre_connection_or_404(db, connection.id))
+    response = _save_connection(db, connection)
+    logger.info("停止 GRE 连接 connection_id=%s", response.id)
+    return response
 
 
 @router.post("/api/connections/{raw_connection_ref}/refresh-status", response_model=schemas.ConnectionRead)
 def refresh_connection_status(raw_connection_ref: str, db: Session = Depends(get_db)) -> schemas.ConnectionRead:
     """刷新 GRE 连接全部受管端点的运行状态。"""
 
-    protocol_type, item_id = parse_connection_ref(raw_connection_ref)
-    if protocol_type != CONNECTION_TYPE_GRE:
-        raise HTTPException(status_code=400, detail="use wireguard API for WireGuard connections")
-    connection = get_gre_connection_or_404(db, item_id, writing=True)
+    connection = _control_connection(db, raw_connection_ref, GRE_TASKS.status)
     for endpoint in connection.endpoints:
-        require_online_node(db, endpoint.node_id)
-        create_connection_endpoint_task(db, endpoint, GRE_TASKS.status)
-    db.commit()
-    logger.info("刷新 GRE 连接状态 connection_id=%s", connection.id)
-    return gre_connection_read(db, get_gre_connection_or_404(db, connection.id))
+        create_connection_endpoint_task(db, endpoint, GRE_TASKS.status, update_pending_payload=True)
+    response = _save_connection(db, connection)
+    logger.info("刷新 GRE 连接状态 connection_id=%s", response.id)
+    return response
 
 
 @router.delete("/api/connections/{raw_connection_ref}")
 def delete_connection(raw_connection_ref: str, db: Session = Depends(get_db)) -> dict[str, str]:
     """删除 GRE 连接记录，并向全部受管端点下发清理任务。"""
 
-    protocol_type, item_id = parse_connection_ref(raw_connection_ref)
-    if protocol_type != CONNECTION_TYPE_GRE:
-        raise HTTPException(status_code=400, detail="use wireguard API for WireGuard connections")
-    connection = get_gre_connection_or_404(db, item_id, writing=True)
+    connection = _control_connection(db, raw_connection_ref, GRE_TASKS.delete_config)
     connection_id = connection.id
     endpoints = list(connection.endpoints)
     for endpoint in endpoints:
-        require_online_node(db, endpoint.node_id)
-        cancel_pending_gre_deployment_tasks(db, endpoint.id)
-        running_id = running_gre_deployment_task_id(db, endpoint.id)
-        stop_task = create_connection_endpoint_task(
-            db,
-            endpoint,
-            GRE_TASKS.stop,
-            {"depends_on_task_id": running_id, "continue_after_dependency_failure": True} if running_id is not None else None,
-            update_pending_payload=True,
-        )
+        _cancel_stale_reads(db, endpoint)
+        stop_task = _queue_stop(db, endpoint)
         create_connection_endpoint_task(db, endpoint, GRE_TASKS.delete_config, {"depends_on_task_id": stop_task.id})
     delete_link_monitors_where(
         db,
