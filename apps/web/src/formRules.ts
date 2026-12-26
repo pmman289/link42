@@ -129,7 +129,7 @@ function containsIpv6Cidr(value: string): boolean {
 }
 
 /** 校验包含 IPv6 隧道地址时的最小 MTU。 */
-function validateWireGuardMtu(values: FormValues, tunnelFields: string[]): FormValidationIssue[] {
+function validateTunnelMtu(values: FormValues, tunnelFields: string[]): FormValidationIssue[] {
   const mtuText = fieldString(values, "mtu") || "1420";
   const hasIpv6 = tunnelFields.some((name) => containsIpv6Cidr(fieldString(values, name)));
   return hasIpv6 && Number(mtuText) < 1280
@@ -396,7 +396,7 @@ export const wireGuardConfigFormRule: FormRule = {
     field({ name: "peer_persistent_keepalive", label: "对端保活间隔", validate: integerRule("对端保活间隔", 0, 65535) }),
   ],
   validate: (values) => {
-    const issues = validateWireGuardMtu(values, ["tunnel_ips"]);
+    const issues = validateTunnelMtu(values, ["tunnel_ips"]);
     issues.push(...validatePeerEndpoint(values, "peer_"));
     if (fieldString(values, "private_key") && fieldChecked(values, "clear_private_key")) {
       issues.push({ field: "clear_private_key", message: "不能同时替换并清除本端私钥" });
@@ -487,7 +487,7 @@ export const managedWireGuardFormRule: FormRule<ManagedWireGuardFormContext> = {
     field({ name: "mimic_link_type", label: "mimic 链路类型", validate: (value) => ["eth", "none"].includes(stringValue(value)) ? null : "mimic 链路类型必须为 eth 或 none" }),
   ],
   validate: (values, context) => {
-    const issues = validateWireGuardMtu(values, ["local_tunnel_ips", "peer_tunnel_ips"]);
+    const issues = validateTunnelMtu(values, ["local_tunnel_ips", "peer_tunnel_ips"]);
     for (const side of ["local", "peer"]) {
       const name = side + "_endpoint_host";
       const host = fieldString(values, name);
@@ -526,7 +526,10 @@ const greCommonFields: FormFieldRule[] = [
 
 export const managedGreFormRule: FormRule = {
   fields: [...greCommonFields, field({ name: "risk_accepted", label: "GRE 风险确认", required: true })],
-  validate: (values) => validateGreOuterAddresses(values, true),
+  validate: (values) => [
+    ...validateGreOuterAddresses(values, true),
+    ...validateTunnelMtu(values, ["local_tunnel_ips", "peer_tunnel_ips"]),
+  ],
 };
 
 export const managedGreCreateFormRule: FormRule = {
@@ -552,5 +555,8 @@ export const manualGreFormRule: FormRule = {
     field({ name: "encaplimit", label: "IPv6 封装限制", validate: integerRule("IPv6 封装限制", 0, 255) }),
     field({ name: "risk_accepted", label: "GRE 风险确认", required: true }),
   ],
-  validate: (values) => validateGreOuterAddresses(values, false),
+  validate: (values) => [
+    ...validateGreOuterAddresses(values, false),
+    ...validateTunnelMtu(values, ["tunnel_ips"]),
+  ],
 };

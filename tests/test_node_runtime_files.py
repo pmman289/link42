@@ -360,3 +360,12 @@ def test_gre_stop_validates_openwrt_owners_before_any_changes(devices, tmp_path,
     result = gre.stop_gre_interface(request, config_dir=str(tmp_path))
     assert result["changed"] and result["previous_stop"]["changed"]
     assert [call.args[0] for call in stop.call_args_list] == ["tunnel0", "old"]
+
+
+def test_gre_rejects_small_mtu_only_for_inner_ipv6(devices):
+    payload = {**GRE, "outer_local_ip": "2001:db8::1", "outer_remote_ip": "2001:db8::2", "mtu": 1200}
+    assert gre.normalize_gre_payload({**payload, "tunnel_ips": ["10.0.0.1/32"]})["mtu"] == 1200
+    with pytest.raises(ValueError, match="1280"):
+        gre.normalize_gre_payload({**payload, "tunnel_ips": ["fd00::1/128"]})
+    assert gre.normalize_gre_payload({**payload, "tunnel_ips": ["fd00::1/128"], "mtu": 1280})["mtu"] == 1280
+    gre.run_command.assert_not_called()

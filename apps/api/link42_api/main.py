@@ -9,7 +9,7 @@ import tempfile
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from link42_common.agent_protocol import validate_agent_result_json
@@ -157,7 +157,7 @@ from .wireguard_tasks import (
 __all__ = [
     "ADMIN_USERNAME", "AGENT_RELEASE_MANIFEST_MAX_BYTES", "AGENT_TASK_POLL_SCAN_LIMIT", "API_ROUTERS",
     "CONNECTION_TYPE_GRE", "CONTROLLER_VERSION", "DEFAULT_ADMIN_USERNAME", "DEFAULT_SITE_LOGO_URL",
-    "DEFAULT_SITE_TITLE", "GRE_TASKS", "LINK_MONITOR_SAMPLE_LIMIT", "LOGIN_FAILURES",
+    "DEFAULT_SITE_TITLE", "GRE_TASKS", "HTTPException", "LINK_MONITOR_SAMPLE_LIMIT", "LOGIN_FAILURES",
     "LOOKING_GLASS_BIRD_ROUTE_SCOPE", "LOOKING_GLASS_NODE_READ_SCOPE", "LOOKING_GLASS_QUERY_QUEUE_LIMIT",
     "LookingGlassApiError", "RequestBodyLimitMiddleware", "SETTING_ADMIN_INITIAL_PASSWORD_PENDING",
     "SETTING_ADMIN_PASSWORD_HASH", "SETTING_ADMIN_SESSION_HASH", "SETTING_ADMIN_SESSION_ISSUED_AT",

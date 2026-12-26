@@ -3,6 +3,7 @@ import { validateFormData } from "./formValidation";
 import {
   loginFormRule,
   managedGreFormRule,
+  manualGreFormRule,
   managedWireGuardFormRule,
   nodeCreateFormRule,
   settingsFormRule,
@@ -219,4 +220,21 @@ describe("部署前校验", () => {
       expect(issues[0].message).not.toContain(secret);
     }
   });
+});
+
+it("GRE 的最低 MTU 按隧道内地址判断，单端只检查本站隧道地址", () => {
+  const data = formData({
+    mtu: "1200", local_tunnel_ips: "10.0.0.1/32", peer_tunnel_ips: "fd00::2/128",
+    tunnel_ips: "10.0.0.1/32", outer_local_ip: "2001:db8::1", outer_remote_ip: "2001:db8::2",
+  });
+  const mtuIssue = (managed: boolean) => validateFormData(
+    data, managed ? managedGreFormRule : manualGreFormRule, undefined,
+  ).find(({ field }) => field === "mtu");
+  expect(mtuIssue(true)?.message).toContain("1280");
+  expect(mtuIssue(false)).toBeUndefined();
+  data.set("tunnel_ips", "fd00::1/128");
+  expect(mtuIssue(false)?.message).toContain("1280");
+  data.set("mtu", "1280");
+  expect(mtuIssue(true)).toBeUndefined();
+  expect(mtuIssue(false)).toBeUndefined();
 });

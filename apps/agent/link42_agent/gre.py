@@ -294,6 +294,8 @@ def normalize_gre_payload(payload: dict[str, Any]) -> dict[str, Any]:
     mtu = 1456 if local_address.version == 6 else 1476
     if payload.get("mtu") is not None:
         mtu = _gre_number(payload["mtu"], "GRE MTU", 576, 9000)
+    if mtu < 1280 and any(":" in address for address in tunnel_ips):
+        raise ValueError("IPv6 GRE MTU must be at least 1280")
     ttl = _gre_number(payload["ttl"], "GRE TTL", 1, 255) if payload.get("ttl") is not None else None
     key = str(payload["key"]).strip() if payload.get("key") is not None else ""
     if key:
