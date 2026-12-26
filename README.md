@@ -1,289 +1,99 @@
 # Link42
 
-Link42 是管理 Linux 和 OpenWrt 节点间 WireGuard、GRE 点对点链路的 Web 控制台。
+Link42 帮助维护 DN42、家庭实验室和小型多机房网络的运营者，在同一个 Web 控制台管理 Linux 与 OpenWrt 节点的 WireGuard 和 GRE 点对点链路。
 
-在 DN42、家庭网络、实验室或小型多机房内网中，你可以集中查看节点和链路状态，生成并下发双端配置，也可以先导入已有 WireGuard 配置做观察，再决定是否接管。
+从网络概览找出异常链路，按方向查看丢包与延迟，再到任务中心核对哪一端收到了配置。节点上的 Agent 主动连接主控申请任务，无需给每台机器开设管理端口。隧道流量由两端节点直接处理。
 
-## 界面预览
+[新装主控](#新装主控) · [接入节点](#接入节点) · [升级与回退](#从旧版升级) · [部署手册](docs/operations-notes.md) · [开发与验证](#开发与验证)
 
-以下截图使用演示数据。网络概览汇总在线节点和受管链路，点击「需关注」可以查看有波动或不可达的链路。桌面端可直接搜索左侧节点，手机上从顶部「节点列表」进入。
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/link42-topology.png">
+  <img src="docs/assets/readme/link42-dashboard.png" alt="Link42 网络概览。拓扑上标出链路延迟和丢包，右下列表按状态显示受管连接。">
+</picture>
 
-![网络概览与受管链路](docs/assets/readme/link42-dashboard.png)
+截图取自本仓库的浏览器回归环境，使用测试节点与文档地址。另见[手机深色界面](docs/assets/readme/link42-mobile.png)、[双端连接设置](docs/assets/readme/link42-icmp-link.png)和[端口台账](docs/assets/readme/link42-port-inventory.png)。
 
-拖动节点可以保存布局。点击拓扑中的连线可打开配置，在「链路监测」中选择探测方向可查看延迟趋势和丢包情况。
+## 新装主控
 
-![夜间模式下的全屏拓扑](docs/assets/readme/link42-topology.png)
+当前源码版本为 **0.7.0**，Agent 通信协议为 **1**。下面从本地检出构建。已有数据库或历史数据卷时，先读[升级与回退](#从旧版升级)，避免误启动空库。
 
-在受管 WireGuard 连接的「中间层」中启用 udp2raw，可选择 ICMP/ICMPv6 作为外层传输模式。
+准备 Linux、Docker Engine、BuildKit 和 Docker Compose 插件。默认构建同时制作 Linux x64 Agent，构建机需支持 `linux/amd64` 构建阶段。首次构建需要获取基础镜像、系统包、Python 和 npm 依赖。
 
-![udp2raw ICMP 配置](docs/assets/readme/link42-icmp-link.png)
-
-节点插件中的端口台账支持扫描占用、按端口或用途搜索，以及直接编辑用途。
-
-![端口台账](docs/assets/readme/link42-port-inventory.png)
-
-## 主要功能
-
-- 多节点管理：查看节点在线状态、Agent 版本、系统能力和地域分组。
-- 受管连接支持 WireGuard 和 GRE。Link42 可生成双方 WireGuard 密钥、Peer 和 Endpoint 配置，并向两端下发。
-- 现有配置导入：扫描节点上的 `wg-quick` 配置，先作为观察记录导入，再决定是否接管。
-- 拓扑视图：按受管连接生成拓扑图，支持拖拽保存位置和全屏查看编辑。
-- 链路监测支持按协议、状态和节点筛选受管链路，分方向查看延迟、抖动和丢包。单端连接可在节点详情中查看。
-- 中间层支持：受管连接可启用 `udp2raw` 或 `mimic`。
-- OpenWrt 支持：OpenWrt 节点通过 UCI/procd 管理 WireGuard。
-- 数据保护：删除默认只删面板记录，不会直接删除节点上的 WireGuard 配置；版本升级时会保留上一个数据库备份。
-
-## 快速开始
-
-准备一个主控目录：
+在仓库根目录执行以下命令。
 
 ```bash
-sudo mkdir -p /opt/link42/data /opt/link42/config
+docker compose -f deploy/docker-compose.yml config --quiet
+docker compose -f deploy/docker-compose.yml up -d --build
+docker compose -f deploy/docker-compose.yml ps
+curl -qfsS --noproxy '*' --max-time 5 --retry 15 --retry-connrefused --retry-delay 2 \
+  http://127.0.0.1:8000/api/ready
 ```
 
-主控 `0.6.26` 起会自动创建 SQLite 数据库的父目录。较早版本首次挂载空目录时，需先执行上面的建目录命令，否则可能因 `unable to open database file` 退出。已有数据请保留原目录，仅补建缺少的子目录。
-
-启动主控：
+返回 `{"status":"ready"}` 后，在主机本地访问 [控制台](http://127.0.0.1:8000/)。默认只将端口发布到主机回环地址。远程首次登录可经 SSH 本地转发。读取新库随机生成的初始密码时，只使用未录屏、未采集输出的私密终端。
 
 ```bash
-docker run -d \
-  --name link42 \
-  --restart unless-stopped \
-  -p 8000:8000 \
-  -v /opt/link42:/link42 \
-  pmman/link42:latest
+docker compose -f deploy/docker-compose.yml exec controller cat /link42/config/initial-admin-password
 ```
 
-打开面板：
+1. 使用初始账号 `pmman` 登录，进入「系统设置 → 站点与账号」修改密码。重新登录后，原会话失效。
+2. 配置同源 HTTPS 入口，将站点、`/api/`、`/sh/`、`/res/` 及使用中的第三方接口转发到同一主控。在设置中填写节点实际可达的主控访问地址，如 `https://panel.example.com`。仅信任直连代理的真实地址。
+3. 备份主密钥和运行目录。Compose 使用 `link42-runtime` 命名卷，挂载于 `/link42`。`data/link42.db` 和 `config/` 必须成套保留。不要用 `docker compose down -v` 执行普通升级。
 
-```text
-http://<主控IP>:8000
-```
+也可使用 [systemd 安装](docs/operations-notes.md#systemd-新装)或[离线导入已验证镜像](docs/release-build-and-push.md)。[环境模板](deploy/controller.env.example)列出了日志、代理、会话、资源和路径设置。
 
-首次启动会自动生成登录密码，在宿主机读取权限受限的引导文件：
+## 接入节点
+
+1. 点击「添加节点」，填写名称、地域及可供其他节点连接的 IPv4 或 IPv6 入口地址。在手机上先进入「节点列表」。
+2. 保存后分别复制安装命令与一次性显示的节点令牌。在目标节点核对主控地址与脚本来源，运行安装命令，在终端提示时输入令牌。令牌遗失后可轮换，旧令牌将失效。
+3. 节点上线后打开节点详情，确认版本、平台、服务管理器及已上报的能力，再安排配置变更。
+
+常见 Linux x64 环境可用单文件 Agent。OpenWrt、Alpine 等环境使用源码包，需 Python 3.9 及以上和相应系统组件。请先核对[平台条件、依赖、凭据传递与卸载](docs/agent-public-deployment.md)。生产节点使用受信任的 HTTPS。预先配置恢复通道，避免修改当前管理连接所依赖的网卡或路由。
+
+## 管理第一条链路
+
+| 目标 | 操作和影响 |
+| --- | --- |
+| 两台节点都已接入 | 打开一端的「创建受管连接」，选 WireGuard 或 GRE，确认两端接口、地址和路由。提交后会创建节点任务。GRE 需要确认风险，使用前评估外层网络信任边界。 |
+| 只有一端在主控中 | 新建单端连接，填写外部对端信息。手动 WireGuard 配置可先保存，核对变更计划中的脱敏差异再确认部署。 |
+| 已在使用 wg-quick | 扫描并导入既有文件，初始为「仅观察」。撤销观察会保留节点文件。接管前核对对端数量和差异，多 Peer 配置需先拆分。转双端受管会安排旧接口清理和新配置下发。 |
+| 检查连通性 | 配置监测目标、间隔和保留时长，在「链路监测」切换方向和时间窗。节点在线只表示 Agent 有心跳，隧道通断要结合探测结果判断。 |
+| 部署未达到预期 | 打开「任务中心」，按节点、状态、队列或任务编号核对执行顺序与时间。先定位失败步骤，再从对应连接处理。任务中心为只读视图。 |
+| 移除配置或退役 | WireGuard 先停止再删除，可选择清理受管文件。删除 GRE 会排队停止并清理。永久离线的节点请先查看退役影响并确认名称。退役不会卸载失联主机上的服务。 |
+
+![任务中心展示排队、执行和完成记录](docs/assets/readme/link42-tasks.png)
+
+- [节点插件](docs/node-plugin-architecture.md)包括 BIRD 多文件编辑、校验、部署及端口台账。端口占用来自节点本机信息，需明确选择后才会登记。
+- [连接中间层](docs/connection-middleware-plugins.md)说明 udp2raw 和 mimic 的适用条件、配置与恢复方式。
+- [Looking Glass](docs/looking-glass-api.md)提供独立的只读令牌、节点范围和查询权限。接入方可参照[调用指南](docs/looking-glass-api-usage.md)。
+
+## 从旧版升级
+
+先安排停写，记录当前镜像、部署项目名、实际挂载和密钥来源。备份完整数据库、配置目录及外置密钥，并在隔离目录核验副本。保留可配套恢复的旧版本。
+
+- 主控使用单进程和本地 SQLite。新容器按 `10001:10001` 运行，旧卷需先核对权限。systemd 模板使用 `/var/lib/link42-controller`，与节点数据分开。不要把换目录和新建空库当成已完成升级。
+- 首次打开受支持的旧库时，主控校验原主密钥，建立升级快照并按版本迁移。发现未知库、较新版本或密钥不匹配时停止启动。出现异常请保护现场，勿反复用空目录启动。
+- 复核原账号、节点、链路、历史和任务后，再分批升级节点。发生问题时停止新版，用旧版本和升级前的整套离线副本恢复。不要让旧主控直接写新版数据库。
+
+详细步骤见[停写、校验、卷恢复与回退](docs/operations-notes.md#停写与备份)、[兼容性验证](docs/database-compatibility.md)及 [Agent 升级与回滚](docs/agent-versioning-and-upgrade.md)。
+
+## 开发与验证
+
+推荐 Python 3.12、Node.js 24。以下命令在干净工作区安装依赖、运行受限的进程内测试并构建 Web。
 
 ```bash
-sudo cat /opt/link42/config/initial-admin-password
-```
-
-该文件权限为 `0600`；修改管理员密码后会被自动删除。容器日志只记录文件位置。
-
-登录后建议先进入“设置”，确认主控访问地址，例如：
-
-```text
-http://192.168.1.10:8000
-```
-
-这个地址会写进节点 Agent 的安装命令里，节点必须能访问它。
-
-## 接入第一台节点
-
-1. 在面板里添加节点，填写名称、地域和入口地址，确认主控地址可从节点访问。
-2. 在“节点已创建”窗口选择 Linux 或 OpenWrt，复制 Agent 安装命令。窗口关闭后无法再查看原令牌，丢失时可在节点设置中轮换令牌，并更新节点上的凭据。
-3. 到节点机器上执行安装命令。
-4. 等节点显示「在线」后，就可以创建或导入 WireGuard 配置。
-
-安装命令大致长这样，将两处主控地址替换为自己的地址，实际请以面板生成的为准。安装脚本与 Agent 资源均由自己的主控提供：
-
-```bash
-curl -fsSL http://controller:8000/sh/link42-agent.sh | sudo env \
-  LINK42_SERVER_URL='http://controller:8000' \
-  LINK42_NODE_ID='1' \
-  LINK42_AGENT_TOKEN='l42agent_xxx' \
-  sh
-```
-
-Agent 会安装依赖、写入 `/etc/link42/agent.env`，并注册为系统服务。卸载 Agent：
-
-```bash
-curl -fsSL http://controller:8000/sh/link42-agent.sh | sudo sh -s -- uninstall
-```
-
-卸载 Agent 不会删除已有 WireGuard 配置。
-
-Alpine/musl 系统会自动使用源码包方式安装 Agent，避免 glibc 二进制在 Alpine 上出现文件存在但执行时报 `not found` 的问题。
-
-## 常见使用流程
-
-### 创建两台受管节点之间的连接
-
-1. 确认两台节点都已安装 Agent 并在线。
-2. 打开其中一台节点，点击「创建受管连接」，选择 WireGuard 或 GRE。
-3. 选择对端节点，填写双方接口名、隧道地址和入口地址。如果使用 WireGuard，还需核对双方的「经对端路由」（AllowedIPs）。
-4. 保存后 Link42 会生成双方配置，并下发启动任务。
-
-受管连接适合 Link42 完整管理两端配置的场景。创建、修改、启动、停止、删除都会按双端整体处理。
-
-### 导入已有 WireGuard 配置
-
-1. 在节点页面点击“扫描现有 wg-quick”。
-2. 对扫描到的配置点击“导入”。
-3. 导入后它只是观察记录，不会修改节点文件。
-4. 需要交给 Link42 管理时，再选择“接管导入配置”或“导入为受管连接”。
-
-接管前会生成部署计划。只有确认计划后，Agent 才会写入节点配置。
-
-### 删除配置
-
-删除时默认只删除 Link42 面板记录，保留节点上的 WireGuard 配置文件和服务。
-
-只有勾选“同时删除节点上的 WireGuard 配置文件和服务”时，Link42 才会下发节点清理任务。未接管的导入观察记录始终只删除面板记录。
-
-### 退役永久离线的节点
-
-在节点列表或拓扑图中点击离线节点，选择「查看退役选项」。核对即将移除的配置、未完成任务和受影响的对端，输入完整节点名称后点击「确认退役」。如果节点重新上线或关联资源发生变化，主控会拒绝旧确认。
-
-退役会撤销 Agent 令牌，删除主控中的本端配置、监测历史、端口记录和任务。其他节点上的受管连接会转为单端配置。主控不会下发停机或删除文件的命令，请自行检查对端隧道、路由和中间层服务。如果设备还能恢复使用，请保留节点，避免丢失原有管理记录。
-
-## 数据目录
-
-推荐把整个 `/link42` 持久化到宿主机目录：
-
-```text
-/link42/data    SQLite 数据库和运行数据
-/link42/config  站点配置、上传 logo 等配置文件
-```
-
-如果使用上面的 `docker run`，宿主机目录就是：
-
-```text
-/opt/link42/data
-/opt/link42/config
-```
-
-升级前请先停止主控写入，保存 `/opt/link42/data` 的一致副本和站点配置，并单独保管原主密钥。使用 `LINK42_MASTER_KEY` 或 `LINK42_MASTER_KEY_FILE` 时，需要备份实际生效的密钥。
-
-主控在升级或首次迁移敏感字段时仅保留一份自动 SQLite 备份。自动备份也会使用新的字段存储格式。若需回退旧版，请配合旧版镜像恢复升级前自行保存的数据、配置和密钥。详见[审查记录和升级说明](docs/review-and-refactoring.md#升级与回退)。
-
-## 升级
-
-```bash
-docker pull pmman/link42:latest
-docker stop link42
-docker rm link42
-docker run -d \
-  --name link42 \
-  --restart unless-stopped \
-  -p 8000:8000 \
-  -v /opt/link42:/link42 \
-  pmman/link42:latest
-```
-
-如果你用 Compose，也可以参考 [deploy/docker-compose.yml](deploy/docker-compose.yml)。
-
-## OpenWrt 节点
-
-OpenWrt 节点通过 UCI/procd 管理 WireGuard，不依赖 `/etc/wireguard/*.conf` 或 `wg-quick`。
-
-需要注意：
-
-- OpenWrt 节点不支持 `wg-quick` 文件导入扫描。
-- OpenWrt 作为 udp2raw server 时，Link42 不会自动修改 firewall zone，需要手动放行 udp2raw server 监听端口。
-- OpenWrt 上的中间层能力取决于 Agent 上报的能力和平台支持情况。
-
-## udp2raw 和 mimic
-
-受管连接可以启用连接中间层。
-
-`udp2raw` 适合把 WireGuard UDP 封装成 faketcp/udp/icmp 的场景。它是 client -> server 的单向封装，server 侧必须能被 client 访问。udp2raw 的地址参数必须填写 IP 字面量，不能填域名。
-
-`mimic` 用于 Linux 网卡层透明处理 WireGuard 流量。启用 mimic 时，双方都必须填写真实 Endpoint 和 WireGuard ListenPort；mimic filter 也要求 IP 字面量。mimic 目前不支持 OpenWrt，需要非 OpenWrt Linux、systemd、kernel > 6.1，并完成 mimic 安装检测。
-
-## 离线迁移镜像
-
-导出镜像：
-
-```bash
-docker pull pmman/link42:latest
-docker save pmman/link42:latest | gzip > link42-latest.tar.gz
-```
-
-目标机器导入并运行：
-
-```bash
-gunzip -c link42-latest.tar.gz | docker load
-docker run -d \
-  --name link42 \
-  --restart unless-stopped \
-  -p 8000:8000 \
-  -v /opt/link42:/link42 \
-  pmman/link42:latest
-```
-
-## 常用环境变量
-
-主控容器：
-
-```text
-LINK42_DATABASE_URL=sqlite:////link42/data/link42.db
-LINK42_CONFIG_DIR=/link42/config
-LINK42_WEB_DIST_DIR=/opt/link42/web
-LINK42_AGENT_OFFLINE_AFTER_SECONDS=60
-LINK42_SQLITE_BUSY_TIMEOUT_MS=5000
-LINK42_LOGIN_CONCURRENCY=8
-LINK42_WEB_SESSION_IDLE_SECONDS=28800
-LINK42_WEB_SESSION_ABSOLUTE_SECONDS=604800
-LINK42_TRUSTED_PROXY_CIDRS=127.0.0.1/32
-# Uvicorn forwarded headers must trust the same direct proxy addresses.
-FORWARDED_ALLOW_IPS=127.0.0.1
-LINK42_CORS_ALLOWED_ORIGINS=
-```
-
-主控会在配置目录生成 `master.key`，用于加密 WireGuard 密钥和任务敏感内容。备份数据库时必须同时单独备份该文件，但不要把它和数据库放进同一个公开归档。反向代理部署只有在 `LINK42_TRUSTED_PROXY_CIDRS` 明确包含代理地址后，主控才会采用代理传入的真实来源 IP。
-
-Agent：
-
-```text
-LINK42_SERVER_URL=http://主控地址:8000
-LINK42_NODE_ID=节点ID
-LINK42_AGENT_TOKEN=节点Token
-LINK42_WIREGUARD_DIR=/etc/wireguard
-LINK42_AGENT_DRY_RUN=0
-LINK42_POLL_INTERVAL=5
-LINK42_HTTP_TIMEOUT=10
-LINK42_HEARTBEAT_TIMEOUT=5
-LINK42_POLL_JITTER=0.2
-LINK42_COMMAND_TIMEOUT=5
-LINK42_AGENT_VERSION=latest
-```
-
-## 开发
-
-首次开发时创建虚拟环境并按锁文件安装前端依赖。
-
-```bash
-python3 -m venv .venv
-.venv/bin/python -m pip install -e ".[dev]"
+python3.12 -m venv .venv
+. .venv/bin/activate
+python -m pip install --require-hashes -r deploy/controller.lock
+python -m pip install -e '.[dev,browser]'
+python -m pip check
+python -m pytest -q -m 'not runs_artifact'
+ruff check apps packages tests scripts
+mypy
 npm ci --prefix apps/web
-```
-
-常用检查：
-
-```bash
-.venv/bin/python -m pytest -q -m "not runs_artifact"
 npm test --prefix apps/web
 npm run build --prefix apps/web
-git diff --check
 ```
 
-以上检查覆盖 Python 单元测试、进程内工作流、前端测试和生产构建。浏览器与主控的联测需另行运行，见[浏览器测试步骤](docs/testing-guide.md#用浏览器验证页面与主控接口)。默认 pytest 还包含标记为 `runs_artifact` 的用例，会执行安装器、脚本或二进制。请在符合工作区隔离要求的环境中运行这部分用例，详见[测试指南](docs/testing-guide.md#按执行环境选择用例)。
+需要浏览器、迁移、产物或实机验证时，按[测试指南](docs/testing-guide.md)选择对应环境。源代码构建与回环浏览器测试无法证明真实隧道、安装器或升级重启已通过。当前重建记录见[测试报告](.agent/TEST_REPORT.md)。
 
-构建主控镜像：
-
-```bash
-scripts/controller/build-image.sh
-```
-
-构建和发布说明见 [docs/release-build-and-push.md](docs/release-build-and-push.md)。
-
-## 目录结构
-
-```text
-apps/api/        主控后端
-apps/web/        Web 面板
-apps/agent/      节点 Agent
-packages/        共享代码和 WireGuard 解析/渲染逻辑
-deploy/          Docker Compose、systemd、安装脚本
-scripts/         构建、发布和测试脚本
-docs/            架构、测试、发布和交接文档
-```
+[架构与数据流](docs/architecture.md) · [目录索引](docs/project-structure.md) · [关键决策](docs/project-decisions.md) · [性能对比](docs/performance.md) · [构建与发布](docs/release-build-and-push.md)
