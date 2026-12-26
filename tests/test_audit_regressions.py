@@ -524,14 +524,18 @@ def test_agent_metadata_depth_and_capability_limits(request_model):
 
 
 @pytest.mark.parametrize("running_status", ["succeeded", "failed"])
-def test_wireguard_stop_cancels_pending_apply_and_start(session, monkeypatch, running_status):
+@pytest.mark.parametrize("previously_deployed", [True, False])
+def test_wireguard_stop_cancels_pending_apply_and_start(session, monkeypatch, running_status, previously_deployed):
     """WireGuard 停止也必须取消旧部署链，并等待已领取部署完成后执行。"""
 
     node = models.Node(
         name="wg-stop", agent_token_hash="hash", status="online", last_seen_at=utc_now(),
         agent_version="0.6.0", agent_capabilities=["wireguard"],
     )
-    interface = models.WireGuardInterface(node=node, name="wg0", source="created", managed=True, runtime_status="starting")
+    interface = models.WireGuardInterface(
+        node=node, name="wg0", source="created", managed=True, runtime_status="starting",
+        deployed_config="[Interface]\n" if previously_deployed else None,
+    )
     session.add_all([node, interface])
     session.flush()
     running_apply = models.AgentTask(
@@ -554,6 +558,12 @@ def test_wireguard_stop_cancels_pending_apply_and_start(session, monkeypatch, ru
     running_apply.status = running_status
     session.commit()
     ready = main.agent_poll(poll, session).tasks
+    if running_status == "failed" and not previously_deployed:
+        # 首次部署没有取得同名设备的控制权。等待中的停止任务也必须失败。
+        assert ready == []
+        stop = session.scalar(select(models.AgentTask).where(models.AgentTask.type == main.WIREGUARD_TASKS.stop))
+        assert stop.status == "failed"
+        return
     assert len(ready) == 1
     assert ready[0].type == main.WIREGUARD_TASKS.stop
 

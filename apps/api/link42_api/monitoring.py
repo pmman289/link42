@@ -103,17 +103,19 @@ def _summarize_metrics(
     latencies: list[float] = []
     sample_count = lost = 0
     last_checked = monitor.last_checked_at
+    last_success = None
     last_latency = None
-    for last_checked, success, latency in metrics:
+    for last_checked, last_success, latency in metrics:
         sample_count += 1
-        lost += not success
-        last_latency = float(latency) if success and latency is not None else None
+        lost += not last_success
+        last_latency = float(latency) if last_success and latency is not None else None
         if last_latency is not None:
             latencies.append(last_latency)
     if not sample_count:
         return schemas.LinkMonitorSummary(
             monitor_id=monitor.id,
             target_host=monitor.target_host,
+            enabled=monitor.enabled,
             packet_loss=0,
             stability_score=0,
             status="unknown",
@@ -135,6 +137,8 @@ def _summarize_metrics(
     return schemas.LinkMonitorSummary(
         monitor_id=monitor.id,
         target_host=monitor.target_host,
+        enabled=monitor.enabled,
+        last_success=last_success,
         last_latency_ms=last_latency,
         avg_latency_ms=avg_latency,
         min_latency_ms=min_latency,

@@ -75,6 +75,8 @@ def test_revision_ignores_metrics_but_blocks_stale_settings_samples_and_deletion
     }).raise_for_status()
     data = browser.get(SAMPLES, headers=guarded).raise_for_status()
     assert data.json()["summary"]["sample_count"] == 1
+    assert data.json()["summary"]["last_success"] is True
+    assert data.json()["summary"]["last_latency_ms"] is None
     assert data.headers[VERSION] == created.headers[VERSION] == browser.get(path).headers[VERSION]
     changed = browser.patch(MONITOR, json={"interval_seconds": 31}, headers=guarded).raise_for_status()
     assert changed.headers[VERSION] != created.headers[VERSION]
@@ -88,6 +90,16 @@ def test_revision_ignores_metrics_but_blocks_stale_settings_samples_and_deletion
     browser.patch(MONITOR, json={"name": "无版本客户端"}).raise_for_status()
     browser.delete(MONITOR).raise_for_status()
     assert browser.get(path).json() is None
+
+
+@pytest.mark.parametrize("path", [WG, GRE])
+def test_paused_unsampled_monitor_reports_no_last_result(browser, agent, path):
+    browser.post(path, json={**PAYLOAD, "enabled": False}).raise_for_status()
+    summary = browser.get(path).raise_for_status().json()["summary"]
+    assert summary["enabled"] is False
+    assert summary["sample_count"] == 0
+    assert summary["last_success"] is None
+    assert summary == browser.get(SAMPLES).raise_for_status().json()["summary"]
 
 
 def test_competing_writers_can_only_apply_one_patch(browser, agent):

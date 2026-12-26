@@ -79,7 +79,8 @@ def test_summary_and_chart_use_one_ordered_sample_set(db, monkeypatch):
     monkeypatch.setattr("link42_api.routes.monitors.LINK_MONITOR_SAMPLE_LIMIT", 3)
     with count_selects(db) as queries:
         detail = main.get_link_monitor_samples(1, "1h", db)
-    assert len([statement for statement in queries if "FROM link_monitor_samples" in statement]) == 1
+    assert len(queries) == 1
+    assert "FROM link_monitors" in queries[0] and "JOIN link_monitor_samples" in queries[0]
     assert [sample.latency_ms for sample in detail.samples] == [10, 20, 40]
     assert detail.summary == detail.monitor.summary
     assert detail.summary.last_latency_ms == 40
@@ -102,6 +103,8 @@ def test_loss_uses_success_flag_even_if_latency_is_unavailable(db):
     summary = main.summarize_monitor(db, monitor)
     assert summary.packet_loss == pytest.approx(1 / 3)
     assert summary.avg_latency_ms == 12
+    assert summary.enabled is True
+    assert summary.last_success is True
     assert summary.last_latency_ms is None
 
 
@@ -146,6 +149,30 @@ def add_monitored_links(db, count):
             ))
     db.commit()
     db.expunge_all()
+
+
+def test_paused_monitor_keeps_history_and_latest_result_in_lists_and_details(db):
+    """暂停保留旧样本，端点列表、拓扑和详情均携带启停状态及最近探测结果。"""
+
+    add_monitored_links(db, 1)
+    for monitor in db.scalars(select(models.LinkMonitor).where(models.LinkMonitor.node_id == 1)):
+        monitor.enabled = False
+        monitor.samples.append(models.LinkMonitorSample(
+            checked_at=utc_now(), success=monitor.interface_id is not None, latency_ms=None,
+        ))
+    db.commit()
+    connections = {link.protocol_type: link for link in main.list_node_connections(1, db)}
+    for edge in main.build_topology(db).edges:
+        summary = edge.local_monitor
+        assert summary.enabled is False
+        assert summary.last_success is (edge.protocol_type == "wireguard")
+        assert summary.last_latency_ms is None
+        assert summary.sample_count == 2
+        assert edge.peer_monitor.enabled is True
+        assert summary == connections[edge.protocol_type].endpoints[0].monitor_summary
+        detail = main.get_link_monitor_samples(summary.monitor_id, "1h", db)
+        assert summary == detail.summary == detail.monitor.summary
+        assert detail.samples[-1].success is summary.last_success
 
 
 def test_topology_and_connection_lists_batch_monitor_queries(db, record_property):

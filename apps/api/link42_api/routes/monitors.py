@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 from datetime import timedelta
+from itertools import chain
 
 from fastapi import APIRouter, Depends, HTTPException, Response
+from sqlalchemy import and_, select
 from sqlalchemy.orm import Session
 
-from .. import models, schemas
+from .. import models, monitoring, schemas
 from ..database import ensure_sqlite_transaction, get_db
 from ..monitoring import (
     LINK_MONITOR_SAMPLE_LIMIT,
@@ -18,7 +20,6 @@ from ..monitoring import (
     monitor_read,
     monitor_read_basic,
     parse_monitor_window,
-    recent_samples,
     summarize_samples,
 )
 from ..node_runtime import require_online_node
@@ -196,16 +197,37 @@ def get_link_monitor_samples(
 ) -> schemas.LinkMonitorSamplesResponse:
     """读取链路监测历史样本，用于前端绘图。"""
 
-    ensure_sqlite_transaction(db)
-    monitor = db.get(models.LinkMonitor, monitor_id, populate_existing=True)
-    if monitor is None:
-        raise HTTPException(status_code=404, detail="link monitor not found")
-    current = _monitor_revision(monitor)
-    check_revision(revision, current)
-    if response is not None:
-        set_revision(response, current)
-    parsed_window = min(parse_monitor_window(window), timedelta(days=monitor.retention_days))
-    samples = recent_samples(db, monitor_id, parsed_window, LINK_MONITOR_SAMPLE_LIMIT)
+    # 同一条查询获取目标和样本，防止并发改址时读取新目标的样本和旧目标的版本。
+    owner, sample = models.LinkMonitor, models.LinkMonitorSample
+    now = monitoring.utc_now()
+    requested = parse_monitor_window(window)
+    query = (
+        select(owner, sample)
+        .outerjoin(sample, and_(
+            sample.monitor_id == owner.id, sample.checked_at.between(now - requested, now),
+            monitoring._current_target_sample(),
+        ))
+        .where(owner.id == monitor_id)
+        .order_by(sample.checked_at.desc(), sample.id.desc())
+        .limit(LINK_MONITOR_SAMPLE_LIMIT)
+        .execution_options(populate_existing=True, yield_per=256)
+    )
+    samples: list[models.LinkMonitorSample] = []
+    with db.execute(query) as rows:
+        first = next(rows, None)
+        if first is None:
+            raise HTTPException(status_code=404, detail="link monitor not found")
+        monitor = first[0]
+        current = _monitor_revision(monitor)
+        check_revision(revision, current)
+        if response is not None:
+            set_revision(response, current)
+        since = now - min(requested, timedelta(days=monitor.retention_days))
+        for _, point in chain((first,), rows):
+            if point is None or point.checked_at < since:
+                break
+            samples.append(point)
+    samples.reverse()
     summary = summarize_samples(monitor, samples)
     monitor_data = schemas.LinkMonitorRead.model_validate(monitor)
     monitor_data.summary = summary

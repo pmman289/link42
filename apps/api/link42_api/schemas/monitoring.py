@@ -31,6 +31,9 @@ class LinkMonitorSummary(BaseModel):
 
     monitor_id: int
     target_host: str
+    enabled: bool = True
+    # 窗口内没有样本时为空。探测成功与是否能取得延迟是两个独立事实。
+    last_success: bool | None = None
     last_latency_ms: float | None = None
     avg_latency_ms: float | None = None
     min_latency_ms: float | None = None
