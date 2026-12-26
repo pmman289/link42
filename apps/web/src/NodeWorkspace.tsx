@@ -10,7 +10,7 @@ import {
   greProtocolString, isNodeSelectable, regionName, statusLabel, statusNames,
 } from "./networkOverview";
 import { nodeEndpointOptions } from "./nodeForms";
-import { formatLatency, formatLoss } from "./topologyState";
+import { formatLoss, liveReading, probeReading } from "./topologyState";
 import type { ConnectionEndpointItem, ConnectionItem, ImportCandidate, NodeItem } from "./types";
 
 type Props = {
@@ -64,7 +64,7 @@ function Connections({ node, connections, onConfigure, onMonitor, loading }: Pic
         const name = local?.interface_name || item.name;
         const other = peer?.node_name || peer?.interface_name || greProtocolString(local, "peer_interface_name") || "外部对端";
         const summary = local?.monitor_summary;
-        const sampled = summary && summary.sample_count > 0;
+        const data = liveReading(summary);
         const tone = item.status === "running" ? "healthy" : item.status === "failed" ? "critical"
           : ["stopped", "unknown"].includes(item.status) ? "unknown" : "warning";
         return (
@@ -80,16 +80,16 @@ function Connections({ node, connections, onConfigure, onMonitor, loading }: Pic
               <span className={`qualityTag ${tone}`}><i />{statusLabel(item.status)}</span>
               <ChevronRight size={15} />
             </button>
-            <button type="button" className={`connectionMonitor ${summary?.status || ""}`}
+            <button type="button" className={`connectionMonitor ${data?.status || ""}`}
               title="查看链路延迟统计" onClick={() => onMonitor(item, local)}>
               <span className="srOnly">{name} 的链路延迟统计</span>
-              {sampled ? (
+              {data ? (
                 <span className="metricColumns">
-                  <span><small>延迟</small>{formatLatency(summary.last_latency_ms)}</span>
-                  <span><small>丢包</small>{formatLoss(summary.packet_loss)}</span>
-                  <span><small>稳定度</small>{summary.stability_score}</span>
+                  <span><small>延迟</small>{probeReading(data)}</span>
+                  <span><small>丢包</small>{formatLoss(data.packet_loss)}</span>
+                  <span><small>稳定度</small>{data.stability_score}</span>
                 </span>
-              ) : <span>{summary ? "等待采样" : "配置监测"}</span>}
+              ) : <span>{summary?.enabled === false ? "已暂停" : summary ? "等待采样" : "配置监测"}</span>}
               <Activity size={16} />
             </button>
           </div>

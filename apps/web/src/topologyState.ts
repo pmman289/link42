@@ -1,4 +1,4 @@
-import type { TopologyDisplayEdge, TopologyEdge } from "./types";
+import type { LinkMonitorSummary, TopologyDisplayEdge, TopologyEdge } from "./types";
 
 /** 按无向节点对合并线路，保留每条线路的真实端点方向。 */
 export function groupTopologyEdges(edges: TopologyEdge[]): TopologyDisplayEdge[] {
@@ -26,11 +26,8 @@ export function groupTopologyEdges(edges: TopologyEdge[]): TopologyDisplayEdge[]
 
 export type TopologyTone = "healthy" | "warning" | "critical" | "inactive" | "unknown";
 
-export type TopologyMonitorSummary = {
-  last_latency_ms: number | null;
-  packet_loss: number;
-  sample_count: number;
-};
+export type TopologyMonitorSummary = Pick<LinkMonitorSummary,
+  "enabled" | "last_success" | "last_latency_ms" | "packet_loss" | "sample_count">;
 
 export type TopologyStateEdge = {
   local_status: string;
@@ -44,17 +41,40 @@ export type TopologyStateDisplayEdge = TopologyStateEdge & {
   links: TopologyStateEdge[];
 };
 
+/** 旧主控不返回 enabled，只有明确暂停的方向才排除在实时读数外。 */
+export function liveReading<T extends TopologyMonitorSummary>(summary: T | null | undefined): T | null {
+  return summary && summary.enabled !== false && summary.sample_count > 0 ? summary : null;
+}
+
+export function monitoringPaused(edge: TopologyStateEdge): boolean {
+  const { local_monitor: local, peer_monitor: peer } = edge;
+  return !!(local || peer) && (!local || local.enabled === false) && (!peer || peer.enabled === false);
+}
+
+/** 旧主控的混合丢包摘要在缺少延迟时不能确定最后一次结果。 */
+export function lastProbeSuccess(summary: TopologyMonitorSummary): boolean | null {
+  if (!summary.sample_count) return null;
+  if (summary.last_success != null) return summary.last_success;
+  if (summary.last_latency_ms !== null || summary.packet_loss === 0) return true;
+  return summary.packet_loss === 1 ? false : null;
+}
+
+export function probeReading(summary: TopologyMonitorSummary): string {
+  const success = lastProbeSuccess(summary);
+  if (success === false) return "无响应";
+  if (success && summary.last_latency_ms === null) return "可达";
+  return formatLatency(summary.last_latency_ms);
+}
+
 /** 计算单条拓扑链路的健康状态。 */
 export function topologySingleEdgeTone(edge: TopologyStateEdge): TopologyTone {
-  const summaries = [edge.local_monitor, edge.peer_monitor].filter(
+  const sampledSummaries = [liveReading(edge.local_monitor), liveReading(edge.peer_monitor)].filter(
     (summary): summary is TopologyMonitorSummary => summary !== null,
   );
-  const sampledSummaries = summaries.filter((summary) => summary.sample_count > 0);
 
-  // 监测摘要是链路质量的主要事实来源：只要还有样本就如实展示，
-  // 不能因为 WireGuard 隧道处于 stopped/stopping 就把已有数据屏蔽成灰色。
-  // runtime_status 只在完全没有样本时用来区分「主动关闭」和「状态未知」。
+  // 监测可能走其他通道，只在没有启用方向的样本时参考隧道运行状态。
   if (sampledSummaries.length === 0) {
+    if (monitoringPaused(edge)) return "inactive";
     if ([edge.local_status, edge.peer_status].every((status) => status === "stopped" || status === "stopping")) {
       return "inactive";
     }
@@ -62,8 +82,7 @@ export function topologySingleEdgeTone(edge: TopologyStateEdge): TopologyTone {
   }
 
   // 只有所有已有样本的监测方向最近一次都失败时，才把线路视为真正断开。
-  const hasReachableSample = sampledSummaries.some((summary) => typeof summary.last_latency_ms === "number");
-  if (!hasReachableSample) return "critical";
+  if (sampledSummaries.every((summary) => lastProbeSuccess(summary) === false)) return "critical";
 
   // 历史丢包和高延迟说明线路质量下降，但当前仍可达，因此显示为黄色告警。
   if (
@@ -101,11 +120,12 @@ export function summarizeMonitors(monitors: (TopologyMonitorSummary | null)[]) {
   let lost = 0;
   let readings = 0;
   let latency = 0;
-  for (const monitor of monitors) {
-    if (!monitor || monitor.sample_count <= 0) continue;
+  for (const summary of monitors) {
+    const monitor = liveReading(summary);
+    if (!monitor) continue;
     samples += monitor.sample_count;
     lost += monitor.packet_loss * monitor.sample_count;
-    if (monitor.last_latency_ms !== null) {
+    if (monitor.last_latency_ms !== null && lastProbeSuccess(monitor)) {
       readings++;
       latency += monitor.last_latency_ms;
     }
@@ -135,11 +155,12 @@ export function formatLoss(value: number | null | undefined): string {
 
 /** 生成合并拓扑边的延迟和丢包摘要，忽略完全不可达的备用链路。 */
 export function topologyEdgeSummary(edge: TopologyStateDisplayEdge): string {
-  if (topologyEdgeTone(edge) === "inactive") return `${edge.link_count > 1 ? `${edge.link_count}条链路 · ` : ""}-- / --`;
+  const prefix = edge.link_count > 1 ? `${edge.link_count}条链路 · ` : "";
+  if (edge.links.every(monitoringPaused)) return `${prefix}已暂停`;
+  if (topologyEdgeTone(edge) === "inactive") return `${prefix}-- / --`;
 
   const { latency, loss } = summarizeMonitors(
     topologyOperationalLinks(edge).flatMap((link) => [link.local_monitor, link.peer_monitor]),
   );
-  const prefix = edge.link_count > 1 ? `${edge.link_count}条链路 · ` : "";
   return `${prefix}${formatLatency(latency)} / ${formatLoss(loss)}`;
 }

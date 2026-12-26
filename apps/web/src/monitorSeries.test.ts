@@ -32,9 +32,24 @@ describe("监测曲线", () => {
       const { points, ceiling, timed } = monitorSeries([lost, { ...lost, checked_at }], 5);
       expect(timed).toBe(false);
       expect(points.map((p) => p.x)).toEqual([0, 1]);
-      expect(monitorPaths(points, ceiling, 100, 60)).toEqual({ stroke: "", fill: "", loss: "M0 54v6M100 54v6" });
+      expect(monitorPaths(points, ceiling, 100, 60)).toEqual({ stroke: "", fill: "", loss: "M0 54v6M100 54v6", untimed: "" });
     }
     expect(nearestSample([], .5)).toBe(-1);
+  });
+
+  it("成功但未计时只断线，不标红或补零，同像素内的真实失败仍保留", () => {
+    const untimed = { ...sample(10, null), success: true };
+    const { points, ceiling } = monitorSeries([sample(0, 4), untimed, sample(20, 6)], 10);
+    expect(points[1]).toMatchObject({ success: true, latency: null });
+    const paths = monitorPaths(points, ceiling, 200, 100);
+    expect(paths.loss).toBe("");
+    expect(paths.untimed).toBe("M100 104v5");
+    expect(paths.stroke.match(/M/g)).toHaveLength(2);
+    expect(paths.stroke).not.toContain("M100 ");
+    const mixed = monitorSeries([sample(0, 4), untimed, sample(10, null), sample(20, 6)], 10);
+    expect(monitorPaths(mixed.points, mixed.ceiling, 200, 100)).toMatchObject({
+      loss: "M100 94v6", untimed: "M100 104v5",
+    });
   });
 
   it("两万条样本按显示宽度缩减绘制量，保留单次尖峰、丢包和逐条读数", () => {

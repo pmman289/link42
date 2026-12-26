@@ -1,8 +1,12 @@
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
+import { NetworkOverview } from "./NetworkOverview";
+import NodeWorkspace from "./NodeWorkspace";
 import { displayNumber, filterLinks, filterNodes, isNodeSelectable, linkQuality, nodeLocation, nodeMap, preferredEnd } from "./networkOverview";
 import { monitorTarget, suggestedIp } from "./monitorTarget";
 import { nodeServiceManager, nodeSupportsWgQuickImport } from "./nodePlatform";
-import { groupTopologyEdges, summarizeMonitors, topologyEdgeSummary } from "./topologyState";
+import { groupTopologyEdges, liveReading, probeReading, summarizeMonitors, topologyEdgeSummary, topologyEdgeTone } from "./topologyState";
 import type { ConnectionEndpointItem, ConnectionItem, LinkMonitorSummary, NodeItem, TopologyEdge } from "./types";
 
 function node(id: number, fields: Partial<NodeItem> = {}): NodeItem {
@@ -59,6 +63,78 @@ describe("节点目录", () => {
 });
 
 describe("链路概览及监测", () => {
+  it("概览及节点连接不展示暂停前的读数或告警，方向列表显示真实的无计时成功结果", () => {
+    const nodes = [node(1), node(2)];
+    const paused: LinkMonitorSummary = {
+      ...summary, enabled: false, status: "critical", last_latency_ms: 555, packet_loss: .9,
+    };
+    const edge = {
+      ...wg, local_monitor: paused, peer_monitor: { ...summary, last_success: true, last_latency_ms: null },
+    };
+    const noop = () => {};
+    const overview = renderToStaticMarkup(createElement(NetworkOverview, {
+      nodes, topology: { nodes, edges: [edge] }, showMonitoring: true, canvas: null, canResetLayout: false,
+      onReset: noop, onFullscreen: noop, onMonitorView: noop, onAdd: noop, onNodes: noop, configure: noop, monitor: noop,
+    }));
+    expect(overview).toContain("已暂停");
+    expect(overview).toContain("可达");
+    expect(overview).not.toMatch(/555|90\.0%|条需关注|不可达|无响应|等待采样/);
+    const workspace = renderToStaticMarkup(createElement(NodeWorkspace, {
+      node: nodes[0], system: "Linux", allowManaged: true, loading: false, readError: "", retry: noop, pluginCount: 0,
+      canOpenPlugins: false, importMessage: "", candidates: [], expanded: false, scanning: false, pending: () => false,
+      toggleCandidates: noop, onImport: noop, onScan: noop, onBack: noop, onEdit: noop, onPlugins: noop,
+      onManual: noop, onManaged: noop, onConfigure: noop, onMonitor: noop,
+      connections: [{
+        id: 7, connection_ref: "wireguard:7", protocol_type: "wireguard", protocol_label: "WireGuard", name: "wg-west",
+        source: "created", managed: true, status: "running", warnings: [], endpoints: [{
+          id: 7, endpoint_ref: "wireguard:7", node_id: 1, node_name: null, role: "local", interface_name: "wg-west",
+          tunnel_ips: [], routes: [], mtu: null, runtime_status: "running", protocol_config: {},
+          last_error: null, monitor_summary: paused,
+        }],
+      }],
+    }));
+    expect(workspace).toContain("已暂停");
+    expect(workspace).not.toMatch(/555ms|90\.0%|connectionMonitor critical|等待采样/);
+  });
+
+  it("暂停方向保留入口，忽略旧指标，不触发告警或遮蔽其他线路的故障", () => {
+    const paused = { ...summary, enabled: false, packet_loss: .5, last_latency_ms: 500 };
+    const single = { ...wg, local_monitor: paused };
+    const both = { ...single, peer_monitor: paused };
+    const active = { ...single, peer_monitor: summary };
+    const down = { ...wg, local_monitor: { ...summary, last_success: false, packet_loss: 1, last_latency_ms: null } };
+    expect(liveReading(paused)).toBeNull();
+    expect(linkQuality(single).label).toBe("已暂停");
+    expect(linkQuality(both).label).toBe("已暂停");
+    expect(linkQuality(active).label).toBe("正常");
+    expect(linkQuality({ ...single, peer_monitor: { ...summary, sample_count: 0 } }).label).toBe("等待采样");
+    expect(topologyEdgeSummary(groupTopologyEdges([single])[0])).toBe("已暂停");
+    expect(topologyEdgeSummary(groupTopologyEdges([active])[0])).toBe("3ms / 0%");
+    expect(topologyEdgeTone(groupTopologyEdges([single, down])[0])).toBe("critical");
+    expect(summarizeMonitors([paused, summary])).toEqual({ latency: 3, loss: 0, readings: 1, samples: 90 });
+    expect(filterLinks([single, both, active], new Map(), "", "attention", "all")).toEqual([]);
+    expect(filterLinks([single, both, active], new Map(), "", "unmonitored", "all")).toEqual([single]);
+  });
+
+  it("区分可达但未计时与失败，兼容旧主控的缺失字段", () => {
+    const legacy = { ...summary, last_latency_ms: null };
+    const ok = { ...legacy, last_success: true };
+    const quality = (local_monitor: LinkMonitorSummary) => linkQuality({ ...wg, local_monitor }).tone;
+    expect(quality(ok)).toBe("healthy");
+    expect(quality(legacy)).toBe("healthy");
+    expect(probeReading(ok)).toBe("可达");
+    expect(probeReading(legacy)).toBe("可达");
+    expect(probeReading({ ...ok, last_latency_ms: 0 })).toBe("0ms");
+    expect(summarizeMonitors([ok])).toEqual({ latency: null, readings: 0, loss: 0, samples: 90 });
+    const mixed = { ...legacy, packet_loss: .2 };
+    expect(quality(mixed)).toBe("warning");
+    expect(quality({ ...mixed, last_success: true })).toBe("warning");
+    expect(quality({ ...mixed, last_success: false })).toBe("critical");
+    expect(quality({ ...legacy, packet_loss: 1 })).toBe("critical");
+    expect(probeReading(mixed)).toBe("--");
+    expect(probeReading({ ...mixed, last_success: false })).toBe("无响应");
+  });
+
   it("丢包按样本加权，延迟排除未响应或零样本的方向，列表和拓扑使用同一规则", () => {
     const failed = { ...summary, sample_count: 10, packet_loss: 1, last_latency_ms: null };
     const data = summarizeMonitors([summary, failed, null, { ...summary, sample_count: 0 }]);

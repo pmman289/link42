@@ -83,6 +83,8 @@ export type ConnectionItem = {
 export type LinkMonitorSummary = {
   monitor_id: number;
   target_host: string;
+  enabled?: boolean;
+  last_success?: boolean | null;
   last_latency_ms: number | null;
   avg_latency_ms: number | null;
   min_latency_ms: number | null;

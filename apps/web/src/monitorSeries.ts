@@ -4,6 +4,7 @@ import type { LinkMonitorSample } from "./types";
 export type SamplePoint = {
   x: number;
   time: number;
+  success: boolean;
   latency: number | null;
   gap: boolean;
 };
@@ -26,7 +27,7 @@ export function monitorSeries(samples: LinkMonitorSample[], interval: number) {
     const latency = sample.success ? sample.latency_ms : null;
     if (latency !== null) max = Math.max(max, latency);
     return {
-      time: times[i], latency,
+      time: times[i], success: sample.success, latency,
       x: timed ? (times[i] - times[0]) / duration : times.length === 1 ? .5 : i / (times.length - 1),
       gap: timed && i > 0 && times[i] - times[i - 1] > interval * 3000,
     };
@@ -47,11 +48,12 @@ export function nearestSample(points: SamplePoint[], x: number): number {
   return high;
 }
 
-/** 每个像素列只画首尾和极值。丢包单独标红，丢包或采样中断处不连线。 */
+/** 每列只画首尾和极值。没有时延时断线，失败与成功但缺少时延的样本分别标记。 */
 export function monitorPaths(points: SamplePoint[], ceiling: number, width: number, height: number) {
   let stroke = "";
   let fill = "";
   let loss = "";
+  let untimed = "";
   let segment = "";
   let start = 0;
   let end = 0;
@@ -66,20 +68,23 @@ export function monitorPaths(points: SamplePoint[], ceiling: number, width: numb
     const first = i;
     let min = i;
     let max = i;
-    let missing = false;
+    let failed = false;
+    let noLatency = false;
     let gap = false;
     while (i < points.length && Math.round(points[i].x * width) === x) {
       const point = points[i];
       if (point.gap) gap = true;
-      if (point.latency === null) missing = true;
+      if (!point.success) failed = true;
+      else if (point.latency === null) noLatency = true;
       else {
         if (point.latency < (points[min].latency ?? Infinity)) min = i;
         if (point.latency > (points[max].latency ?? -Infinity)) max = i;
       }
       i++;
     }
-    if (gap || missing) finish();
-    if (missing) loss += `M${x} ${height - 6}v6`;
+    if (gap || failed || noLatency) finish();
+    if (failed) loss += `M${x} ${height - 6}v6`;
+    if (noLatency) untimed += `M${x} ${height + 4}v5`;
     const indices = [first, Math.min(min, max), Math.max(min, max), i - 1];
     for (const index of new Set(indices)) {
       const value = points[index].latency;
@@ -89,8 +94,8 @@ export function monitorPaths(points: SamplePoint[], ceiling: number, width: numb
       segment += segment ? `L${x} ${y}` : `M${x} ${y}h0`;
       end = x;
     }
-    if (missing) finish();
+    if (failed || noLatency) finish();
   }
   finish();
-  return { stroke, fill, loss };
+  return { stroke, fill, loss, untimed };
 }

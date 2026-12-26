@@ -7,7 +7,7 @@ import {
   displayNumber, filterLinks, isNodeSelectable, linkEndpoints, linkQuality, needsAttention,
   nodeMap, type Direction, type LinkFilter,
 } from "./networkOverview";
-import { formatLatency, formatLoss, summarizeMonitors } from "./topologyState";
+import { formatLatency, formatLoss, liveReading, probeReading, summarizeMonitors } from "./topologyState";
 import { formatDateTime } from "./dateTime";
 import type { NodeItem, TopologyEdge, TopologyNode, TopologyResponse } from "./types";
 
@@ -57,10 +57,10 @@ function NetworkStats({ nodes, edges, showAlerts }: {
             : <small className="statAlert" title={`${alerts} 条链路需关注`}>{attention}</small>)}
         </dd></dl>
       </div>
-      <div title="取各监测方向最近一次成功返回的延迟，未返回的方向不参与平均">
+      <div title="按启用方向最近一次探测的延迟取平均，跳过未返回延迟的方向">
         <dl><dt><Activity size={15} />平均延迟</dt><dd>{displayNumber(latency)}{latency !== null && <small>ms</small>}</dd></dl>
       </div>
-      <div title="按各监测方向的样本数计算全网丢包比例">
+      <div title="按各启用方向的样本数计算全网丢包比例">
         <dl><dt><ChartNoAxesColumn size={15} />平均丢包率</dt><dd>{loss === null ? "—" : <>{formatLoss(loss).slice(0, -1)}<small>%</small></>}</dd></dl>
       </div>
     </section>
@@ -124,7 +124,7 @@ function Pair({ points }: { points: readonly [End, End] }) {
 
 function DirectionReading({ point, to, onClick }: { point: End; to: End; onClick: () => void }) {
   const summary = point.monitor;
-  const data = summary && summary.sample_count > 0 ? summary : null;
+  const data = liveReading(summary);
   const label = `${point.name} 到 ${to.name} 的监测`;
   const route = `${point.interfaceName} → ${to.interfaceName}`;
   return (
@@ -136,10 +136,11 @@ function DirectionReading({ point, to, onClick }: { point: End; to: End; onClick
         <span>{to.name}</span><span className="srOnly"> 的监测</span>
       </span>
       {data ? <>
-        <span className="readingNumber"><span className="srOnly">延迟</span>{formatLatency(data.last_latency_ms)}</span>
+        <span className="readingNumber"><span className="srOnly">延迟</span>{probeReading(data)}</span>
         <span className="readingNumber"><span className="srOnly">丢包</span>{formatLoss(data.packet_loss)}</span>
         <span className="readingNumber stability"><span className="srOnly">稳定度</span>{data.stability_score}</span>
-      </> : <span className="startMonitoring">{summary ? "等待采样" : <><Plus size={14} />配置监测</>}</span>}
+      </> : <span className="startMonitoring">{summary?.enabled === false ? "已暂停"
+        : summary ? "等待采样" : <><Plus size={14} />配置监测</>}</span>}
       <ChevronRight size={15} />
     </button>
   );
@@ -265,8 +266,8 @@ export function NetworkOverview({
         <button type="button" onClick={onAdd}><Plus size={16} />添加节点</button>
       </div>
       <ol className="setupSteps">
-        <li><strong>登记主机</strong><p>填写节点名称与地域，获取专属的安装命令。</p></li>
-        <li><strong>安装 Agent</strong><p>在对应主机上执行安装命令，等待节点上线。</p></li>
+        <li><strong>登记主机</strong><p>填写节点名称、主控地址和入口地址。</p></li>
+        <li><strong>安装 Agent</strong><p>在对应主机执行安装命令，按提示输入一次性令牌。</p></li>
         <li><strong>连接与监测</strong><p>导入已有配置，或接入第二个节点，创建 WireGuard 或 GRE 链路。</p></li>
       </ol>
     </section>

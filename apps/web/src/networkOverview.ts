@@ -1,5 +1,5 @@
 import { nodeEndpointOptions } from "./nodeForms";
-import { topologySingleEdgeTone } from "./topologyState";
+import { monitoringPaused, topologySingleEdgeTone } from "./topologyState";
 import type { ConnectionEndpointItem, ConnectionItem, NodeItem, TopologyEdge, TopologyNode } from "./types";
 
 export type NetworkView = "overview" | "links" | "nodes" | "tasks";
@@ -68,7 +68,7 @@ export function nodeMap(nodes: TopologyNode[]) {
 export function linkQuality(edge: TopologyEdge) {
   const tone = topologySingleEdgeTone(edge);
   const label = {
-    healthy: "正常", warning: "波动", critical: "不可达", inactive: "已停用",
+    healthy: "正常", warning: "波动", critical: "不可达", inactive: monitoringPaused(edge) ? "已暂停" : "已停用",
     unknown: edge.local_monitor || edge.peer_monitor ? "等待采样" : "未监测",
   }[tone];
   return { tone, label };

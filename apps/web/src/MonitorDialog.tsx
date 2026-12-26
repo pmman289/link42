@@ -9,7 +9,7 @@ import { linkMonitorFormRule } from "./formRules";
 import { prepareForm } from "./formValidation";
 import { monitorConflict, monitorRequest, monitorSnapshot, suggestedIp, type MonitorSnapshot } from "./monitorTarget";
 import { displayNumber } from "./networkOverview";
-import { formatLoss } from "./topologyState";
+import { formatLoss, probeReading } from "./topologyState";
 import type { ConnectionItem, LinkMonitor, LinkMonitorSamplesResponse, LinkMonitorSummary, MonitorDialogTarget } from "./types";
 import { pollWhileVisible } from "./visiblePolling";
 
@@ -85,7 +85,7 @@ function MonitorStats({ summary }: { summary: LinkMonitorSummary }) {
   const latency = (value: number | null) => <>{displayNumber(value)}{value !== null && <small>ms</small>}</>;
   return (
     <div className="monitorStats">
-      <dl><dt>当前延迟</dt><dd>{summary.last_latency_ms === null ? "无响应" : latency(summary.last_latency_ms)}</dd></dl>
+      <dl><dt>最近探测</dt><dd>{summary.last_latency_ms === null ? probeReading(summary) : latency(summary.last_latency_ms)}</dd></dl>
       <dl><dt>平均延迟</dt><dd>{latency(summary.avg_latency_ms)}</dd></dl>
       <dl><dt>峰值延迟</dt><dd>{latency(summary.max_latency_ms)}</dd></dl>
       <dl><dt>抖动</dt><dd>{latency(summary.jitter_ms)}</dd></dl>
@@ -194,7 +194,7 @@ export default function MonitorDialog({ target, online, refreshInterval, pending
         {!result && !error && <div className="empty" role="status">正在读取监测数据…</div>}
         {monitor && <>
           <div className="monitorToolbar">
-            <h3>延迟趋势{current && <small>{current.samples.length >= 20000 ? "最近 " : ""}{current.samples.length.toLocaleString()} 个样本</small>}</h3>
+            <h3>{monitor.enabled ? "延迟趋势" : "已暂停 · 历史延迟"}{current && <small>{current.samples.length >= 20000 ? "最近 " : ""}{current.samples.length.toLocaleString()} 个样本</small>}</h3>
             <div className="filterSegments" role="group" aria-label="监测时间范围">
               {Object.entries(windows).map(([value, label]) => (
                 <button type="button" key={value} aria-pressed={range === value} disabled={!!pending}
@@ -203,7 +203,9 @@ export default function MonitorDialog({ target, online, refreshInterval, pending
             </div>
           </div>
           <div className="monitorResults" aria-busy={!current && !error}>
-            {summary && summary.sample_count > 0 && <MonitorStats summary={summary} />}
+            {summary && summary.sample_count > 0 && <MonitorStats summary={{
+              ...summary, last_success: summary.last_success ?? current?.samples[current.samples.length - 1]?.success,
+            }} />}
             {!!current?.samples.length ? (
               <AsyncPanel name="延迟图表">
                 <MonitorChart samples={current.samples} interval={monitor.interval_seconds} />
