@@ -4623,7 +4623,7 @@ def test_agent_upgrade_plan_falls_back_to_manual_for_old_agent(monkeypatch, tmp_
         plan = build_agent_upgrade_plan(node, session)
 
     assert plan.upgrade_mode == "manual"
-    assert plan.reason == "当前 Agent 不支持自升级"
+    assert "旧版 systemd" in plan.reason and "手动覆盖安装" in plan.reason
     assert plan.manual_command is not None
     assert "LINK42_AGENT_VERSION=0.2.0" in plan.manual_command
     assert "curl -qfsS --max-redirs 0 --globoff --proto '=http'" in plan.manual_command
@@ -4648,9 +4648,9 @@ def test_request_agent_upgrade_creates_self_upgrade_task(monkeypatch, tmp_path) 
     (tmp_path / "manifest.json").write_text(
         """
         {
-          "latest": "0.2.1",
+          "latest": "0.7.1",
           "releases": {
-            "0.2.1": {
+            "0.7.1": {
               "assets": {
                 "linux-x64-glibc2.31": {
                   "path": "agent.bin",
@@ -4672,7 +4672,7 @@ def test_request_agent_upgrade_creates_self_upgrade_task(monkeypatch, tmp_path) 
             name="node-a",
             agent_token_hash="hash",
             status="online",
-            agent_version="0.2.0",
+            agent_version="0.7.0",
             agent_capabilities=["wireguard", "agent.self_upgrade", "service:systemd"],
             agent_platform={"os": "linux", "arch": "x86_64", "service_manager": "systemd", "glibc": "2.31"},
             last_seen_at=utc_now(),
@@ -4690,8 +4690,9 @@ def test_request_agent_upgrade_creates_self_upgrade_task(monkeypatch, tmp_path) 
     assert task is not None
     assert task.type == "agent.self_upgrade"
     assert node_after.agent_update_status == "queued"
-    assert task.payload["target_version"] == "0.2.1"
-    assert task.payload["download_url"] == "http://controller:8000/api/agent/releases/0.2.1/download?platform=linux-x64-glibc2.31"
+    assert "install_path" not in task.payload
+    assert task.payload["target_version"] == "0.7.1"
+    assert task.payload["download_url"] == "http://controller:8000/api/agent/releases/0.7.1/download?platform=linux-x64-glibc2.31"
     assert task.payload["sha256"] == "0000000000000000000000000000000000000000000000000000000000000000"
 
 
