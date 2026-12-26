@@ -22,3 +22,10 @@ scripts/release.env
 **/initial-admin-password
 *.pyc
 __pycache__
+
+.agent
+output
+.playwright-cli
+.ruff_cache
+.mypy_cache
+*.egg-info

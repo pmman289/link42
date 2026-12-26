@@ -28,3 +28,10 @@ dist/
 .env
 .env.*
 scripts/release.env
+
+# 本地审查与测试缓存。
+output/playwright/
+.playwright-cli/
+.ruff_cache/
+.mypy_cache/
+.coverage
