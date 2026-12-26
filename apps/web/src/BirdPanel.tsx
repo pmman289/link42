@@ -281,6 +281,7 @@ export default function BirdPanel({ available, theme, execute, notify, onDirtyCh
             ) : (
               <TreeState.Provider value={{ birdSelectedResource, birdOpeningResource, birdDrafts, birdTreeLocked }}>
                 <Tree<BirdTreeItem>
+                  aria-label="BIRD 配置文件树"
                   data={birdFileTree}
                   idAccessor="id"
                   childrenAccessor="children"

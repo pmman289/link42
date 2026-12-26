@@ -225,8 +225,10 @@ function Udp2RawFields({
         <Field
           label="服务端会话端口"
           hint={rawMode === "icmp"
-            ? "ICMP 没有传输层端口；udp2raw 使用该值区分会话，客户端会自动使用相同值连接服务端。"
-            : "客户端会自动使用该值连接服务端；不要与同机 WireGuard UDP 监听端口填写成相同值。"}
+            ? "ICMP 没有传输层端口。udp2raw 仍需要此值来绑定本地会话，双方自动使用相同值。"
+            : rawMode === "udp"
+              ? "客户端使用此 UDP 端口连接服务端。不能与同机 WireGuard 监听端口相同。"
+              : "客户端使用此 TCP 端口连接服务端。"}
         >
           <input name="udp2raw_server_listen_port" defaultValue={defaults?.server_listen_port || ""} inputMode="numeric" required={enabled} disabled={disabled} />
         </Field>
@@ -286,13 +288,16 @@ function Udp2RawFields({
         </label>
         {rawMode === "icmp" && (
           <div className="formNotice wideField">
-            服务端连接 IP 填 IPv4 时使用 ICMP Echo，填 IPv6 时使用 ICMPv6 Echo。请确认双方系统和中间网络允许对应报文；服务端监听地址保留通配值时会自动绑定到连接 IP，避免自动防火墙规则误伤其它 ICMP 流量。
+            IPv4 使用 ICMP Echo，IPv6 使用 ICMPv6 Echo。请确认双方系统和中间网络允许对应报文。监听地址保留 0.0.0.0 或 :: 时，主控将服务端绑定到连接 IP，避免自动规则影响其他 ICMP 流量。
           </div>
         )}
         <div className="formNotice wideField">
           {serverSide === "peer"
-            ? "本端入口会指向本端 udp2raw 客户端；对端服务端解包后转发到对端 WireGuard。OpenWrt 作为服务端时，入口防火墙区域仍需手动放行服务端监听端口。"
-            : "对端入口会指向对端 udp2raw 客户端；本端服务端解包后转发到本端 WireGuard。OpenWrt 作为服务端时，入口防火墙区域仍需手动放行服务端监听端口。"}
+            ? "本端 WireGuard 将报文发给本机 udp2raw 客户端，对端解包后转发给对端 WireGuard。"
+            : "对端 WireGuard 将报文发给对端 udp2raw 客户端，本端解包后转发给本机 WireGuard。"}
+          {rawMode === "icmp"
+            ? "OpenWrt 作为服务端时，请确认入口防火墙区域允许对应的 Echo 请求。"
+            : `OpenWrt 作为服务端时，需在入口防火墙区域放行服务端的 ${rawMode === "udp" ? "UDP" : "TCP"} 监听端口。`}
         </div>
         <div className="formNotice wideField">
           数据流：WireGuard → 本地 udp2raw 客户端 → 中间网络 → udp2raw 服务端 → 服务端 WireGuard。

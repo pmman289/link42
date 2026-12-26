@@ -1,10 +1,8 @@
 import { useMemo, useState, type KeyboardEvent } from "react";
 import CodeMirror from "@uiw/react-codemirror";
-import { indentWithTab } from "@codemirror/commands";
-import { StreamLanguage } from "@codemirror/language";
-import { nginx } from "@codemirror/legacy-modes/mode/nginx";
-import { EditorView, keymap } from "@codemirror/view";
+import { EditorView } from "@codemirror/view";
 import { FileCode2 } from "lucide-react";
+import { birdLanguage } from "./birdLanguage";
 
 type EditorProps = {
   resource: string;
@@ -14,6 +12,17 @@ type EditorProps = {
   onChange: (content: string) => void;
   onSave: () => void;
 };
+
+function editorTheme(dark: boolean) {
+  return EditorView.theme({
+    "&": { color: "var(--text)", backgroundColor: "var(--surface-solid)" },
+    ".cm-content": { caretColor: "var(--text-strong)" },
+    ".cm-cursor, .cm-dropCursor": { borderLeftColor: "var(--text-strong)" },
+    "&.cm-focused": { outline: "2px solid var(--accent)", outlineOffset: "-2px" },
+  }, { dark });
+}
+
+const themes = { light: editorTheme(false), dark: editorTheme(true) };
 
 export default function BirdCodeEditor({ resource, content, editable, theme, onChange, onSave }: EditorProps) {
   const [birdEditorSyntax, setBirdEditorSyntax] = useState<"bird" | "plain">("bird");
@@ -25,10 +34,7 @@ export default function BirdCodeEditor({ resource, content, editable, theme, onC
     () => [
       EditorView.contentAttributes.of({ "aria-label": "配置内容" }),
       ...(birdEditorLineWrapping ? [EditorView.lineWrapping] : []),
-      ...(birdEditorSyntax === "bird" ? [StreamLanguage.define(nginx)] : []),
-      keymap.of([
-        indentWithTab,
-      ]),
+      ...(birdEditorSyntax === "bird" ? [birdLanguage] : []),
     ],
     [birdEditorSyntax, birdEditorLineWrapping],
   );
@@ -37,7 +43,7 @@ export default function BirdCodeEditor({ resource, content, editable, theme, onC
     if (event.key.toLowerCase() !== "s" || (!event.ctrlKey && !event.metaKey) || event.altKey) return;
     event.preventDefault();
     event.stopPropagation();
-    if (!event.repeat && editable) onSave();
+    if (!event.repeat && !event.nativeEvent.isComposing && editable) onSave();
   }
 
   return (
@@ -85,8 +91,10 @@ export default function BirdCodeEditor({ resource, content, editable, theme, onC
             searchKeymap: true,
           }}
           extensions={birdEditorExtensions}
-          theme={theme}
+          theme={themes[theme]}
+          indentWithTab
           editable={editable}
+          readOnly={!editable}
           onChange={onChange}
         />
       </div>
