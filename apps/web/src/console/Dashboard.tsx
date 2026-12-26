@@ -57,6 +57,7 @@ function Workspace({ account, theme, toggleTheme, notifications, navigation, dia
   const layout = useTopologyEditor();
   const notify = useNotify();
   const { run, busy } = useOperations<"refresh">();
+  const [collapsed, setCollapsed] = useState(false);
   const [fullscreen, expand] = useState(false);
   const [refreshKey, bumpRefreshKey] = useState(0);
   const selected = nodes.find((item) => item.id === nodeId);
@@ -157,14 +158,16 @@ function Workspace({ account, theme, toggleTheme, notifications, navigation, dia
         onAdd={add} onSelectNode={selectNode} configure={configure} monitor={monitor}
         onNodes={() => {
           if (window.matchMedia("(max-width: 850px)").matches) navigate("nodes");
+          else setCollapsed(false);
           requestAnimationFrame(() => document.querySelector<HTMLInputElement>(".nodeDirectory input")?.focus());
         }} />
     );
   }
 
   return (
-    <div className="app">
+    <div className="app" data-collapsed={collapsed}>
       <ConsoleHeader branding={account.branding} user={account.username} view={view} onNavigate={navigate}
+        collapsed={collapsed} toggleDirectory={() => setCollapsed(!collapsed)}
         nodeName={selected?.name} theme={theme} toggleTheme={toggleTheme}
         onSettings={() => open({ kind: "settings" })} onRefresh={reload} onLogout={account.logout}
         refreshing={busy} lastSync={lastSync} syncFailed={syncFailed} />

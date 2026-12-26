@@ -1,5 +1,6 @@
 import { useLayoutEffect, useState } from "react";
 import { SiteLogo, ToastStack } from "../ConsoleHeader";
+import { MotionProvider } from "../Motion";
 import LoginScreen from "../LoginScreen";
 import { useModalFocus } from "../useModalFocus";
 import Dashboard from "./Dashboard";
@@ -46,7 +47,7 @@ export default function App() {
   const notices = useNotices();
   return (
     <NoticeContext.Provider value={notices.notify}>
-      <SessionGate notices={notices} />
+      <MotionProvider><SessionGate notices={notices} /></MotionProvider>
     </NoticeContext.Provider>
   );
 }

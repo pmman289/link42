@@ -1,6 +1,16 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 40" fill="none">
-  <rect width="40" height="40" rx="10" fill="#0C695C"/>
-  <path d="M8 10v16a5 5 0 0 0 5 5h5l5-5H13V10z" fill="#D5FAAB"/>
-  <path d="M32 30V14a5 5 0 0 0-5-5h-5l-5 5h10v16z" fill="#fff"/>
-  <path d="m13 25 12-12m-10 15 12-12" stroke="#fff" stroke-width="3"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 44 44" fill="none">
+  <defs>
+    <linearGradient id="a" x1="38" y1="2" x2="14" y2="28" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#23beff"/><stop offset=".52" stop-color="#437dff"/><stop offset="1" stop-color="#3133df"/>
+    </linearGradient>
+    <linearGradient id="b" x1="5" y1="41" x2="29" y2="13" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#913bff"/><stop offset=".56" stop-color="#6543ff"/><stop offset="1" stop-color="#437dff"/>
+    </linearGradient>
+  </defs>
+  <g stroke-width="7" stroke-linecap="round">
+    <path d="m13 16 8.5-8.5a10.6 10.6 0 0 1 15 15L31 28" stroke="url(#a)"/>
+    <path d="m31 28-8.5 8.5a10.6 10.6 0 0 1-15-15L13 16" stroke="url(#b)"/>
+    <path d="m16 28 12-12" stroke="url(#a)"/>
+  </g>
+  <path d="m9.3 19.7 7.4-7.4M27.3 31.7l7.4-7.4" stroke="#fff" stroke-width="2.4"/>
 </svg>

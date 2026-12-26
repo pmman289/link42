@@ -1,13 +1,14 @@
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import {
-  Activity, ArrowLeftRight, ArrowRight, ChevronRight, ChartNoAxesColumn, Expand, Info,
-  Link2, Plus, RotateCcw, Search, Server, Settings2, TriangleAlert, Unplug, Waypoints, X,
+  Activity, ArrowLeftRight, ArrowRight, ChevronRight, Expand, Info,
+  Link2, Plus, RotateCcw, Search, Settings2, Unplug, Waypoints, X,
 } from "lucide-react";
 import {
-  displayNumber, filterLinks, isNodeSelectable, linkEndpoints, linkQuality, needsAttention,
+  filterLinks, isNodeSelectable, linkEndpoints, linkQuality, needsAttention,
   nodeMap, type Direction, type LinkFilter,
 } from "./networkOverview";
 import { formatLatency, formatLoss, liveReading, probeReading, summarizeMonitors } from "./topologyState";
+import { NetworkStats } from "./NetworkStats";
 import { formatDateTime } from "./dateTime";
 import type { NodeItem, TopologyEdge, TopologyNode, TopologyResponse } from "./types";
 
@@ -34,37 +35,6 @@ export function ProtocolTag({ protocol }: { protocol: string }) {
   return <span className={`protocolTag ${protocol === "gre" ? "gre" : ""}`}>
     {protocol === "wireguard" ? "WireGuard" : protocol === "gre" ? "GRE" : protocol}
   </span>;
-}
-
-function NetworkStats({ nodes, edges, showAlerts }: {
-  nodes: NodeItem[];
-  edges: TopologyEdge[];
-  showAlerts?: () => void;
-}) {
-  const online = nodes.filter(isNodeSelectable).length;
-  const { latency, loss } = summarizeMonitors(edges.flatMap((edge) => [edge.local_monitor, edge.peer_monitor]));
-  const alerts = edges.filter(needsAttention).length;
-  const attention = <><TriangleAlert aria-hidden="true" size={12} />{alerts}<span>条需关注</span></>;
-  return (
-    <section className="networkStats" aria-label="全网统计">
-      <div>
-        <dl><dt><Server size={15} />在线节点</dt><dd>{online}<small className="statTotal">/ {nodes.length}</small></dd></dl>
-      </div>
-      <div>
-        <dl><dt><Link2 size={15} />受管链路</dt><dd>{edges.length}
-          {alerts > 0 && (showAlerts
-            ? <button type="button" className="statAlert" aria-label={`查看 ${alerts} 条需关注的链路`} onClick={showAlerts}>{attention}</button>
-            : <small className="statAlert" title={`${alerts} 条链路需关注`}>{attention}</small>)}
-        </dd></dl>
-      </div>
-      <div title="按启用方向最近一次探测的延迟取平均，跳过未返回延迟的方向">
-        <dl><dt><Activity size={15} />平均延迟</dt><dd>{displayNumber(latency)}{latency !== null && <small>ms</small>}</dd></dl>
-      </div>
-      <div title="按各启用方向的样本数计算全网丢包比例">
-        <dl><dt><ChartNoAxesColumn size={15} />平均丢包率</dt><dd>{loss === null ? "—" : <>{formatLoss(loss).slice(0, -1)}<small>%</small></>}</dd></dl>
-      </div>
-    </section>
-  );
 }
 
 export function TopologyLegend() {

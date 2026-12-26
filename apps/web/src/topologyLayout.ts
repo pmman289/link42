@@ -11,8 +11,28 @@ export const COMPACT_HEIGHT = 50;
 type Node = Pick<TopologyNode, "id" | "topology_x" | "topology_y">;
 type Edge = Pick<TopologyEdge, "local_node_id" | "peer_node_id">;
 
+// 多条链路汇聚在一个节点时，让外围节点沿四边排布，避免中心被推到角落、同排连线重叠。
+function hubPositions(count: number, portrait: boolean): Point[] {
+  const leaves = count - 1;
+  const horizontal = portrait ? 2 : Math.round(leaves * .55);
+  const vertical = leaves - horizontal;
+  const columns = Math.ceil(horizontal / 2);
+  const rows = Math.ceil(vertical / 2);
+  const halfWidth = portrait ? 193 : Math.max(340, columns * 117);
+  const halfHeight = (rows + 1) * (portrait ? 33 : 55);
+  const points: Point[] = [[0, 0]];
+  for (const sign of [-1, 1]) {
+    const across = sign < 0 ? columns : horizontal - columns;
+    const down = sign < 0 ? rows : vertical - rows;
+    for (let i = 0; i < across; i++) points.push([halfWidth * ((2 * i + 1) / across - 1), sign * halfHeight]);
+    for (let i = 0; i < down; i++) points.push([sign * halfWidth, halfHeight * (2 * (i + 1) / (down + 1) - 1)]);
+  }
+  return points;
+}
+
 function automaticPositions(count: number, hub: boolean, portrait: boolean): Point[] {
   if (count < 2) return [[0, 0]];
+  if (hub && count >= 8) return hubPositions(count, portrait);
   if (portrait) {
     if (count === 2) return [[0, -100], [0, 100]];
     if (count === 3) return [[0, -100], [-101, 80], [101, 80]];
@@ -20,7 +40,8 @@ function automaticPositions(count: number, hub: boolean, portrait: boolean): Poi
       // 两列叶子留出中间通道。顶端和底端的链路从两侧卡片之间穿过。
       const pair = (y: number): Point[] => [[-122, y], [122, y]];
       if (count === 4) return [[0, 0], [0, -120], ...pair(120)];
-      const leaves: Point[] = [...pair(-98), ...pair(98)];
+      const spacing = count === 5 ? 143 : 100;
+      const leaves: Point[] = [...pair(-spacing), ...pair(spacing)];
       if (count >= 6) leaves.push([0, -190]);
       if (count === 7) leaves.push([0, 190]);
       return [[0, 0], ...leaves];
@@ -69,7 +90,7 @@ export function layoutTopology(nodes: Node[], edges: Edge[], portrait = false): 
   }
   const degree = (node: Node) => adjacent.get(node.id)!.size;
   const ordered = [...nodes].sort((a, b) => degree(b) - degree(a) || a.id - b.id);
-  const hub = Boolean(ordered.length && degree(ordered[0]) >= 3);
+  const hub = Boolean(ordered.length && degree(ordered[0]) >= Math.max(3, (ordered.length - 1) / 2));
   const slots = automaticPositions(nodes.length, hub, portrait).map(([x, y]) => ({ x: 420 + x, y: 260 + y }));
   const result: Record<number, Position> = {};
   const reserved: Position[] = [];

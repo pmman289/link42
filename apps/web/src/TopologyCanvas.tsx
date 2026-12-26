@@ -1,11 +1,14 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
-import { Eye, EyeOff, Minus, Plus, Scan } from "lucide-react";
+import { Eye, EyeOff, Hand, Minus, Plus, Scan } from "lucide-react";
+import { MotionButton } from "./Motion";
+import { NetworkEdge, type NetworkEdgeData } from "./NetworkEdge";
+import { WorldGrid } from "./artwork/WorldGrid";
 import { layoutLabels } from "./topologyLabels";
 import { NodeIcon } from "./NodeDirectory";
 import { COMPACT_HEIGHT, COMPACT_WIDTH, layoutTopology, NODE_HEIGHT, NODE_WIDTH } from "./topologyLayout";
 import {
-  Background, EdgeLabelRenderer, getNodesBounds, getViewportForBounds, Handle, Position, ReactFlow, useReactFlow, useStore,
-  type Edge as FlowEdge, type EdgeMouseHandler, type EdgeProps, type EdgeTypes,
+  getNodesBounds, getViewportForBounds, Handle, Position, ReactFlow, useReactFlow, useStore,
+  type Edge as FlowEdge, type EdgeMouseHandler, type EdgeTypes,
   type Node as FlowNode, type NodeProps, type OnNodeDrag,
 } from "@xyflow/react";
 import { groupTopologyEdges, topologyEdgeSummary, topologyEdgeTone } from "./topologyState";
@@ -42,7 +45,7 @@ const fitOptions = { minZoom: .12, maxZoom: 1.08, padding: { top: "24px", bottom
 
 // 仅用户主动调整视口时插值，初始适配和画布尺寸变化直接就位。
 function cameraOptions() {
-  return { duration: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? 0 : 220 };
+  return { duration: document.documentElement.dataset.motion === "on" ? 360 : 0 };
 }
 
 function MapTools({ nodes, layoutKey, labels, toggle }: {
@@ -81,77 +84,19 @@ function MapTools({ nodes, layoutKey, labels, toggle }: {
       <button type="button" aria-pressed={labels} aria-label="显示链路指标" title={labels ? "隐藏链路指标" : "显示链路指标"} onClick={toggle}>
         {labels ? <Eye size={16} /> : <EyeOff size={16} />}
       </button>
+      <MotionButton />
     </div>
   );
 }
 
-// 渲染拓扑图使用的中心直线边，断开态用小 x 点阵叠在线上标识。
-function TopologyStraightEdge({
-  id,
-  sourceX,
-  sourceY,
-  targetX,
-  targetY,
-  label,
-  data,
-  markerEnd,
-  style,
-}: EdgeProps) {
-  const edgePath = `M ${sourceX},${sourceY} L ${targetX},${targetY}`;
-  const edgeData = data as { tone?: string; disconnected?: boolean; ratio?: number; caption?: string } | undefined;
-  const ratio = edgeData?.ratio ?? .5;
-  const labelX = sourceX + (targetX - sourceX) * ratio;
-  const labelY = sourceY + (targetY - sourceY) * ratio;
-  const tone = String(edgeData?.tone || "unknown");
-  const classNames = `topologyEdge ${tone}`;
-  const disconnected = Boolean(edgeData?.disconnected);
-  const edgeLength = Math.hypot(targetX - sourceX, targetY - sourceY);
-  const breakMarkCount = disconnected && edgeLength > 0
-    ? Math.min(160, Math.max(1, Math.floor(edgeLength / 11) - 1))
-    : 0;
-  const breakMarkOffset = breakMarkCount > 1 ? (edgeLength - (breakMarkCount - 1) * 11) / 2 : edgeLength / 2;
-  const breakMarks = Array.from({ length: breakMarkCount }, (_, index) => {
-    const distance = breakMarkOffset + index * 11;
-    const ratio = distance / edgeLength;
-    return {
-      x: sourceX + (targetX - sourceX) * ratio,
-      y: sourceY + (targetY - sourceY) * ratio,
-    };
-  });
-  return (
-    <>
-      <g className={classNames}>
-        <title>{edgeData?.caption}</title>
-        <path className="react-flow__edge-path topologyEdgePath" d={edgePath} markerEnd={markerEnd} style={style} />
-        <path className="react-flow__edge-interaction topologyEdgeInteraction" d={edgePath} />
-        {breakMarks.map((mark, index) => (
-          <g key={index} className="topologyEdgeBreakMark" transform={`translate(${mark.x} ${mark.y})`}>
-            <line x1="-2.6" y1="-2.6" x2="2.6" y2="2.6" />
-            <line x1="-2.6" y1="2.6" x2="2.6" y2="-2.6" />
-          </g>
-        ))}
-      </g>
-      {label ? (
-        <EdgeLabelRenderer>
-          <div
-            className={`topologyEdgeLabel nodrag nopan ${classNames}`}
-            data-link-id={id}
-            title={edgeData?.caption}
-            style={{
-              transform: `translate(-50%, -50%) translate(${labelX}px, ${labelY}px)`,
-            }}
-          >
-            {label}
-          </div>
-        </EdgeLabelRenderer>
-      ) : null}
-    </>
-  );
-}
+const topologyEdgeTypes = { network: NetworkEdge } satisfies EdgeTypes;
 
-const topologyEdgeTypes = {
-  topologyStraight: TopologyStraightEdge,
-} satisfies EdgeTypes;
+// 画布的连线在 SVG 里，指标在 React Flow 的独立浮层里。两者共享焦点和悬停样式。
+function featureId(target: EventTarget | null) {
+  if (!(target instanceof Element)) return null;
+  const item = target.closest("[data-link-id], .react-flow__node, .react-flow__edge");
+  return item?.getAttribute("data-link-id") ?? item?.getAttribute("data-id") ?? null;
+}
 
 
 type CanvasProps = {
@@ -173,13 +118,20 @@ export default function TopologyCanvas({
   const [labels, setLabels] = useState(true);
   const root = useRef<HTMLDivElement>(null);
   const [portrait, setPortrait] = useState(() => window.innerWidth < 630);
-  const topologyGridColor = theme === "dark" ? "#3e4d6d" : "#cfd6e8";
+  const [hovered, setHovered] = useState<string | null>(null);
+  const [focused, setFocused] = useState<string | null>(null);
+  const highlight = hovered ?? focused;
+  const radial = topology.nodes.length > 7;
 
   useEffect(() => {
     if (!root.current) return;
     const observer = new ResizeObserver(([entry]) => setPortrait(entry.contentRect.width < 630));
     observer.observe(root.current);
-    return () => observer.disconnect();
+    const visibility = new IntersectionObserver(([entry]) => {
+      entry.target.toggleAttribute("data-offscreen", !entry.isIntersecting);
+    });
+    visibility.observe(root.current);
+    return () => { observer.disconnect(); visibility.disconnect(); };
   }, []);
 
   const positions = useMemo(() => layoutTopology(topology.nodes, topology.edges, portrait),
@@ -206,8 +158,8 @@ export default function TopologyCanvas({
     const caption = topologyEdgeSummary(edge).replace("-- / --", tone === "inactive" ? "已停用" : "暂无数据");
     return { ...edge, tone, caption };
   }), [topologyDisplayEdges]);
-  const topologyFlowEdges = useMemo<FlowEdge[]>(() => {
-    const placements = labels ? layoutLabels(topologyFlowNodes, edgeDetails, compact) : undefined;
+  const topologyFlowEdges = useMemo<FlowEdge<NetworkEdgeData>[]>(() => {
+    const placements = labels ? layoutLabels(topologyFlowNodes, edgeDetails, compact, radial) : undefined;
     return edgeDetails.map((edge) => {
       const { tone, caption } = edge;
       const placement = placements?.get(edge.id);
@@ -217,16 +169,37 @@ export default function TopologyCanvas({
         target: String(edge.peer_node_id),
         sourceHandle: "center",
         targetHandle: "center",
-        type: "topologyStraight",
+        type: "network",
         label: placement?.text,
         animated: false,
         className: `topologyEdge ${tone}`,
         ariaLabel: `${nodeNames.get(edge.local_node_id) || edge.local_node_id} 与 ${nodeNames.get(edge.peer_node_id) || edge.peer_node_id} 的连接，${caption}。按 Enter 或空格键打开连接详情。`,
         ariaRole: "button",
-        data: { ...edge, ratio: placement?.ratio, disconnected: tone === "critical" },
+        data: { ...edge, ratio: placement?.ratio, compact, radial, animate: edgeDetails.length <= 48 },
       };
     });
-  }, [topologyFlowNodes, compact, edgeDetails, nodeNames, labels]);
+  }, [topologyFlowNodes, compact, radial, edgeDetails, nodeNames, labels]);
+
+  const { nodes, edges, hint } = useMemo(() => {
+    const original = { nodes: topologyFlowNodes, edges: topologyFlowEdges, hint: "" };
+    if (!highlight) return original;
+    const adjacent = new Set([highlight]);
+    let feature = "";
+    const edges = topologyFlowEdges.map((edge) => {
+      if (!edge.data || ![edge.id, edge.source, edge.target].includes(highlight)) return edge;
+      adjacent.add(edge.source).add(edge.target);
+      if (edge.id === highlight) {
+        feature = `${nodeNames.get(+edge.source)} ↔ ${nodeNames.get(+edge.target)} · ${edge.data.caption}`;
+      }
+      return { ...edge, data: { ...edge.data, related: true } };
+    });
+    const name = nodeNames.get(Number(highlight));
+    if (!name && !feature) return original;
+    const hint = feature || `${name} · ${adjacent.size - 1} 个相邻节点`;
+    const nodes = topologyFlowNodes.map((node) => adjacent.has(node.id)
+      ? { ...node, className: node.className + " related" } : node);
+    return { nodes, edges, hint };
+  }, [highlight, topologyFlowNodes, topologyFlowEdges, nodeNames]);
   const layoutKey = useMemo(() => [
     resetVersion, portrait,
     topology.nodes.map((node) => node.id).sort().join(","),
@@ -263,6 +236,12 @@ export default function TopologyCanvas({
     <div
       ref={root}
       data-dense={topology.nodes.length > 4}
+      data-many={topology.nodes.length > 12}
+      data-highlight={Boolean(hint)}
+      onPointerOver={(event) => { if (event.pointerType !== "touch") setHovered(featureId(event.target)); }}
+      onPointerLeave={() => setHovered(null)}
+      onFocusCapture={(event) => setFocused(event.target.matches(":focus-visible") ? featureId(event.target) : null)}
+      onBlurCapture={() => setFocused(null)}
       data-compact={compact}
       onClick={(event) => {
         if (!(event.target instanceof Element)) return;
@@ -274,9 +253,11 @@ export default function TopologyCanvas({
       className={extraClassName ? `topologyCanvas ${extraClassName}` : "topologyCanvas"}
       onKeyDownCapture={handleTopologyKeyDownCapture}
     >
+      <WorldGrid />
       <ReactFlow
-        nodes={topologyFlowNodes}
-        edges={topologyFlowEdges}
+        colorMode={theme}
+        nodes={nodes}
+        edges={edges}
         edgeTypes={topologyEdgeTypes}
         nodeTypes={nodeTypes}
         minZoom={0.12}
@@ -296,10 +277,9 @@ export default function TopologyCanvas({
         onNodeDragStop={handleTopologyNodeDragStop}
         onEdgeClick={handleTopologyEdgeClick}
       >
-        <Background color={topologyGridColor} gap={19} size={1} />
         <MapTools nodes={topologyFlowNodes} layoutKey={layoutKey}
           labels={labels} toggle={() => setLabels((value) => !value)} />
-        <span className="mapHelp">拖动节点自动保存位置</span>
+        <span className="mapHelp">{hint || <><Hand size={14} />拖动节点自动保存位置</>}</span>
       </ReactFlow>
     </div>
   );

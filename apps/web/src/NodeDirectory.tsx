@@ -66,7 +66,7 @@ export function NodeDirectory({ nodes, activeId, ready, syncIssue, onSelect, onE
   }
 
   return (
-    <nav className="nodeDirectory" ref={directory} aria-label="节点列表">
+    <nav id="node-directory" className="nodeDirectory" ref={directory} aria-label="节点列表">
       <header className="directoryTools">
         <div className="directoryTitle">
           <h2>节点列表</h2>

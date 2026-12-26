@@ -31,6 +31,17 @@ describe("拓扑自动布局", () => {
     }
   }
 
+  it("高连接度的节点在密集星形网络中保持居中，各边可单独辨认", () => {
+    const items = nodes(19);
+    const links = items.slice(1).map((node) => edge(node.id, 1));
+    for (const portrait of [false, true]) {
+      const { 1: hub, ...leaves } = layoutTopology(items, links, portrait);
+      const angles = Object.values(leaves).map(({ x, y }) => Math.atan2(y - hub.y, x - hub.x));
+      expect(new Set(angles).size).toBe(18);
+      expect(hub).toEqual({ x: 420, y: 260 });
+    }
+  });
+
   it("保留已存坐标，包括原点和负数", () => {
     const items = [...nodes(4), { id: 8, topology_x: 0, topology_y: -52 }];
     expect(layoutTopology(items, [], true)[8]).toEqual({ x: 0, y: -52 });

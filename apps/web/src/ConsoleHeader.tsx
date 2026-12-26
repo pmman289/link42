@@ -1,10 +1,11 @@
 import { useEffect, useRef, useState } from "react";
 import {
-  Activity, CheckCircle2, ChevronDown, CircleAlert, Info, ListChecks, Network,
+  Activity, CheckCircle2, ChevronDown, CircleAlert, Info, ListChecks, LayoutDashboard, PanelLeftClose, PanelLeftOpen,
   LogOut, Moon, RefreshCw, Server, Settings, Sun, X,
 } from "lucide-react";
 import type { NetworkView } from "./networkOverview";
 import type { Toast } from "./types";
+import { MotionButton } from "./Motion";
 import linkMark from "./link42.svg";
 
 export type Branding = { title: string; logo: string };
@@ -56,6 +57,8 @@ type HeaderProps = ThemeControl & {
   user: string;
   view: NetworkView;
   nodeName?: string;
+  collapsed: boolean;
+  toggleDirectory: () => void;
   onNavigate: (view: NetworkView) => void;
   onSettings: () => void;
   onRefresh: () => void;
@@ -66,14 +69,14 @@ type HeaderProps = ThemeControl & {
 };
 
 const views = [
-  { key: "overview", title: "网络概览", icon: Network },
+  { key: "overview", title: "网络概览", icon: LayoutDashboard },
   { key: "nodes", title: "节点列表", icon: Server },
   { key: "links", title: "链路监测", icon: Activity },
   { key: "tasks", title: "任务中心", icon: ListChecks },
 ] as const;
 
 export function ConsoleHeader({
-  branding, user, view, nodeName, onNavigate, onSettings, onRefresh, onLogout,
+  branding, user, view, nodeName, collapsed, toggleDirectory, onNavigate, onSettings, onRefresh, onLogout,
   refreshing, lastSync, syncFailed, theme, toggleTheme,
 }: HeaderProps) {
   const [open, setOpen] = useState(false);
@@ -100,17 +103,22 @@ export function ConsoleHeader({
         <button type="button" className="brandButton" onClick={() => onNavigate("overview")} aria-label={branding.title + " 网络概览"}>
           <Brand branding={branding} />
         </button>
+        <button type="button" className="toolButton directoryToggle" aria-controls="node-directory"
+          aria-expanded={!collapsed} title={collapsed ? "展开节点列表" : "收起节点列表"}
+          aria-label={collapsed ? "展开节点列表" : "收起节点列表"} onClick={toggleDirectory}>
+          {collapsed ? <PanelLeftOpen size={18} /> : <PanelLeftClose size={18} />}
+        </button>
       </div>
       <nav className="primaryNav" aria-label="主导航">
         {views.map(({ key, icon: Icon, title }) => (
           <button key={key} type="button" className={`navItem ${key === "nodes" ? "mobileNav" : ""}`}
             aria-current={view === key ? "page" : undefined} onClick={() => onNavigate(key)}>
-            <Icon size={17} />{title}
+            <Icon size={18} />{title}
           </button>
         ))}
       </nav>
       <div className="topBar">
-        <h1>{nodeName ? <><span>节点</span><i>/</i>{nodeName}</> : views.find((item) => item.key === view)?.title}</h1>
+        <h1 className="srOnly">{nodeName ? <><span>节点</span><i>/</i>{nodeName}</> : views.find((item) => item.key === view)?.title}</h1>
         <div className="headerTools">
         <span className={`syncTime${syncFailed ? " failed" : ""}`} title={syncTime ? "上次刷新成功于 " + syncTime : ""}>
           <i className="liveDot" />
@@ -138,6 +146,7 @@ export function ConsoleHeader({
           {open && (
             <div className="accountMenu">
               <strong>{user}</strong>
+              <MotionButton showLabel />
               <button type="button" onClick={() => { setOpen(false); trigger.current?.focus(); onSettings(); }}>
                 <Settings size={16} />系统设置
               </button>

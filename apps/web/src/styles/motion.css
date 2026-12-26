@@ -1,67 +1,112 @@
-:root { --ease-out: cubic-bezier(.2, .75, .25, 1); }
-
-.spinning { animation: spin .95s linear infinite; }
+.spinning { animation: spin .9s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
-@keyframes toastIn { from { opacity: 0; translate: 0 -8px; } }
+@keyframes toastIn { from { opacity: 0; translate: 0 -10px; } }
 @keyframes fadeIn { from { opacity: 0; } }
-@keyframes modalIn { from { opacity: 0; translate: 0 10px; scale: .99; } }
-@keyframes rise { from { opacity: 0; translate: 0 10px; } }
-@keyframes pop { from { opacity: 0; scale: .88; } }
-@keyframes signal {
-  from { stroke-dashoffset: 6; }
-  55%, to { stroke-dashoffset: -106; }
-}
+@keyframes modalIn { from { opacity: 0; translate: 0 16px; scale: .97; } }
+@keyframes rise { from { opacity: 0; translate: 0 13px; } }
+@keyframes pop { from { opacity: 0; scale: .87; } }
+@keyframes enterIcon { from { scale: .65; rotate: -40deg; opacity: .25; } }
+@keyframes readout { from { opacity: .3; translate: 0 .2em; } }
+@keyframes draw { from { stroke-dashoffset: 1; } to { stroke-dashoffset: 0; } }
+@keyframes reveal { from { clip-path: inset(0 100% 0 0); } to { clip-path: inset(0); } }
+@keyframes grow { from { scale: 1 0; } }
+@keyframes beacon { 0%, 20% { scale: .8; opacity: .6; } 85%, 100% { scale: 2.35; opacity: 0; } }
+@keyframes packet { from { stroke-dashoffset: var(--start); } to { stroke-dashoffset: calc(var(--start) - 100); } }
+@keyframes slideUp { from { translate: 0 45px; opacity: .45; } }
+
 /* 收起期间立刻禁止键盘进入，保持内容高度直到过渡结束。 */
-.groupItems { display: grid; grid-template-rows: 1fr; transition: grid-template-rows .22s var(--ease-out), opacity .16s; }
+.groupItems { display: grid; grid-template-rows: 1fr; transition: grid-template-rows .26s var(--ease-out), opacity .18s; }
 .groupItems > div { min-height: 0; overflow: clip; overflow-clip-margin: 4px; }
 .groupItems[inert] { grid-template-rows: 0fr; opacity: 0; }
 
 @media (prefers-reduced-motion: no-preference) {
-  .networkTerrain { animation: fadeIn .52s ease-out; }
-  .networkTerrain .flight { animation: signal 5.8s ease-in-out infinite; }
-  .networkTerrain g:nth-of-type(2) .flight { animation-delay: -3s; }
-  .loginPanel { animation: rise .38s var(--ease-out); }
-  .loginInput { transition: color .16s, border-color .16s, box-shadow .16s; }
-  .formError, .syncIssue { animation: toastIn .18s var(--ease-out); }
-
-  /* 只在挂载面板时入场。统计值、列表行和图表随轮询原位更新。 */
-  .workspaceInner > .dashboardCard, .networkStats > div, .backOverview {
-    animation: rise .3s var(--ease-out) backwards;
+  .loginPanel { animation: rise .48s var(--ease-out); }
+  .loginPanel form { animation: rise .48s .08s var(--ease-out) backwards; }
+  .loginInput { transition: color .18s, border-color .18s, box-shadow .18s; }
+  .formError, .syncIssue { animation: toastIn .21s var(--ease-out); }
+  .consoleHeader, .nodeDirectory, .worldGrid { animation: fadeIn .48s ease-out; }
+  .navItem[aria-current] svg, .themeButton svg, .directoryToggle svg, .motionButton svg {
+    animation: enterIcon .38s var(--ease-spring);
   }
-  .networkStats > div:nth-child(2), .workspaceInner > .nodeConnections { animation-delay: 35ms; }
-  .networkStats > div:nth-child(3), .workspaceInner > .nodeUtilities { animation-delay: 70ms; }
-  .networkStats > div:nth-child(4), .workspaceInner > .linkPreview { animation-delay: 105ms; }
-  .accountMenu { transform-origin: top right; animation: pop .18s var(--ease-out); }
-  .accountButton .lucide, .monitorSettingsToggle .lucide-chevron-down { transition: transform .2s var(--ease-out); }
+  .accountMenu { transform-origin: top right; animation: pop .21s var(--ease-out); }
+  .accountButton .lucide, .monitorSettingsToggle .lucide-chevron-down, .loginHelp summary svg {
+    transition: transform .25s var(--ease-out);
+  }
   .accountButton[aria-expanded=true] .lucide { transform: rotate(180deg); }
-  .dialogSwitcher ~ :where(form, div):not([hidden]), #monitor-form, .confirmAction, .monitorChart {
-    animation: fadeIn .2s ease-out;
+
+  /* 面板只在挂载时入场，轮询时仅发生变化的数值重新显现。 */
+  .workspaceInner > .dashboardCard, .networkStats > div, .backOverview, .taskCenter {
+    animation: rise .42s var(--ease-out) backwards;
   }
-  .topologyEdgePath { transition: stroke-width .15s, stroke .2s; }
-  .topologyEdgeLabel { animation: fadeIn .18s ease-out; }
-  .themeButton svg { animation: pop .24s var(--ease-out); }
-  :is(.toolButton, .iconButton, .loginSubmit, .addNode, .actionRow button, button[type=submit]):enabled:active { scale: .96; }
+  .networkStats > div:nth-child(2) { animation-delay: 45ms; }
+  .networkStats > div:nth-child(3), .workspaceInner > .nodeConnections { animation-delay: 90ms; }
+  .networkStats > div:nth-child(4), .workspaceInner > .nodeUtilities { animation-delay: 135ms; }
+  .workspaceInner > .topologyPanel, .workspaceInner > .monitoringList { animation-delay: 80ms; }
+  .workspaceInner > .linkPreview { animation-delay: .17s; }
+  .networkStats dd > span { animation: readout .38s var(--ease-out); }
+  .metricRing { animation: pop .5s .12s var(--ease-spring) backwards; }
+  .metricRing circle { transition: stroke-dasharray .48s var(--ease-out); }
+  .metricLine { stroke-dasharray: 1; animation: draw .85s .15s var(--ease-out) both; }
+  .metricGraph rect { transform-origin: center bottom; transform-box: fill-box; animation: grow .56s .17s var(--ease-out) backwards; }
+  .metricGraph rect:nth-child(even) { animation-delay: .25s; }
+  .topologyNode { animation: pop .44s .09s var(--ease-out) backwards; }
+  .topologyEdgePath { transition: stroke-width .2s, stroke .23s; }
+  .topologyEdgeLabel { animation: fadeIn .32s .15s ease-out backwards; }
+  .edgeSignal { display: block; }
+  .edgeSignal path {
+    animation: packet linear infinite;
+    animation-duration: inherit;
+    animation-delay: inherit;
+    stroke: var(--edge);
+  }
+  .signalTail { --start: 9; stroke-dasharray: 9 91; stroke-width: 4; opacity: .38; }
+  .signalHead { --start: .35; stroke-dasharray: .35 99.65; stroke-width: 6; }
+  .topologyNode .online i::after, .syncTime:not(.failed) .liveDot::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    background: inherit;
+    animation: beacon 2.8s var(--ease-out) infinite;
+  }
+  .syncTime .liveDot { position: relative; }
+  .topologyCanvas[data-many=true] .online i::after { display: none; }
+  :is([data-offscreen], [inert]) .edgeSignal path,
+  :is([data-offscreen], [inert]) :is(.online i, .liveDot)::after {
+    animation-play-state: paused;
+  }
+
+  .dialogSwitcher ~ :where(form, div):not([hidden]), #monitor-form, .confirmAction, details[open] > :not(summary) {
+    animation: rise .24s var(--ease-out);
+  }
+  .monitorChart svg { animation: reveal .55s var(--ease-out); }
+  :is(.navItem, .toolButton, .iconButton, .loginSubmit, .addNode, .actionRow button, .mapTools button, button[type=submit]):enabled:active { scale: .95; }
 }
 
 @media (prefers-reduced-motion: no-preference) and (hover: hover) {
   .settingsButton svg, .nodeHeader .nodeIcon, .lucide-arrow-right, .lucide-chevron-right, .backOverview svg {
-    transition: transform .2s var(--ease-out);
+    transition: transform .27s var(--ease-spring);
   }
-  .settingsButton:hover svg { transform: rotate(35deg); }
+  .settingsButton:hover svg { transform: rotate(40deg); }
   .nodeHeader:enabled:hover .nodeIcon { transform: scale(1.08); }
   button:enabled:hover > :is(.lucide-arrow-right, .lucide-chevron-right) { transform: translateX(3px); }
   .backOverview:hover svg { transform: translateX(-3px); }
 }
-
-@media (max-width: 850px) and (prefers-reduced-motion: no-preference) {
-  .nodeDirectory { animation: rise .22s var(--ease-out); }
+@media (max-width: 660px) and (prefers-reduced-motion: no-preference) {
+  .modalPanel:not(.topologyFullscreenModal) { animation: slideUp .26s var(--ease-out); }
 }
-
 @media (prefers-reduced-motion: reduce) {
-
   *, *::before, *::after {
     animation: none !important;
     transition: none !important;
     scroll-behavior: auto !important;
   }
 }
+[data-motion=off] *, [data-motion=off] *::before, [data-motion=off] *::after {
+  animation: none !important;
+  transition: none !important;
+  scroll-behavior: auto !important;
+}
+[data-motion=off] .edgeSignal,
+[data-motion=off] .topologyNode .online i::after,
+[data-motion=off] .syncTime .liveDot::after { display: none; }
