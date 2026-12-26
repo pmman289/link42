@@ -16,3 +16,7 @@
 14. 端口占用报告仅解析节点已有的本机监听信息，不对外发包探测。数据源缺失或超限时，控制台保留可用记录，同时明确提示结果不完整。OpenWrt 与 wg-quick 复用配置解析逻辑。
 15. [udp2raw 参数与日志](https://github.com/wangyu-/udp2raw/blob/master/misc.cpp)与[日志级别](https://github.com/wangyu-/udp2raw/blob/master/log.h)决定了密码的字节上限和新服务参数。实例文件整份写前检查，避免一条更新阻断同一文件中其他实例的读取。进程参数对有权限的本机用户仍可见。
 16. [OpenWrt ifup](https://raw.githubusercontent.com/openwrt/openwrt/main/package/network/config/netifd/files/sbin/ifup) 会触发网络重载。应用改动前读取受影响接口的 [ifstatus](https://raw.githubusercontent.com/openwrt/openwrt/main/package/network/config/netifd/files/sbin/ifstatus) 和 [netifd 状态](https://github.com/openwrt/netifd/blob/master/ubus.c)，拒绝未知或正在建立的状态。失败后先还原磁盘并排除残留的 UCI 更改，再重载、按依赖顺序恢复原运行状态并限时核对。大批命令仅限制报告明细，保留执行总数、截断标记与清理结果。
+
+## 控制面并发和授权
+- 按 [ASGI root_path](https://fastapi.tiangolo.com/advanced/behind-a-proxy/) 与应用实际匹配路径做鉴权、请求体大小限制、错误格式和指标分类，包含多级挂载。反代仍须显式受信，登录和改密先计算再加锁复检。短会话的续期窗口不超过空闲超时的三分之一。
+- [SQLite 写事务](https://sqlite.org/lang_transaction.html)限制同一时刻的写入方，跨请求不能只依赖读缓存或可能复用的数字编号。改变权限、部署和凭据时按节点身份与配置实例复核，生成响应时仍持有写事务。历史数据库补列后在应用端显式写入时间，使用真实索引及条件核对结构状态。
