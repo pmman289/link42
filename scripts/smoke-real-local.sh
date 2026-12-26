@@ -27,6 +27,9 @@ PORT_B="${LINK42_SMOKE_PORT_B:-51882}"
 ADDR_A="${LINK42_SMOKE_ADDR_A:-10.42.10.1/32}"
 ADDR_B="${LINK42_SMOKE_ADDR_B:-10.42.10.2/32}"
 INTERFACES_RESERVED=0
+PROBE_NS_CREATED=0
+PROBE_IFACE_MOVED=0
+PROBE_SIZE=1024
 
 validate_iface_name() {
   [[ "$1" =~ ^l42smoke[A-Za-z0-9_-]{0,7}$ ]] || fail "invalid smoke interface name"
@@ -58,9 +61,12 @@ except ValueError:
     raise SystemExit("invalid smoke address or port")
 if any(not addr.is_loopback or "%" in str(addr) for addr in loopback):
     raise SystemExit("smoke controller and endpoints must use loopback addresses")
-if any(not addr.ip.is_private or addr.ip.is_unspecified or addr.ip.is_multicast or
+if addresses[0].version != addresses[1].version:
+    raise SystemExit("the two tunnel addresses must use the same IP family")
+if any(not value.endswith(f"/{addr.max_prefixlen}") or not addr.ip.is_private or
+       addr.ip.is_unspecified or addr.ip.is_multicast or
        addr.ip.is_loopback or addr.ip.is_link_local or addr.ip.is_reserved or
-       addr.network.num_addresses != 1 or "%" in str(addr) for addr in addresses):
+       addr.network.num_addresses != 1 or "%" in str(addr) for addr, value in zip(addresses, sys.argv[4:6])):
     raise SystemExit("use individual private smoke addresses with /32 or /128 prefixes")
 if addresses[0] == addresses[1] or ports[0] == ports[1] or not all(1 <= port <= 65535 for port in ports):
     raise SystemExit("use separate tunnel addresses and valid, distinct UDP ports")
@@ -72,12 +78,24 @@ cleanup_interface() {
   lab_clean_wg "$1" "$WG_DIR"
 }
 
+restore_probe_namespace() {
+  if ((PROBE_IFACE_MOVED)); then
+    ip -n "l42-$RUN_ID" link set dev "$IFACE_B" netns "$$" || return 1
+    PROBE_IFACE_MOVED=0
+  fi
+  if ((PROBE_NS_CREATED)); then
+    ip netns del "l42-$RUN_ID" || return 1
+    PROBE_NS_CREATED=0
+  fi
+}
+
 cleanup() {
   local result="$?" failed=0
   lab_owned_run || fail "refusing to clean an unowned smoke run"
   stop_recorded_pid "$RUN_DIR/agent-a.pid" agent-a || failed=1
   stop_recorded_pid "$RUN_DIR/agent-b.pid" agent-b || failed=1
   stop_recorded_pid "$RUN_DIR/controller.pid" controller || failed=1
+  restore_probe_namespace || fail "could not restore smoke network namespace, preserving run directory"
   ((failed == 0)) || fail "smoke process cleanup incomplete, preserving run directory"
   if ((INTERFACES_RESERVED)); then
     cleanup_interface "$IFACE_A" || failed=1
@@ -91,15 +109,15 @@ cleanup() {
 wait_for_task_type() {
   local task_type="$1" expected_count="$2" count attempt
   for ((attempt=0; attempt<120; attempt++)); do
-    count="$("$PYTHON_BIN" - "$DB_PATH" "$task_type" <<'PY'
+    count="$("$PYTHON_BIN" - "$DB_PATH" "$task_type" "$NODE_A_ID" "$NODE_B_ID" <<'PY'
 from pathlib import Path
 import sqlite3
 import sys
 
 conn = sqlite3.connect(Path(sys.argv[1]).as_uri() + "?mode=ro", uri=True)
 print(conn.execute(
-    "select count(*) from agent_tasks where type = ? and status = 'succeeded'",
-    (sys.argv[2],),
+    "select count(distinct node_id) from agent_tasks where type = ? and status = 'succeeded' and node_id in (?, ?)",
+    sys.argv[2:],
 ).fetchone()[0])
 PY
 )"
@@ -128,11 +146,11 @@ print(json.dumps({
 }
 
 create_config_pair() {
-  local private_a public_a private_b public_b psk payload
+  local private_a private_b psk payload
   private_a="$(wg genkey)"
-  public_a="$(printf '%s' "$private_a" | wg pubkey)"
+  PUBLIC_A="$(printf '%s' "$private_a" | wg pubkey)"
   private_b="$(wg genkey)"
-  public_b="$(printf '%s' "$private_b" | wg pubkey)"
+  PUBLIC_B="$(printf '%s' "$private_b" | wg pubkey)"
   psk="$(wg genpsk)"
 
   payload="$(printf '%s' "$private_a" | config_json "$IFACE_A" "$ADDR_A" "$PORT_A")"
@@ -140,10 +158,80 @@ create_config_pair() {
   payload="$(printf '%s' "$private_b" | config_json "$IFACE_B" "$ADDR_B" "$PORT_B")"
   IFACE_B_ID="$(api POST "/api/nodes/$NODE_B_ID/wireguard/configs" "$payload" | json_get id)"
 
-  payload="$(printf '%s' "$psk" | peer_json node-b "$public_b" "$NODE_B_ENDPOINT" "$PORT_B" "$ADDR_B")"
+  payload="$(printf '%s' "$psk" | peer_json node-b "$PUBLIC_B" "$NODE_B_ENDPOINT" "$PORT_B" "$ADDR_B")"
   api PUT "/api/wireguard/configs/$IFACE_A_ID/peer" "$payload" >/dev/null
-  payload="$(printf '%s' "$psk" | peer_json node-a "$public_a" "$NODE_A_ENDPOINT" "$PORT_A" "$ADDR_A")"
+  payload="$(printf '%s' "$psk" | peer_json node-a "$PUBLIC_A" "$NODE_A_ENDPOINT" "$PORT_A" "$ADDR_A")"
   api PUT "/api/wireguard/configs/$IFACE_B_ID/peer" "$payload" >/dev/null
+}
+
+# 移动设备会移除其地址，先确认两个 Agent 均已正确部署。
+verify_deployed() {
+  [[ "$(wg show "$1" public-key)" == "$3" ]] || fail "unexpected WireGuard identity on $1"
+  ip -j address show dev "$1" | "$PYTHON_BIN" -c 'import json,sys
+from ipaddress import ip_address, ip_interface
+expected = ip_interface(sys.argv[1])
+if not any(ip_address(addr["local"]) == expected.ip and addr["prefixlen"] == expected.network.prefixlen
+           for link in json.load(sys.stdin) if "UP" in link["flags"] for addr in link["addr_info"]):
+    raise SystemExit("expected an active WireGuard interface with the deployed address")' "$2"
+}
+
+# 只读取公开的 Peer、握手时间和字节计数。双向探测各有请求和应答，保活流量不足以通过。
+verify_peer_traffic() {
+  local iface="$1" peer="$2" before="$3" after handshake key rx tx old_key old_rx old_tx
+  shift 3
+  handshake="$("$@" wg show "$iface" latest-handshakes)"
+  after="$("$@" wg show "$iface" transfer)"
+  [[ "$handshake" == "$peer"$'\t'* && "${handshake#*$'\t'}" =~ ^[1-9][0-9]*$ ]] ||
+    fail "expected a completed WireGuard handshake on $iface"
+  [[ "$before" != *$'\n'* && "$after" != *$'\n'* ]] || fail "expected one peer on $iface"
+  read -r old_key old_rx old_tx <<< "$before"
+  read -r key rx tx <<< "$after"
+  [[ "$old_key" == "$peer" && "$key" == "$peer" &&
+     "$old_rx" =~ ^[0-9]+$ && "$old_tx" =~ ^[0-9]+$ && "$rx" =~ ^[0-9]+$ && "$tx" =~ ^[0-9]+$ ]] ||
+    fail "invalid WireGuard transfer counters on $iface"
+  ((rx - old_rx >= 2 * PROBE_SIZE && tx - old_tx >= 2 * PROBE_SIZE)) ||
+    fail "insufficient bidirectional WireGuard traffic on $iface"
+}
+
+probe_tunnel() {
+  local namespace="l42-$RUN_ID" before_a before_b
+  local -a in_b=(ip netns exec "$namespace") address_flags=()
+  # 在原命名空间创建的 WireGuard 设备仍经原回环 UDP 套接字通信。
+  # 移走 B 端后，A 的本地路由表不能直接应答发给 B 的探测。
+  ip netns add "$namespace"
+  PROBE_NS_CREATED=1
+  ip link set dev "$IFACE_B" netns "$namespace"
+  PROBE_IFACE_MOVED=1
+  ip -n "$namespace" link set dev lo up
+  if [[ "$ADDR_B" == *:* ]]; then address_flags=(nodad); fi
+  ip -n "$namespace" addr replace "$ADDR_B" dev "$IFACE_B" "${address_flags[@]}"
+  ip -n "$namespace" link set dev "$IFACE_B" up
+  ip -n "$namespace" route replace "$ADDR_A" dev "$IFACE_B"
+  before_a="$(wg show "$IFACE_A" transfer)"
+  before_b="$("${in_b[@]}" wg show "$IFACE_B" transfer)"
+  ping -n -I "$IFACE_A" -s "$PROBE_SIZE" -c 3 -W 2 "${ADDR_B%%/*}" >/dev/null
+  "${in_b[@]}" ping -n -I "$IFACE_B" -s "$PROBE_SIZE" -c 3 -W 2 "${ADDR_A%%/*}" >/dev/null
+  verify_peer_traffic "$IFACE_A" "$PUBLIC_B" "$before_a"
+  verify_peer_traffic "$IFACE_B" "$PUBLIC_A" "$before_b" "${in_b[@]}"
+
+  # 停止与删除必须由原 Agent 完成。把设备交回原命名空间并确认它仍存在。
+  restore_probe_namespace
+  ip link set dev "$IFACE_B" up
+  wg show "$IFACE_B" public-key >/dev/null
+}
+
+verify_stopped() {
+  lab_unused_path "/sys/class/net/$1" || fail "smoke device remains after stop"
+  if ! lab_private_file "$WG_DIR/$1.conf" || [[ ! -s "$WG_DIR/$1.conf" ]]; then
+    fail "expected a private node configuration until explicit deletion"
+  fi
+}
+
+verify_deleted() {
+  lab_unused_wg "$1" "$WG_DIR" || fail "smoke assets remain after deletion"
+  api GET "/api/nodes/$2/wireguard/configs" | "$PYTHON_BIN" -c 'import json,sys
+if json.load(sys.stdin) != []:
+    raise SystemExit("smoke configuration remains on controller")'
 }
 
 confirm_plan() {
@@ -189,15 +277,21 @@ main() {
   confirm_plan "$IFACE_B_ID"
   wait_for_task_type wireguard.apply_config 2
 
-  ping -c 1 -W 2 "${ADDR_A%%/*}" >/dev/null
-  ping -c 1 -W 2 "${ADDR_B%%/*}" >/dev/null
+  verify_deployed "$IFACE_A" "$ADDR_A" "$PUBLIC_A"
+  verify_deployed "$IFACE_B" "$ADDR_B" "$PUBLIC_B"
+  probe_tunnel
 
   api POST "/api/wireguard/configs/$IFACE_A_ID/stop" >/dev/null
   api POST "/api/wireguard/configs/$IFACE_B_ID/stop" >/dev/null
   wait_for_task_type wireguard.stop_interface 2
-  api DELETE "/api/wireguard/configs/$IFACE_A_ID" >/dev/null
-  api DELETE "/api/wireguard/configs/$IFACE_B_ID" >/dev/null
+  verify_stopped "$IFACE_A"
+  verify_stopped "$IFACE_B"
+  api DELETE "/api/wireguard/configs/$IFACE_A_ID?delete_node_config=true" >/dev/null
+  api DELETE "/api/wireguard/configs/$IFACE_B_ID?delete_node_config=true" >/dev/null
   wait_for_task_type wireguard.delete_config 2
+  verify_deleted "$IFACE_A" "$NODE_A_ID"
+  verify_deleted "$IFACE_B" "$NODE_B_ID"
+  INTERFACES_RESERVED=0
 
   trap - EXIT
   cleanup

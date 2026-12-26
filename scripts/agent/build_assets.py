@@ -16,12 +16,12 @@ from tempfile import NamedTemporaryFile, TemporaryDirectory
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from scripts.agent.release_assets import (
     BINARY, MAX_DOWNLOAD_SIZE, MAX_MANIFEST_BYTES, PROJECT, SOURCE, VERSION_FILE,
-    compress_tar, file_size, read_bytes, read_manifest, safe_directory, source_files,
-    source_tar, user_directory, validate_version, verify, verify_asset, version_constants,
+    build_key, build_platform, compress_tar, file_size, read_bytes, read_manifest, safe_directory,
+    source_files, source_tar, user_directory, validate_version, verify, verify_binary_release,
+    version_constants,
 )
 
 CACHE = PROJECT / "dist/agent"
-PLATFORM = os.getenv("LINK42_AGENT_PLATFORM") or "linux-x64-glibc2.31"
 CACHE_FILE = re.compile(
     r"link42-agent-(?:linux-x64(?:-(?:glibc[0-9]+\.[0-9]+-)?[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.+-]+)?)?"
     r"|source\.tar\.gz)(?:\.sha256)?"
@@ -60,50 +60,24 @@ def save_manifest(root: Path, manifest: dict) -> None:
     save(root / "manifest.json", (json.dumps(manifest, indent=2) + "\n").encode())
 
 
-def build_key(source_digest: str) -> str:
-    settings = [
-        PLATFORM, os.getenv("LINK42_AGENT_BUILD_MODE") or "docker",
-        os.getenv("LINK42_AGENT_BUILD_IMAGE") or "python:3.11-slim-bullseye", source_digest,
-    ]
-    digest = hashlib.sha256(json.dumps(settings).encode())
-    for path in ("agent/build-x64.sh", "agent/build_assets.py", "agent/release_assets.py", "lib/release.sh"):
-        digest.update(hashlib.sha256((PROJECT / "scripts" / path).read_bytes()).digest())
-    return digest.hexdigest()
-
-
 def save_binary(root: Path, binary: Path, version: str, protocol: int, source_digest: str) -> None:
     validate_version(version)
-    if not re.fullmatch(r"linux-x64(?:-glibc[0-9]+\.[0-9]+)?", PLATFORM):
-        raise ValueError("invalid LINK42_AGENT_PLATFORM")
+    fingerprint = build_key(source_digest)
     assets = {}
-    for key in dict.fromkeys((PLATFORM, "linux-x64")):
+    for key in dict.fromkeys((build_platform(), "linux-x64")):
         name = f"link42-agent-{key}-{version}"
         assets[key] = save_asset(root / name, binary, binary=True)
     save_asset(root / BINARY, binary, binary=True)
     release = {
         "protocol_version": protocol, "notes": f"Link42 Agent {version}", "assets": assets,
-        "source_sha256": source_digest, "build_key": build_key(source_digest),
+        "source_sha256": source_digest, "build_key": fingerprint,
     }
     save_manifest(root, {"latest": version, "minimum_supported": "0.1.0", "releases": {version: release}})
 
 
-def cached_binary(version: str, source_digest: str, *, match_build: bool) -> dict:
+def cached_binary(version: str, protocol: int, source_digest: str, *, match_build: bool) -> dict:
     manifest = read_manifest(CACHE, require_source=False)
-    release = manifest["releases"][version]
-    if (manifest["latest"] != version or len(manifest["releases"]) != 1
-            or release.get("source_sha256") != source_digest
-            or (match_build and release.get("build_key") != build_key(source_digest))):
-        raise ValueError("stale Agent build inputs")
-    assets = release["assets"]
-    if match_build and set(assets) - {"openwrt-source"} != {PLATFORM, "linux-x64"}:
-        raise ValueError("cached Agent platforms have changed")
-    for platform, asset in assets.items():
-        if platform == "openwrt-source":
-            continue
-        if asset["path"] != f"link42-agent-{platform}-{version}" or asset["sha256"] != assets["linux-x64"]["sha256"]:
-            raise ValueError("inconsistent binary alias")
-        verify_asset(CACHE, asset)
-    verify_asset(CACHE, {**assets["linux-x64"], "path": BINARY})
+    verify_binary_release(CACHE, manifest, version, protocol, source_digest, match_build=match_build)
     return manifest
 
 
@@ -135,7 +109,7 @@ def publish(output: Path, manifest: dict) -> None:
         staged.chmod(0o755)
         assets = manifest["releases"][manifest["latest"]]["assets"]
         # Copy an allowlist, never glob the cache. It may hold older builds.
-        for name in {BINARY, *(entry["path"] for entry in assets.values())}:
+        for name in sorted({BINARY, *(entry["path"] for entry in assets.values())}):
             save(staged / name, CACHE / name, executable=name != SOURCE)
             save(staged / (name + ".sha256"), CACHE / (name + ".sha256"))
         save_manifest(staged, manifest)
@@ -207,7 +181,7 @@ def main() -> None:
                 print("rebuild")
                 return
             try:
-                cached_binary(version, source_digest, match_build=True)
+                cached_binary(version, protocol, source_digest, match_build=True)
             except (OSError, ValueError, KeyError, RecursionError) as exc:
                 print(f"rebuilding Agent binary: {exc}", file=sys.stderr)
                 print("rebuild")
@@ -218,7 +192,7 @@ def main() -> None:
         preparing = args.command == "prepare"
         manifest = None
         if preparing or (root / "manifest.json").exists():
-            manifest = cached_binary(version, source_digest, match_build=preparing)
+            manifest = cached_binary(version, protocol, source_digest, match_build=preparing)
         asset = save_asset(root / SOURCE, compress_tar(archive))
         if manifest is not None:
             manifest["releases"][version]["assets"]["openwrt-source"] = {**asset, "install_mode": "source"}

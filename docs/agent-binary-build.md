@@ -22,7 +22,9 @@ python3 scripts/agent/verify-release-assets.py dist/controller-agent-releases --
 | `link42-agent-linux-x64-glibc2.31-<version>` | 默认构建的 glibc 平台别名 |
 | `link42-agent-source.tar.gz` | 清单中的 `openwrt-source`，供 OpenWrt 和 Alpine 使用 |
 
-控制器根据清单将公开下载名映射到实际文件。API 的固定版本下载仅支持当前清单列出的版本，缓存中的旧文件不会随新镜像发布。自行维护多平台、多版本发行目录时，请与自动生成目录分开保存。单独检查历史清单可省略 `--current`，但镜像构建始终要求当前版本、协议、源码与工作区一致。
+控制器根据清单将公开下载名映射到实际文件。API 的固定版本下载仅支持当前清单列出的版本，缓存中的旧文件不会随新镜像发布。自行维护多平台、多版本发行目录时，请与自动生成目录分开保存。单独检查历史清单可省略 `--current`。
+
+镜像构建始终使用 `--current`。该模式要求清单只包含工作区的当前版本，核对协议、源码归档和构建指纹，并检查固定文件名、版本化通用条目及指定的 glibc 别名。各份 x64 文件的大小和 SHA-256 必须一致，每个文件还需有匹配的校验文件。选择 `linux-x64` 时不生成 glibc 别名。
 
 ## 构建选项
 
@@ -51,10 +53,18 @@ REBUILD_AGENT_RELEASES=1 scripts/agent/prepare-release-assets.sh ./dist/checked-
 本机模式仅适用于已准备好的 Linux x86_64 构建环境。建议使用独立虚拟环境，不要在运行主控的环境里临时安装打包工具。
 
 ```bash
-python3 -m venv .venv
-.venv/bin/python -m pip install 'pyinstaller==6.22.3'
-LINK42_AGENT_BUILD_MODE=local scripts/agent/prepare-release-assets.sh
+(
+  set -eu
+  python3 -m venv .venv
+  .venv/bin/python -m pip install 'pyinstaller==6.22.3'
+  export LINK42_AGENT_BUILD_MODE=local
+  scripts/agent/prepare-release-assets.sh
+  .venv/bin/python scripts/agent/verify-release-assets.py dist/controller-agent-releases --current
+  SKIP_PREPARE_AGENT_RELEASES=1 IMAGE_NAME=link42/controller:local scripts/controller/build-image.sh
+)
 ```
+
+上例最后一步需要 Docker，只准备和校验 Agent 时可省去镜像构建。手动分步操作时，准备资源、执行 `--current` 和跳过准备构建镜像都要使用同一组 `LINK42_AGENT_BUILD_MODE`、`LINK42_AGENT_BUILD_IMAGE` 和 `LINK42_AGENT_PLATFORM`。主控构建脚本会加载 `scripts/release.env`，独立的 Agent 准备与校验命令只读取进程环境。出现 `stale Agent build inputs (build_key)` 时，先检查这些变量及构建脚本是否变化。要采用新的构建输入，请重新准备资源。
 
 ### 源码包与完整性
 

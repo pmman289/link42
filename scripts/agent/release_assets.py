@@ -23,6 +23,8 @@ MAX_SOURCE_BYTES = 64 * 1024 * 1024
 MAX_DOWNLOAD_SIZE = 512 * 1024 * 1024
 MAX_MANIFEST_BYTES = 2 * 1024 * 1024
 VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+(?:[-+][A-Za-z0-9.+-]+)?")
+X64_PLATFORM = re.compile(r"linux-x64(?:-glibc[0-9]+\.[0-9]+)?")
+BUILD_INPUTS = ("agent/build-x64.sh", "agent/build_assets.py", "agent/release_assets.py", "lib/release.sh")
 UDP2RAW = (
     "udp2raw_amd64", "udp2raw_amd64_hw_aes", "udp2raw_x86", "udp2raw_x86_asm_aes",
     "udp2raw_arm", "udp2raw_arm_asm_aes", "udp2raw_mips24kc_le",
@@ -217,6 +219,57 @@ def verify_asset(root: Path, asset: dict) -> None:
         raise ValueError(f"release checksum mismatch: {path}")
 
 
+def build_platform() -> str:
+    platform = os.getenv("LINK42_AGENT_PLATFORM") or "linux-x64-glibc2.31"
+    if not X64_PLATFORM.fullmatch(platform):
+        raise ValueError("invalid LINK42_AGENT_PLATFORM")
+    return platform
+
+
+def build_key(source_digest: str, *, project: Path = PROJECT) -> str:
+    """The cache, prepared directory and image must agree on all build inputs."""
+    mode = os.getenv("LINK42_AGENT_BUILD_MODE") or "docker"
+    if mode not in {"local", "docker"}:
+        raise ValueError("invalid LINK42_AGENT_BUILD_MODE")
+    image = os.getenv("LINK42_AGENT_BUILD_IMAGE") or "python:3.11-slim-bullseye"
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]*(@sha256:[a-f0-9]{64})?", image):
+        raise ValueError("invalid LINK42_AGENT_BUILD_IMAGE")
+    digest = hashlib.sha256(json.dumps([build_platform(), mode, image, source_digest]).encode())
+    for path in BUILD_INPUTS:
+        digest.update(hashlib.sha256(read_bytes(project / "scripts" / path, 2 * 1024 * 1024)).digest())
+    return digest.hexdigest()
+
+
+def verify_binary_release(
+    root: Path, manifest: dict, version: str, protocol: int, source_digest: str, *,
+    project: Path = PROJECT, match_build: bool = True,
+) -> None:
+    """Validate the single checkout-specific build and every copy of its binary."""
+    if manifest["latest"] != version or len(manifest["releases"]) != 1:
+        raise ValueError("expected only the current Agent version")
+    release = manifest["releases"][version]
+    if release.get("protocol_version") != protocol or release.get("source_sha256") != source_digest:
+        raise ValueError("Agent protocol or source differs from this checkout")
+    if match_build and release.get("build_key") != build_key(source_digest, project=project):
+        raise ValueError("stale Agent build inputs (build_key)")
+    assets = release["assets"]
+    platforms = set(assets) - {"openwrt-source"}
+    if match_build and platforms != {build_platform(), "linux-x64"}:
+        raise ValueError("Agent platforms differ from the requested build")
+    generic = assets["linux-x64"]
+    for platform in sorted(platforms):
+        asset = assets[platform]
+        if (not X64_PLATFORM.fullmatch(platform) or asset["path"] != f"link42-agent-{platform}-{version}"
+                or asset["sha256"] != generic["sha256"] or asset["size"] != generic["size"]):
+            raise ValueError("inconsistent binary alias")
+        verify_asset(root, asset)
+    verify_asset(root, {**generic, "path": BINARY})
+    with (root / BINARY).open("rb") as stream:
+        header = stream.read(20)
+        if header[:6] != b"\x7fELF\x02\x01" or header[18:20] != b"\x3e\x00":
+            raise ValueError("expected a Linux x86-64 binary")
+
+
 def verify_static(project: Path) -> None:
     for relative in ("deploy/sh/link42-agent.sh", "udp2raw_sh/udp2raw.sh"):
         if not read_bytes(project / relative, 2 * 1024 * 1024).startswith(b"#!/bin/sh\n"):
@@ -235,41 +288,26 @@ def verify_static(project: Path) -> None:
 def verify(root: Path, *, project: Path = PROJECT, current: bool = False) -> None:
     verify_static(project)
     manifest = read_manifest(root)
-    paths = {"manifest.json"}
-    for release in manifest["releases"].values():
-        for asset in release["assets"].values():
-            verify_asset(root, asset)
-            paths.update((asset["path"], asset["path"] + ".sha256"))
     if not current:
+        for release in manifest["releases"].values():
+            for asset in release["assets"].values():
+                verify_asset(root, asset)
         return
 
     files = source_files(project)
     version, protocol = version_constants(files[VERSION_FILE])
-    if manifest["latest"] != version or manifest["releases"][version].get("protocol_version") != protocol:
-        raise ValueError("release version or protocol differs from this checkout")
+    expected = source_tar(files)
+    verify_binary_release(root, manifest, version, protocol, hashlib.sha256(expected).hexdigest(), project=project)
     latest = manifest["releases"][version]
     assets = latest["assets"]
-    expected = source_tar(files)
-    with gzip.open(root / assets["openwrt-source"]["path"], "rb") as stream:
+    if assets["openwrt-source"]["path"] != SOURCE:
+        raise ValueError("unexpected Agent source filename")
+    verify_asset(root, assets["openwrt-source"])
+    with gzip.open(root / SOURCE, "rb") as stream:
         check_source(stream, expected, latest.get("source_sha256"))
-    for platform, asset in assets.items():
-        if platform == "linux-x64" or platform.startswith("linux-x64-glibc"):
-            with (root / asset["path"]).open("rb") as stream:
-                header = stream.read(20)
-                if header[:6] != b"\x7fELF\x02\x01" or header[18:20] != b"\x3e\x00":
-                    raise ValueError("expected a Linux x86-64 binary")
-    # The unversioned CLI alias is optional in prepared images.
-    if (root / BINARY).exists() and BINARY not in paths:
-        verify_asset(root, {**assets["linux-x64"], "path": BINARY})
-        paths.update((BINARY, BINARY + ".sha256"))
-    paths.update({parent.as_posix() for name in paths for parent in Path(name).parents})
-    for directory, subdirs, names in os.walk(root, onerror=_raise_walk_error):
-        for name in names + subdirs:
-            path = Path(directory) / name
-            relative = path.relative_to(root).as_posix()
-            if path.is_symlink() or relative not in paths:
-                raise ValueError(f"unexpected file in embedded release: {relative}")
-
-
-def _raise_walk_error(error: OSError) -> None:
-    raise error
+    paths = {BINARY, *(asset["path"] for asset in assets.values())}
+    paths |= {name + ".sha256" for name in paths}
+    paths.add("manifest.json")
+    for path in root.iterdir():
+        if path.name not in paths or path.is_symlink() or not path.is_file():
+            raise ValueError(f"unexpected file in embedded release: {path.name}")

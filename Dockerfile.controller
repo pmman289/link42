@@ -1,6 +1,7 @@
 # 默认可直接构建干净检出。预制发布资源使用 LINK42_AGENT_ASSETS=agent-prepared。
 ARG LINK42_AGENT_ASSETS=agent-build
 ARG LINK42_AGENT_TARGET=linux/amd64
+ARG LINK42_AGENT_BUILD_IMAGE=python:3.11-slim-bullseye
 
 FROM node:24-bookworm-slim AS web-build
 WORKDIR /src/apps/web
@@ -21,13 +22,15 @@ COPY packages ./packages
 RUN --mount=type=cache,target=/root/.cache/pip python -m pip wheel --no-deps --wheel-dir /wheels .
 
 # x64 兼容包单独使用 glibc 2.31 基线，控制器镜像仍按目标平台构建。
-FROM --platform=${LINK42_AGENT_TARGET} python:3.11-slim-bullseye AS agent-tools
+FROM --platform=${LINK42_AGENT_TARGET} ${LINK42_AGENT_BUILD_IMAGE} AS agent-tools
 RUN apt-get update \
     && apt-get install -y --no-install-recommends binutils \
     && rm -rf /var/lib/apt/lists/*
 RUN --mount=type=cache,target=/root/.cache/pip python -m pip install pyinstaller==6.22.3
 
 FROM agent-tools AS agent-build
+ARG LINK42_AGENT_BUILD_IMAGE
+ARG LINK42_AGENT_PLATFORM
 WORKDIR /src
 COPY scripts/lib/release.sh ./scripts/lib/
 COPY scripts/agent/ ./scripts/agent/
@@ -43,14 +46,21 @@ COPY dist/controller-agent-releases/ /opt/releases/
 FROM ${LINK42_AGENT_ASSETS} AS agent-assets
 
 FROM python:3.12-slim-bookworm AS verify-assets
+ARG LINK42_AGENT_ASSETS
+ARG LINK42_AGENT_BUILD_IMAGE
+ARG LINK42_AGENT_BUILD_MODE=docker
+ARG LINK42_AGENT_PLATFORM
 WORKDIR /opt/link42
 COPY deploy/sh/link42-agent.sh ./deploy/sh/
 COPY udp2raw_sh/ ./udp2raw_sh/
+COPY scripts/lib/release.sh ./scripts/lib/
 COPY scripts/agent/ ./scripts/agent/
 COPY apps/agent/ ./apps/agent/
 COPY packages/ ./packages/
 COPY --from=agent-assets /opt/releases/ ./releases/agent/
-RUN python scripts/agent/verify-release-assets.py ./releases/agent --current \
+# 直接构建时，编译器在 agent-build 阶段本地运行。预制资源保留调用方的构建参数。
+RUN if [ "$LINK42_AGENT_ASSETS" = agent-build ]; then export LINK42_AGENT_BUILD_MODE=local; fi \
+    && python scripts/agent/verify-release-assets.py ./releases/agent --current \
     && chmod -R a+rX ./releases/agent ./deploy/sh ./udp2raw_sh
 
 FROM python:3.12-slim-bookworm AS runtime-base

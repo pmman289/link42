@@ -179,6 +179,149 @@ def test_build_and_publish_share_the_verified_image_contract():
     assert 'Authorization: Bearer $' not in publish
 
 
+def test_prepared_and_clean_images_check_the_same_build_inputs():
+    script = (ROOT / "scripts/controller/build-image.sh").read_text()
+    dockerfile = (ROOT / "Dockerfile.controller").read_text()
+    built = dockerfile.split(" AS agent-build\n", 1)[1].split("FROM scratch", 1)[0]
+    verifier = dockerfile.split(" AS verify-assets\n", 1)[1].split(" AS runtime-base", 1)[0]
+    for stage in (built, verifier):
+        assert "COPY scripts/lib/release.sh ./scripts/lib/" in stage
+        assert "COPY scripts/agent/ ./scripts/agent/" in stage
+        assert "ARG LINK42_AGENT_PLATFORM\n" in stage
+        assert "ARG LINK42_AGENT_BUILD_IMAGE\n" in stage
+    assert "LINK42_AGENT_BUILD_MODE=local bash scripts/agent/prepare-release-assets.sh" in built
+    assert "ARG LINK42_AGENT_ASSETS\n" in verifier
+    assert 'if [ "$LINK42_AGENT_ASSETS" = agent-build ]; then export LINK42_AGENT_BUILD_MODE=local; fi' in verifier
+    assert "ARG LINK42_AGENT_BUILD_MODE=docker" in verifier
+    for key in ("LINK42_AGENT_BUILD_MODE", "LINK42_AGENT_BUILD_IMAGE", "LINK42_AGENT_PLATFORM"):
+        assert '--build-arg "' + key + '=${' + key + ':-' in script
+    assert "fi\n\"$PYTHON_BIN\" scripts/agent/verify-release-assets.py dist/controller-agent-releases --current" in script
+
+
+def _save_fixture_file(path, data):
+    path.write_bytes(data)
+    digest = hashlib.sha256(data).hexdigest()
+    path.with_name(path.name + ".sha256").write_text(f"{digest}  {path.name}\n")
+    return {"path": path.name, "size": len(data), "sha256": digest}
+
+
+@pytest.fixture
+def prepared_release(tmp_path, monkeypatch):
+    """Only inert files under tmp_path. Neither a compiler nor a command line is invoked."""
+    for key in ("LINK42_AGENT_BUILD_MODE", "LINK42_AGENT_BUILD_IMAGE", "LINK42_AGENT_PLATFORM"):
+        monkeypatch.delenv(key, raising=False)
+    project = tmp_path / "checkout"
+    root = tmp_path / "release"
+    root.mkdir()
+
+    def write(relative, data):
+        target = project / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+
+    for relative in assets.BUILD_INPUTS:
+        write("scripts/" + relative, relative.encode())
+    for relative in ("deploy/sh/link42-agent.sh", "udp2raw_sh/udp2raw.sh"):
+        write(relative, b"#!/bin/sh\n")
+    for name in assets.UDP2RAW:
+        write("udp2raw_sh/udp2raw_bin/" + name, b"\x7fELF")
+    for package in assets.SOURCE_DIRS:
+        write(package + "/__init__.py", b"")
+    write(assets.VERSION_FILE, b'AGENT_VERSION = "1.0.0"\nAGENT_PROTOCOL_VERSION = 1\n')
+    write(assets.ENTRY_POINT, b"# example\n")
+    write("apps/agent/link42_agent/main.py", b"# example\n")
+    archive = assets.source_tar(assets.source_files(project))
+    digest = hashlib.sha256(archive).hexdigest()
+    data = b"\x7fELF\x02\x01" + bytes(12) + b"\x3e\x00fixture"
+    _save_fixture_file(root / assets.BINARY, data)
+    entries = {
+        key: _save_fixture_file(root / f"link42-agent-{key}-1.0.0", data)
+        for key in ("linux-x64", "linux-x64-glibc2.31")
+    }
+    entries["openwrt-source"] = {
+        **_save_fixture_file(root / assets.SOURCE, assets.compress_tar(archive)), "install_mode": "source",
+    }
+    release = {
+        "assets": entries, "protocol_version": 1, "source_sha256": digest,
+        "build_key": assets.build_key(digest, project=project),
+    }
+    manifest = {"latest": "1.0.0", "releases": {"1.0.0": release}}
+    (root / "manifest.json").write_text(json.dumps(manifest))
+    return project, root, manifest
+
+
+@pytest.mark.parametrize("problem", [
+    "mode", "image", "platform", "build-key", "missing-key", "protocol", "historical", "extra",
+    "missing-glibc", "alternate-name", "alternate-data", "missing-generic", "missing-sidecar",
+    "standalone-data", "bad-source-path", *assets.BUILD_INPUTS,
+])
+def test_current_prepared_release_rejects_stale_or_divergent_aliases(prepared_release, monkeypatch, problem):
+    project, root, manifest = prepared_release
+    assets.verify(root, project=project, current=True)
+    release = manifest["releases"]["1.0.0"]
+    entries = release["assets"]
+    abi = entries["linux-x64-glibc2.31"]
+    if problem == "mode":
+        monkeypatch.setenv("LINK42_AGENT_BUILD_MODE", "local")
+    elif problem == "image":
+        monkeypatch.setenv("LINK42_AGENT_BUILD_IMAGE", "python:3.11-slim-bookworm")
+    elif problem == "platform":
+        monkeypatch.setenv("LINK42_AGENT_PLATFORM", "linux-x64")
+    elif problem == "build-key":
+        release["build_key"] = "a" * 64
+    elif problem == "missing-key":
+        del release["build_key"]
+    elif problem == "protocol":
+        release["protocol_version"] = 2
+    elif problem == "historical":
+        manifest["releases"]["0.9.0"] = release
+    elif problem == "extra":
+        (root / "stray").write_bytes(b"unexpected")
+    elif problem == "missing-glibc":
+        del entries["linux-x64-glibc2.31"]
+        (root / abi["path"]).unlink()
+        (root / (abi["path"] + ".sha256")).unlink()
+    elif problem == "alternate-name":
+        abi["path"] = entries["linux-x64"]["path"]
+    elif problem == "alternate-data":
+        # A valid header, an updated manifest and a matching sidecar are not sufficient.
+        path = root / abi["path"]
+        abi.update(_save_fixture_file(path, path.read_bytes()[:-1] + b"!"))
+    elif problem == "missing-generic":
+        (root / assets.BINARY).unlink()
+        (root / (assets.BINARY + ".sha256")).unlink()
+    elif problem == "missing-sidecar":
+        (root / (assets.BINARY + ".sha256")).unlink()
+    elif problem == "standalone-data":
+        path = root / assets.BINARY
+        _save_fixture_file(path, path.read_bytes()[:-1] + b"!")
+    elif problem == "bad-source-path":
+        entries["openwrt-source"].update(_save_fixture_file(root / "another-source", (root / assets.SOURCE).read_bytes()))
+        (root / assets.SOURCE).unlink()
+        (root / (assets.SOURCE + ".sha256")).unlink()
+    else:
+        (project / "scripts" / problem).write_bytes(b"changed build input")
+    (root / "manifest.json").write_text(json.dumps(manifest))
+    with pytest.raises(ValueError):
+        assets.verify(root, project=project, current=True)
+    # The historical verifier still accepts different builds and multiple versions.
+    assets.verify(root, project=project)
+
+
+def test_current_generic_only_local_build_uses_its_own_parameters(prepared_release, monkeypatch):
+    project, root, manifest = prepared_release
+    release = manifest["releases"]["1.0.0"]
+    abi = release["assets"].pop("linux-x64-glibc2.31")
+    (root / abi["path"]).unlink()
+    (root / (abi["path"] + ".sha256")).unlink()
+    monkeypatch.setenv("LINK42_AGENT_PLATFORM", "linux-x64")
+    monkeypatch.setenv("LINK42_AGENT_BUILD_MODE", "local")
+    monkeypatch.setenv("LINK42_AGENT_BUILD_IMAGE", "local-builder:1.2.3")
+    release["build_key"] = assets.build_key(release["source_sha256"], project=project)
+    (root / "manifest.json").write_text(json.dumps(manifest))
+    assets.verify(root, project=project, current=True)
+
+
 @pytest.mark.parametrize("damage", ["duplicate", "omitted", "stale", "oversize", None])
 def test_current_archive_is_bound_to_the_checkout_and_binary(damage):
     raw = assets.source_tar({"apps/agent/agent_entry.py": b"small"})

@@ -107,3 +107,58 @@ def test_smoke_task_types_and_controller_lock_match_the_application():
     startup = SCRIPTS.parent / "apps/api/link42_api/startup.py"
     assert '.{path.name}.startup.lock' in startup.read_text()
     assert '"$RUN_DIR/.${DB_PATH##*/}.startup.lock"' in SOURCES["lab.sh"]
+
+
+def test_lab_controller_only_mounts_a_built_panel():
+    controller = SOURCES["lab.sh"].split("start_controller() {", 1)[1].split("\n}", 1)[0]
+    assert controller.index("unset LINK42_WEB_DIST_DIR") < controller.index("export LINK42_WEB_DIST_DIR=")
+    check = 'if [[ -f "$ROOT_DIR/apps/web/dist/index.html" && -s "$ROOT_DIR/apps/web/dist/index.html" ]]; then'
+    block = controller.split(check, 1)[1].split("\n    fi", 1)[0]
+    assert 'export LINK42_WEB_DIST_DIR="$ROOT_DIR/apps/web/dist"' in block
+    assert controller.count("export LINK42_WEB_DIST_DIR=") == 1
+
+
+def test_smoke_isolates_one_endpoint_and_proves_real_peer_traffic_before_stop():
+    script = SOURCES["smoke-real-local.sh"]
+    main = script.split("main() {", 1)[1].split("\n}", 1)[0]
+    for side in ("A", "B"):
+        assert main.index(f'verify_deployed "$IFACE_{side}" "$ADDR_{side}" "$PUBLIC_{side}"') < main.index("probe_tunnel")
+    assert 'ip -j address show dev "$1"' in script
+    assert 'ip_address(addr["local"]) == expected.ip' in script
+    probe = script.split("probe_tunnel() {", 1)[1].split("\n}", 1)[0]
+    assert 'namespace="l42-$RUN_ID"' in probe
+    assert 'in_b=(ip netns exec "$namespace")' in probe
+    assert probe.index('ip netns add "$namespace"') < probe.index("PROBE_NS_CREATED=1")
+    assert probe.index('ip link set dev "$IFACE_B" netns "$namespace"') < probe.index("PROBE_IFACE_MOVED=1")
+    assert probe.index("PROBE_IFACE_MOVED=1") < probe.index("before_a=") < probe.index("ping -n")
+    assert 'ping -n -I "$IFACE_A"' in probe and '"${ADDR_B%%/*}"' in probe
+    assert '"${in_b[@]}" ping -n -I "$IFACE_B"' in probe and '"${ADDR_A%%/*}"' in probe
+    assert 'verify_peer_traffic "$IFACE_A" "$PUBLIC_B" "$before_a"' in probe
+    assert 'verify_peer_traffic "$IFACE_B" "$PUBLIC_A" "$before_b" "${in_b[@]}"' in probe
+    metrics = script.split("verify_peer_traffic() {", 1)[1].split("\n}", 1)[0]
+    assert 'wg show "$iface" latest-handshakes' in metrics and 'wg show "$iface" transfer' in metrics
+    assert 'rx - old_rx >= 2 * PROBE_SIZE && tx - old_tx >= 2 * PROBE_SIZE' in metrics
+    restore = script.split("restore_probe_namespace() {", 1)[1].split("\n}", 1)[0]
+    assert restore.index('link set dev "$IFACE_B" netns "$$"') < restore.index('ip netns del "l42-$RUN_ID"')
+    assert probe.rindex("verify_peer_traffic") < probe.index("restore_probe_namespace")
+    cleanup = script.split("cleanup() {", 1)[1].split("\n}", 1)[0]
+    assert cleanup.index("restore_probe_namespace") < cleanup.index("cleanup_interface")
+
+
+def test_smoke_requires_success_from_both_agents_and_explicit_node_deletion():
+    script = SOURCES["smoke-real-local.sh"]
+    main = script.split("main() {", 1)[1].split("\n}", 1)[0]
+    assert "count(distinct node_id)" in script and "node_id in (?, ?)" in script
+    assert main.index("wait_for_task_type wireguard.apply_config 2") < main.index("probe_tunnel") < main.index("/stop")
+    for side in ("A", "B"):
+        deletion = f'api DELETE "/api/wireguard/configs/$IFACE_{side}_ID?delete_node_config=true"'
+        stopped = main.index(f'verify_stopped "$IFACE_{side}"')
+        deleted = main.index(f'verify_deleted "$IFACE_{side}" "$NODE_{side}_ID"')
+        assert main.index("wait_for_task_type wireguard.stop_interface 2") < stopped < main.index(deletion)
+        assert main.index(deletion) < main.index("wait_for_task_type wireguard.delete_config 2") < deleted
+        assert deleted < main.index("INTERFACES_RESERVED=0") < main.index("trap - EXIT")
+    assert 'lab_unused_path "/sys/class/net/$1"' in script
+    assert 'lab_private_file "$WG_DIR/$1.conf"' in script
+    assert 'lab_unused_wg "$1" "$WG_DIR"' in script
+    assert 'api GET "/api/nodes/$2/wireguard/configs"' in script
+    assert "if json.load(sys.stdin) != []:" in script

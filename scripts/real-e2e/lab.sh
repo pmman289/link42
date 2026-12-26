@@ -222,7 +222,11 @@ start_controller() {
     export LINK42_DATABASE_URL="sqlite:///$DB_PATH"
     export LINK42_CONFIG_DIR="$RUN_DIR/controller-config"
     export LINK42_MASTER_KEY_FILE="$RUN_DIR/controller-config/master.key"
-    export LINK42_WEB_DIST_DIR="$ROOT_DIR/apps/web/dist"
+    # 纯 API 实验无需 Node 或预构建面板。若有入口，仍由主控检查所有关联资源。
+    unset LINK42_WEB_DIST_DIR
+    if [[ -f "$ROOT_DIR/apps/web/dist/index.html" && -s "$ROOT_DIR/apps/web/dist/index.html" ]]; then
+      export LINK42_WEB_DIST_DIR="$ROOT_DIR/apps/web/dist"
+    fi
     export PYTHONPATH="$ROOT_DIR/apps/api:$ROOT_DIR/packages"
     exec "$uvicorn" link42_api.main:app --host "$HOST" --port "$PORT" --no-proxy-headers \
       --timeout-keep-alive 65 --no-access-log

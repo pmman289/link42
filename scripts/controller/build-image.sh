@@ -18,5 +18,9 @@ if [[ "${SKIP_PREPARE_AGENT_RELEASES:-0}" != "1" ]]; then
   scripts/agent/prepare-release-assets.sh >/dev/null
 fi
 "$PYTHON_BIN" scripts/agent/verify-release-assets.py dist/controller-agent-releases --current
-docker build --build-arg LINK42_AGENT_ASSETS=agent-prepared -f "$DOCKERFILE" -t "$IMAGE_NAME" .
+docker build --build-arg LINK42_AGENT_ASSETS=agent-prepared \
+  --build-arg "LINK42_AGENT_BUILD_MODE=${LINK42_AGENT_BUILD_MODE:-docker}" \
+  --build-arg "LINK42_AGENT_BUILD_IMAGE=${LINK42_AGENT_BUILD_IMAGE:-python:3.11-slim-bullseye}" \
+  --build-arg "LINK42_AGENT_PLATFORM=${LINK42_AGENT_PLATFORM:-linux-x64-glibc2.31}" \
+  -f "$DOCKERFILE" -t "$IMAGE_NAME" .
 printf 'Built %s\n' "$IMAGE_NAME"
