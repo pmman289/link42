@@ -13,7 +13,7 @@ function expectSafeDownload(command: string, base: string) {
 }
 
 describe("controller hosted Agent installation", () => {
-  it.each(["https://panel.example:8443", "http://[2001:db8::1]:8000"])("asks the installer to read credentials outside the shell command for %s", (base) => {
+  it.each(["https://panel.example:8443", "http://[2001:db8::1]:8000", "http://[fe80::1%br-lan]:8000"])("asks the installer to read credentials outside the shell command for %s", (base) => {
     const command = buildAgentPromptCommand(base + "/", 12, false);
     expectSafeDownload(command, base);
     expect(command).toContain(`&& sudo env LINK42_SERVER_URL='${base}' LINK42_NODE_ID='12'`);
@@ -43,6 +43,8 @@ describe("controller hosted Agent installation", () => {
     "", "/api", "https://host/path", "https://host/../", "https://user@host", "https://host?q=1",
     "https://host/#x", "https://host:0", "https://host:65536", "https://ho st", "https://host\\evil",
     "https://ho'st", "https://host:", "https://h{a,b}", "https://h[1-2]", "https://h..st", "https://h$(id)",
+    "http://[::1%bad scope]", "https://[bad%zone]", "https://[::1%]", "https://[::1%a%b]",
+    "https://127.1", "https://0x7f000001", "https://010.0.0.1", "https://10.0.0.999",
   ])("rejects invalid address %s", (url) => {
     expect(normalizeControllerUrl(url)).toBeNull();
     expect(buildAgentInstallCommand(url, 1, "secret", false)).toBe("");

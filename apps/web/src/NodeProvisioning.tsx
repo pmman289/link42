@@ -7,7 +7,7 @@ import { Field } from "./Fields";
 import { nodeCreateFormRule } from "./formRules";
 import { prepareForm } from "./formValidation";
 import { formText } from "./formValues";
-import { nodeFormPayload } from "./nodeForms";
+import { issuedControllerUrl, nodeFormPayload } from "./nodeForms";
 import type { NodeCreateResult, NodeItem, Toast } from "./types";
 
 type Notify = (type: Toast["type"], message: string) => void;
@@ -35,21 +35,23 @@ export function AgentCredentials({ nodeId, token, controllerUrl, defaultOpenWrt 
 
   return (
     <div className="agentCredentials">
-      <p>请先执行安装命令，等终端提示输入 Agent 令牌时再粘贴下方令牌。输入时不会回显，关闭窗口后无法再次查看令牌。</p>
+      {command
+        ? <p>请先执行安装命令，等终端提示输入 Agent 令牌时再粘贴下方令牌。输入时不会回显，关闭窗口后无法再次查看令牌。</p>
+        : <p role="status">请先保存令牌，关闭窗口后无法再次查看。要生成安装命令，请在节点信息中保存节点可访问的主控地址，再返回此页。</p>}
       <div className="actionRow">
         <strong>Agent 令牌</strong>
         <button type="button" className="secondary" onClick={() => void copy(token, "令牌")}><Copy size={15} /> 复制令牌</button>
       </div>
       <pre className="tokenBox" dir="ltr">{token}</pre>
-      <div className="actionRow">
-        <strong>安装命令</strong>
-        <select aria-label="节点系统" value={openWrt ? "openwrt" : "linux"} onChange={(event) => setOpenWrt(event.target.value === "openwrt")}>
-          <option value="linux">Linux（sudo）</option>
-          <option value="openwrt">OpenWrt（root）</option>
-        </select>
-      </div>
-      {command ? (
+      {command && (
         <>
+          <div className="actionRow">
+            <strong>安装命令</strong>
+            <select aria-label="节点系统" value={openWrt ? "openwrt" : "linux"} onChange={(event) => setOpenWrt(event.target.value === "openwrt")}>
+              <option value="linux">Linux（sudo）</option>
+              <option value="openwrt">OpenWrt（root）</option>
+            </select>
+          </div>
           {controllerUrl.trim().toLowerCase().startsWith("http://") &&
             <p className="formNotice dangerText">此主控使用 HTTP。建议先配置 HTTPS，再通过网络下载脚本和提交凭据。</p>}
           <pre className="tokenBox" dir="ltr">{command}</pre>
@@ -60,7 +62,7 @@ export function AgentCredentials({ nodeId, token, controllerUrl, defaultOpenWrt 
               路径改为节点上的令牌文件。文件需由 root 持有，权限设为 0400 或 0600。只写一行令牌，路径中不能有符号链接，文件不能有额外的硬链接。</p>
           </details>
         </>
-      ) : <p className="muted">请保存令牌，并在系统设置中填写节点可访问的完整主控地址。</p>}
+      )}
     </div>
   );
 }
@@ -87,7 +89,7 @@ export function NodeCreateDialog({ controllerUrl, pending, notify, submit, onCre
       const response = await api<NodeCreateResult>("/api/nodes", {
         method: "POST", body: JSON.stringify(nodeFormPayload(form, endpoints)),
       });
-      setCreated({ ...response, controllerUrl: formText(form, "controller_url") });
+      setCreated({ ...response, controllerUrl: issuedControllerUrl(response, formText(form, "controller_url")) });
       await onCreated(response.node);
     });
   }
@@ -118,8 +120,9 @@ export function NodeCreateDialog({ controllerUrl, pending, notify, submit, onCre
             <Field label="节点名称" hint="用于节点列表、拓扑图和连接表单中识别这台机器，例如 guangzhou-01。">
               <input name="name" placeholder="node-a" disabled={pending} maxLength={80} required />
             </Field>
-            <Field label="主控地址" hint="用于生成 Agent 安装命令。请填写节点可访问的完整 HTTP 或 HTTPS 地址。">
-              <input name="controller_url" placeholder="http://192.168.123.20:8000" defaultValue={controllerUrl} disabled={pending} required />
+            <Field label="主控地址" hint="保存为此节点的安装和升级地址。可在节点设置中清空，改用系统地址。">
+              <input name="controller_url" placeholder="https://panel.example.org" defaultValue={controllerUrl}
+                disabled={pending} maxLength={255} spellCheck={false} autoCapitalize="none" required />
             </Field>
             <Field label="入口地址" hint="记录其它节点可用于连接本机的地址，可添加多个公网 IP、内网 IP 或域名。可直接保存，也可按回车继续添加。" wide requiredMark>
               <EndpointListInput

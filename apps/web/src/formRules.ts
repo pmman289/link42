@@ -59,20 +59,8 @@ function mtuRule(value: FormDataEntryValue | FormDataEntryValue[] | undefined): 
 
 /** 校验 HTTP 或 HTTPS URL。 */
 function httpUrlRule(label: string): FieldValidator {
-  return (value) => {
-    try {
-      const text = stringValue(value);
-      if (!normalizeControllerUrl(text)) return `${label}只能填写不带路径、查询参数或凭据的 HTTP/HTTPS 地址`;
-      const parsed = new URL(text);
-      if (!["http:", "https:"].includes(parsed.protocol)) return `${label}必须以 http:// 或 https:// 开头`;
-      if (!parsed.hostname || parsed.username || parsed.password || parsed.pathname !== "/" || parsed.search || parsed.hash) {
-        return `${label}只能填写不带路径、查询参数或凭据的 HTTP/HTTPS 地址`;
-      }
-      return null;
-    } catch {
-      return `${label}格式不正确`;
-    }
-  };
+  return (value) => normalizeControllerUrl(stringValue(value))
+    ? null : `${label}只能填写不带路径、查询参数或凭据的 HTTP/HTTPS 地址`;
 }
 
 /** 校验 IPv4 字面量。 */
@@ -345,7 +333,11 @@ export const nodeCreateFormRule: FormRule<NodeFormContext> = {
 };
 
 export const nodeEditFormRule: FormRule<NodeFormContext> = {
-  fields: [...nodeFields, field({ name: "github_proxy_url", label: "GitHub 代理地址", validate: proxyUrl })],
+  fields: [
+    ...nodeFields,
+    field({ name: "agent_controller_url", label: "Agent 主控地址", validate: httpUrlRule("Agent 主控地址") }),
+    field({ name: "github_proxy_url", label: "GitHub 代理地址", validate: proxyUrl }),
+  ],
   validate: validateNodeEndpoints,
 };
 

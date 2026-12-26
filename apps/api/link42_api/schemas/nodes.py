@@ -8,6 +8,7 @@ from typing import Annotated, Any
 
 from pydantic import BaseModel, Field, field_validator
 
+from .account import ControllerSettingsUpdate
 from .validation import (
     PatchField,
     _read_object,
@@ -43,6 +44,14 @@ class _NodeFields(BaseModel):
     public_ip: str | None = Field(default=None, max_length=64)
     topology_endpoint: str | None = Field(default=None, max_length=255)
     github_proxy_url: str | None = Field(default=None, max_length=500)
+    agent_controller_url: str | None = Field(
+        default=None, max_length=255, description="节点访问主控的 HTTP(S) 地址。null 表示跟随系统设置。",
+    )
+
+    @field_validator("agent_controller_url")
+    @classmethod
+    def validate_agent_controller_url(cls, value: str | None) -> str | None:
+        return None if value is None else ControllerSettingsUpdate.validate_controller_url(value)
 
     @field_validator("name", check_fields=False)
     @classmethod
@@ -103,6 +112,7 @@ class NodeRead(BaseModel):
     endpoint_ips: list[str]
     topology_endpoint: str | None = None
     github_proxy_url: str | None = None
+    agent_controller_url: str | None = None
     topology_x: float | None = None
     topology_y: float | None = None
     topology_locked: bool = False
@@ -143,7 +153,10 @@ class NodeRetirementPreview(NodeRetirementConfirmation):
 
 
 class NodeCreateResult(BaseModel):
-    """创建节点响应，包含只返回一次的 Agent token。"""
+    """创建或轮换时一次性返回令牌及本次安装应使用的地址。"""
 
     node: NodeRead
-    agent_token: str
+    agent_token: str = Field(repr=False)
+    effective_controller_url: str | None = Field(
+        default=None, description="签发令牌时解析的主控地址。null 表示当前没有可用的安装地址。",
+    )

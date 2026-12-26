@@ -1,15 +1,16 @@
 import { useState, type FormEvent } from "react";
 import { Check, Copy, KeyRound, RefreshCw, Server, Trash2, Upload, X } from "lucide-react";
+import { normalizeControllerUrl } from "./agentInstall";
 import { api, revisionHeaders } from "./api";
 import { DialogSwitcher } from "./DialogSwitcher";
 import { formatDateTime } from "./dateTime";
 import { EndpointListInput, EndpointSelect, endpointOptionsFrom } from "./EndpointFields";
-import { formatUserError, translateApiDetail, translateTaskText } from "./errors";
+import { translateApiDetail, translateTaskText } from "./errors";
 import { Field } from "./Fields";
 import { nodeEditFormRule } from "./formRules";
 import { prepareForm } from "./formValidation";
 import { statusNames } from "./networkOverview";
-import { nodeEndpointOptions, nodeFormPayload } from "./nodeForms";
+import { issuedControllerUrl, nodeEndpointOptions, nodeFormPayload } from "./nodeForms";
 import { mimicPluginStatus, nodeServiceManager, nodeSystemLabel, workflowStatusLabel } from "./nodePlatform";
 import { AgentCredentials } from "./NodeProvisioning";
 import type { AgentUpgradePlan, NodeCreateResult, NodeItem, Toast } from "./types";
@@ -29,6 +30,8 @@ type Props = {
   node: NodeItem;
   revision?: string | null;
   plan: AgentUpgradePlan | null;
+  loading: boolean;
+  loadError?: string;
   controllerUrl: string;
   pending: (action: Action) => boolean;
   run: (action: Action, request: () => Promise<void>) => void;
@@ -47,40 +50,32 @@ function topologyDefault(node: NodeItem) {
 }
 
 export default function NodeSettingsDialog({
-  node, revision, plan, controllerUrl, pending, run, saved, remove, upgrade, refreshPlan, copyCommand, installMimic, notify, close,
+  node, revision, plan, loading, loadError, controllerUrl, pending, run, saved, remove, upgrade, refreshPlan,
+  copyCommand, installMimic, notify, close,
 }: Props) {
   const [page, setPage] = useState<Page>("node-info");
   const [endpoints, setEndpoints] = useState(() => nodeEndpointOptions(node));
   const [draft, setDraft] = useState("");
   // 表单初值只在成功保存后更新，心跳和目录轮询不能重置手动输入。
   const [topology, setTopology] = useState(() => topologyDefault(node));
-  const [token, setToken] = useState("");
+  const [controller, setController] = useState(node.agent_controller_url ?? "");
+  const [credentials, setCredentials] = useState<{ token: string; controllerUrl: string } | null>(null);
+  const savedController = credentials?.controllerUrl ?? node.agent_controller_url ?? controllerUrl;
+  const inheritedController = node.agent_controller_url ? controllerUrl : savedController;
+  const controllerChanged = controller.trim() !== (node.agent_controller_url ?? "");
+  const stale = !!(revision && node.revision && revision !== node.revision);
   const [confirm, setConfirm] = useState<"rotate-token" | "delete" | RetirementPreview | null>(null);
   const [typedName, setTypedName] = useState("");
   const retirement = node.status === "offline" && confirm && typeof confirm === "object" && confirm.name === node.name &&
     confirm.last_seen_at === node.last_seen_at ? confirm : null;
-  const [loading, setLoading] = useState(false);
-  const [loadError, setLoadError] = useState("");
   const updating = pending("agent-upgrade") || pending("agent-upgrade-task");
   const busy = pending("save") || pending("rotate-token") || pending("delete") || pending("preview-retirement");
   const mimic = mimicPluginStatus(node);
 
-  async function readPlan() {
-    setLoading(true);
-    setLoadError("");
-    try {
-      await refreshPlan();
-    } catch (failure) {
-      setLoadError(formatUserError(failure));
-    } finally {
-      setLoading(false);
-    }
-  }
-
   function select(next: Page) {
     setPage(next);
     setConfirm(null);
-    if (next === "node-agent" && !loading && !plan) void readPlan();
+    if (next === "node-agent" && !stale && !loading && !plan) void refreshPlan();
   }
 
   function previewRetirement() {
@@ -116,6 +111,10 @@ export default function NodeSettingsDialog({
       setEndpoints(updated.endpoint_ips);
       setDraft("");
       setTopology(topologyDefault(updated));
+      setController(updated.agent_controller_url ?? "");
+      if (updated.agent_controller_url !== node.agent_controller_url) {
+        setCredentials((current) => current && { ...current, controllerUrl: updated.agent_controller_url ?? controllerUrl });
+      }
       saved(updated);
       notify("success", "节点信息已保存。");
     });
@@ -126,7 +125,7 @@ export default function NodeSettingsDialog({
       method: "POST", headers: revisionHeaders(revision),
     });
     saved(result.node);
-    setToken(result.agent_token);
+    setCredentials({ token: result.agent_token, controllerUrl: issuedControllerUrl(result, controllerUrl) });
     setConfirm(null);
     notify("success", "Agent 令牌已轮换，旧令牌已失效。请立即保存新令牌。");
   }
@@ -143,11 +142,14 @@ export default function NodeSettingsDialog({
             <X size={18} />
           </button>
         </header>
-        {revision && node.revision && revision !== node.revision && <div className="syncIssue" role="alert">
+        {stale && <div className="syncIssue" role="alert">
           节点信息或凭据已改变。请保留需要的输入，关闭并重新打开节点设置。
         </div>}
         <DialogSwitcher label="节点设置分类" active={page} select={select} disabled={busy}
           options={[["node-info", "节点信息"], ["node-agent", "Agent 管理"], ["node-access", "凭据与删除"]]} />
+        {!stale && page !== "node-info" && controllerChanged && <p className="formNotice" role="status">
+          主控地址尚未保存。安装命令和升级计划仍使用已保存的地址。
+        </p>}
         <form id="node-info" hidden={page !== "node-info"} className="gridForm" onSubmit={save}>
           {node.status === "offline" && <div className="offlineNotice">
             <span>节点已离线 · {node.last_seen_at ? `上次心跳 ${formatDateTime(node.last_seen_at)}` : "尚未上报心跳"}</span>
@@ -171,6 +173,10 @@ export default function NodeSettingsDialog({
               defaultValue={topology}
               placeholder={endpoints[0] || "选择或输入展示地址"} />
           </Field>
+          <Field label="Agent 主控地址" hint="用于安装和升级，留空跟随系统设置。保存不会更改节点本地配置，请与 Agent 实际使用的地址保持一致。" wide>
+            <input name="agent_controller_url" disabled={busy} value={controller} onChange={(event) => setController(event.currentTarget.value)}
+              maxLength={255} spellCheck={false} autoCapitalize="none" placeholder={normalizeControllerUrl(inheritedController) ?? "当前没有可用的系统地址"} />
+          </Field>
           <Field label="GitHub 代理 URL" hint="下载 Agent 和插件时使用，留空直接访问 GitHub。" wide>
             <input name="github_proxy_url" disabled={busy} placeholder="https://gh-proxy.example.com/" defaultValue={node.github_proxy_url || ""} />
           </Field>
@@ -184,7 +190,7 @@ export default function NodeSettingsDialog({
                 <h3>Agent 升级</h3>
                 <p className="muted">{nodeSystemLabel(node)} · {node.agent_version || "未知版本"}</p>
               </div>
-              <button type="button" className="secondary" disabled={loading || updating} onClick={() => void readPlan()}>
+              <button type="button" className="secondary" disabled={stale || loading || updating} onClick={() => void refreshPlan()}>
                 <RefreshCw size={15} className={loading ? "spinning" : ""} />刷新升级计划
               </button>
             </div>
@@ -259,12 +265,13 @@ export default function NodeSettingsDialog({
           </section>}
           <section className="modalSection" hidden={!!retirement}>
             <h3><KeyRound size={17} />Agent 凭据</h3>
-            {token ? <AgentCredentials nodeId={node.id} token={token} controllerUrl={controllerUrl}
-              defaultOpenWrt={nodeServiceManager(node) === "openwrt-uci"} notify={notify} />
+            {credentials ? <AgentCredentials nodeId={node.id} {...credentials}
+              defaultOpenWrt={nodeServiceManager(node) === "openwrt-uci" || node.agent_platform?.is_openwrt === true} notify={notify} />
               : <p className="muted">主控不保留明文令牌。重新安装 Agent 时可轮换令牌。</p>}
             {confirm === "rotate-token" ? (
               <div className="confirmAction" role="group" aria-label="确认轮换令牌">
                 <p>轮换后，{node.name} 的旧令牌会立即失效。需在该节点更新令牌才能重新连接。</p>
+                {!normalizeControllerUrl(savedController) && <p>当前没有可用的主控地址。轮换后只能查看令牌，可先在节点信息中保存主控地址。</p>}
                 <button type="button" className="secondary" disabled={busy} onClick={() => setConfirm(null)}>取消</button>
                 <button type="button" className="danger" disabled={busy} onClick={() => run("rotate-token", rotate)}>
                   {busy ? "轮换中…" : "确认轮换"}

@@ -1,11 +1,14 @@
 /** 节点必须能访问此地址。与安装器一致，只接受 HTTP(S) 主机和可选端口。 */
 export function normalizeControllerUrl(value: string): string | null {
   const text = value.trim();
-  const origin = /^https?:\/\/(?:[a-z0-9_][a-z0-9_.-]*|\[[a-f0-9:.]+\])(?::[0-9]+)?\/?$/i;
-  if (text.length > 255 || !origin.test(text)) return null;
+  const origin = /^https?:\/\/([a-z0-9_][a-z0-9_.-]*|\[[a-f0-9:.]+(?:%[a-z0-9_.-]+)?\])(?::[0-9]+)?\/?$/i.exec(text);
+  if (text.length > 255 || text.includes("..") || !origin) return null;
   try {
-    const url = new URL(text);
-    if (!url.hostname || url.hostname.includes("..") || (url.port && Number(url.port) < 1)) return null;
+    // 浏览器 URL 解析器不接受 IPv6 作用域。仅在语法检查时移除，交给节点时保留原文。
+    const url = new URL(text.replace(/%[a-z0-9_.-]+(?=\])/i, ""));
+    if (!url.hostname || (url.port && Number(url.port) < 1)) return null;
+    // 拒绝被浏览器自动展开的缩写、八进制等 IPv4 写法。
+    if (/^[0-9.]+$/.test(url.hostname) && url.hostname !== origin[1].replace(/\.$/, "")) return null;
     return text.replace(/\/$/, "").replace(/^https?:/i, url.protocol);
   } catch {
     return null;

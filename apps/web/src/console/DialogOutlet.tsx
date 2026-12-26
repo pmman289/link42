@@ -95,7 +95,8 @@ export function DialogOutlet({ target, open, account, theme, navigation, layout,
           }} />
       );
     case "editNode":
-      return editing && <NodeEditor key={editing.id} node={editing} controllerUrl={controllerUrl} close={close}
+      // 构建时的地址只能用于预填。旧节点的安装命令与升级任务必须继承主控实际保存的地址。
+      return editing && <NodeEditor key={editing.id} node={editing} controllerUrl={settings.data?.controller_url ?? ""} close={close}
         removed={() => {
           close();
           directory.patch((items) => items.filter((item) => item.id !== editing.id));

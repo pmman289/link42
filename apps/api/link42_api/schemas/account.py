@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import ipaddress
+import re
 from urllib.parse import urlparse
 
 from pydantic import BaseModel, Field, field_validator
@@ -69,7 +71,21 @@ class ControllerSettingsUpdate(BaseModel):
             raise ValueError("controller URL is required")
         if urlparse(validated).path not in {"", "/"}:
             raise ValueError("controller URL must not contain a path")
-        return validated
+        url = validated.removesuffix("/")
+        match = re.fullmatch(
+            r"(https?)://([a-z0-9_][a-z0-9_.-]*|\[[a-f0-9:.]+(?:%[a-z0-9_.-]+)?\])(:[0-9]+)?",
+            url, re.IGNORECASE | re.ASCII,
+        )
+        if not match or len(url) > 255 or ".." in url:
+            raise ValueError("invalid agent controller URL")
+        host = match[2].removesuffix(".")
+        # 浏览器会把缩写、十六进制等数字主机解释成另一个 IPv4 地址。
+        if re.fullmatch(r"[0-9]+|0[xX][a-fA-F0-9]*", host.rsplit(".", 1)[-1]):
+            try:
+                ipaddress.IPv4Address(host)
+            except ValueError as exc:
+                raise ValueError("invalid agent controller URL") from exc
+        return f"{match[1].lower()}://{match[2]}{match[3] or ''}"
 
     @field_validator("username", "site_title")
     @classmethod

@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { api, revisionHeaders } from "../api";
 import { useNetwork } from "../console/useNetwork";
 import { useNotify, useOperations } from "../console/useOperations";
-import { formatTaskResultForUser, translateApiDetail } from "../errors";
+import { formatTaskResultForUser, formatUserError, translateApiDetail } from "../errors";
 import { mimicPluginStatus } from "../nodePlatform";
 import NodeSettingsDialog from "../NodeSettingsDialog";
 import { pollAgentTask } from "../pollAgentTask";
@@ -10,20 +10,35 @@ import { RequestGeneration } from "../requestGeneration";
 import type { AgentUpgradePlan, NodeItem, TaskRequestResult } from "../types";
 
 type Props = { node: NodeItem; controllerUrl: string; close: () => void; removed: () => void };
+type UpgradePreview = { plan?: AgentUpgradePlan; loading?: boolean; error?: string };
 
 export default function NodeEditor({ node, controllerUrl, close, removed }: Props) {
   const { directory, saveNode } = useNetwork();
   const notify = useNotify();
   const { pending, run, lifetime } = useOperations(true);
-  const [plan, setPlan] = useState<AgentUpgradePlan | null>(null);
+  const [preview, setPreview] = useState<UpgradePreview>({});
   const [revision, setRevision] = useState(node.revision);
+  const plan = revision === node.revision ? preview.plan ?? null : null;
   const plans = useMemo(() => new RequestGeneration(), []);
   const base = "/api/nodes/" + node.id;
   useEffect(() => () => plans.invalidate(), [plans]);
 
   async function refreshPlan() {
-    const next = await plans.latest(() => api<AgentUpgradePlan>(base + "/agent/upgrade-plan"));
-    if (next) setPlan(next);
+    setPreview({ loading: true });
+    try {
+      const next = await plans.latest(() => api<AgentUpgradePlan>(base + "/agent/upgrade-plan"));
+      if (next) setPreview({ plan: next });
+    } catch (error) {
+      setPreview({ error: formatUserError(error) });
+    }
+  }
+
+  function saved(updated: NodeItem) {
+    // 旧地址对应的命令不能在保存后再次出现，即使上一次预览尚未返回。
+    plans.invalidate();
+    setPreview({});
+    setRevision(updated.revision);
+    saveNode(updated);
   }
 
   async function remove(retirement?: { name: string; revision: string }) {
@@ -72,8 +87,9 @@ export default function NodeEditor({ node, controllerUrl, close, removed }: Prop
   }
 
   return <NodeSettingsDialog node={node} controllerUrl={controllerUrl} plan={plan} refreshPlan={refreshPlan}
+    loading={!!preview.loading} loadError={preview.error}
     copyCommand={copyCommand} upgrade={() => request("Agent 升级")} installMimic={() => request("mimic 安装")}
     pending={pending} run={(key, callback) => void run(key, callback)} revision={revision}
-    saved={(updated) => { setRevision(updated.revision); saveNode(updated); }} remove={remove}
+    saved={saved} remove={remove}
     notify={notify} close={close} />;
 }

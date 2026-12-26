@@ -38,6 +38,34 @@ it("只在旧节点没有入口字段时回退到主机名和独立地址", () =
   for (const field of ["hostname", "management_ip", "public_ip", "controller_url"]) expect(payload).not.toHaveProperty(field);
 });
 
+it("创建时保存安装地址，编辑时区分未提交、设定节点地址和恢复系统设置", () => {
+  const form = draft("edge.example.org");
+  expect(nodeFormPayload(form, []).agent_controller_url).toBe("https://panel.example.org");
+  expect(nodeFormPayload(form, [])).not.toHaveProperty("controller_url");
+  const edit = () => nodeFormPayload(form, existing.endpoint_ips, existing);
+  expect(edit()).not.toHaveProperty("agent_controller_url");
+  form.set("agent_controller_url", "  https://[2001:db8::2]:443  ");
+  expect(edit().agent_controller_url).toBe("https://[2001:db8::2]:443");
+  form.set("agent_controller_url", " ");
+  expect(edit().agent_controller_url).toBeNull();
+  expect(validateFormData(form, nodeEditFormRule, { endpointIps: [] })).toEqual([]);
+  form.set("controller_url", "");
+  expect(validateFormData(form, nodeCreateFormRule, { endpointIps: [] })[0].field).toBe("controller_url");
+});
+
+it("创建和编辑使用同一主控地址规则，允许带接口作用域的 IPv6", () => {
+  const form = draft("edge.example.org");
+  for (const [key, rule] of [["controller_url", nodeCreateFormRule], ["agent_controller_url", nodeEditFormRule]] as const) {
+    const issues = () => validateFormData(form, rule, { endpointIps: [] });
+    for (const url of ["https://user@host", "https://host/path", "https://host:0", "https://host?", "http://127.1"]) {
+      form.set(key, url);
+      expect(issues()[0].field).toBe(key);
+    }
+    form.set(key, "http://[fe80::1%br-lan]:8123");
+    expect(issues()).toEqual([]);
+  }
+});
+
 it("长域名保存在入口列表，兼容字段只镜像能容纳的短地址", () => {
   const domain = "a".repeat(60) + ".example.org";
   const payload = nodeFormPayload(draft(domain), []);

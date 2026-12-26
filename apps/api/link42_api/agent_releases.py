@@ -192,19 +192,14 @@ def _asset_available(asset: dict) -> bool:
         return False
 
 
-def controller_url_for_agent(db: Session) -> str:
-    """返回 Agent 访问主控时应使用的 URL。"""
+def controller_url_for_agent(db: Session, node: models.Node | None = None) -> str:
+    """只有未指定地址的节点才继承系统设置。无效的地址不能静默换成其他来源。"""
 
+    url = node.agent_controller_url if node is not None else None
+    if url is None:
+        url = get_setting(db, SETTING_CONTROLLER_URL)
     try:
-        url = schemas.ControllerSettingsUpdate.validate_controller_url(
-            get_setting(db, SETTING_CONTROLLER_URL) or ""
-        ).rstrip("/")
-        if ".." in url or not re.fullmatch(
-            r"https?://(?:[a-zA-Z0-9_][a-zA-Z0-9_.-]*|\[[a-fA-F0-9:.]+(?:%[a-zA-Z0-9_.-]+)?\])(?::[0-9]+)?",
-            url, re.IGNORECASE | re.ASCII,
-        ):
-            return ""
-        return url
+        return schemas.ControllerSettingsUpdate.validate_controller_url(url or "")
     except ValueError:
         return ""
 
@@ -212,7 +207,7 @@ def controller_url_for_agent(db: Session) -> str:
 def build_agent_manual_upgrade_command(node: models.Node, target_version: str | None, db: Session) -> str | None:
     """生成旧 Agent 可执行的覆盖安装命令。"""
 
-    controller_url = controller_url_for_agent(db)
+    controller_url = controller_url_for_agent(db, node)
     if not controller_url or (
         target_version and target_version != "latest"
         and (len(target_version) > 32 or not _RELEASE_VERSION.fullmatch(target_version))
@@ -261,7 +256,7 @@ def build_agent_upgrade_plan(
         return plan("unavailable", "目标版本格式无效，请核对 Agent 发布清单")
     manual_command = build_agent_manual_upgrade_command(node, selected_version, db)
     if not manual_command:
-        return plan("unavailable", "请先在系统设置中配置节点可访问的主控地址")
+        return plan("unavailable", "请先在节点信息或系统设置中配置节点可访问的主控地址")
     if not isinstance(release, dict):
         return plan("unavailable", "主控缺少目标版本 Agent 资产")
 
@@ -302,6 +297,13 @@ def build_agent_upgrade_plan(
 
     if not force and node.agent_version and parse_version(node.agent_version) >= parse_version(selected_version):
         return plan("none", "当前 Agent 已是目标版本或更高版本")
+    # 0.6.34 主控附带的 Agent 是 0.6.28。旧升级器拒绝 OpenWrt 的 /var 符号链接，
+    # 必须先在节点本地用安装器迁移升级目录。force 也不能修复旧升级器。
+    if (
+        manager == "openwrt-uci" and parse_version(node.agent_version) <= (0, 6, 34)
+        and parse_version(selected_version) >= (0, 7, 0)
+    ):
+        return manual("旧版 OpenWrt Agent 无法使用默认升级目录，请在节点上以 root 手动覆盖安装")
     if not is_node_online(node):
         return manual("节点离线，只能手动覆盖安装")
     if source and manager != "openwrt-uci":
@@ -354,7 +356,7 @@ def agent_upgrade_snapshot_error(db: Session, node: models.Node, task: models.Ag
     asset = plan.matched_asset
     if (
         payload.get("platform", platform) != platform
-        or payload.get("download_url") != agent_release_download_url(controller_url_for_agent(db), version, platform)
+        or payload.get("download_url") != agent_release_download_url(controller_url_for_agent(db, node), version, platform)
         or payload.get("sha256") != asset.sha256
         or payload.get("size") != asset.size
         or payload.get("upgrade_mode", "binary") != asset.install_mode

@@ -1,7 +1,14 @@
 import { formText, splitList, submittedEndpoints, uniqueList } from "./formValues";
-import type { NodeItem } from "./types";
+import type { NodeCreateResult, NodeItem } from "./types";
 
 type NodeAddresses = Pick<NodeItem, "endpoint_ips" | "hostname" | "public_ip" | "management_ip">;
+
+/** 旧主控没有此字段。新主控明确返回 null 时不能回退到浏览器缓存的地址。 */
+export function issuedControllerUrl(result: NodeCreateResult, fallback: string): string {
+  return result.effective_controller_url === undefined
+    ? result.node.agent_controller_url ?? fallback
+    : result.effective_controller_url ?? "";
+}
 
 /** 入口列表来自用户配置。旧节点尚无入口列表时才用上报字段补齐。 */
 export function nodeEndpointOptions(node: NodeAddresses): string[] {
@@ -15,12 +22,14 @@ export function nodeFormPayload(form: FormData, entries: string[], existing?: No
   const primary = endpoints[0] || null;
   const legacy = primary && primary.length <= 64 ? primary : null;
   const previous = existing?.endpoint_ips?.[0];
+  const controller = existing ? "agent_controller_url" : "controller_url";
   return {
     name: formText(form, "name"),
     region: formText(form, "region") || null,
     endpoint_ips: endpoints,
     internal_ipv4s: splitList(formText(form, "internal_ipv4s")),
     topology_endpoint: formText(form, "topology_endpoint") || primary,
+    ...(form.has(controller) ? { agent_controller_url: formText(form, controller) || null } : {}),
     ...(!existing || existing.management_ip === previous ? { management_ip: legacy } : {}),
     ...(!existing || existing.public_ip === previous ? { public_ip: legacy } : {}),
     ...(existing ? { github_proxy_url: formText(form, "github_proxy_url") || null } : {}),

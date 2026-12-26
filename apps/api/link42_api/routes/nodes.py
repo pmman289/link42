@@ -12,6 +12,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
 from .. import models, schemas
+from ..agent_releases import controller_url_for_agent
 from ..database import ensure_sqlite_transaction, get_db
 from ..database_results import affected_rows
 from ..interface_lifecycle import require_node_cleanup_finished
@@ -25,6 +26,16 @@ from ..write_conflicts import flush_unique_or_conflict
 
 router = APIRouter(tags=["节点"])
 logger = logging.getLogger(__name__)
+
+
+def _issued_credentials(db: Session, node: models.Node, token: str) -> schemas.NodeCreateResult:
+    """与签发令牌使用同一事务，浏览器不必用缓存的全局地址拼接安装命令。"""
+
+    return schemas.NodeCreateResult(
+        node=node_read_with_runtime_status(node),
+        agent_token=token,
+        effective_controller_url=controller_url_for_agent(db, node) or None,
+    )
 
 
 @router.post("/api/nodes", response_model=schemas.NodeCreateResult)
@@ -44,13 +55,14 @@ def create_node(payload: schemas.NodeCreate, db: Session = Depends(get_db)) -> s
         endpoint_ips=payload.endpoint_ips,
         topology_endpoint=(payload.topology_endpoint or "").strip() or (payload.endpoint_ips[0] if payload.endpoint_ips else None),
         github_proxy_url=payload.github_proxy_url,
+        agent_controller_url=payload.agent_controller_url,
         status="offline",
         agent_token_hash=hash_token(token),
     )
     node.internal_ipv4s = payload.internal_ipv4s
     db.add(node)
     flush_unique_or_conflict(db, "node name already exists")
-    result = schemas.NodeCreateResult(node=node_read_with_runtime_status(node), agent_token=token)
+    result = _issued_credentials(db, node, token)
     db.commit()
     logger.info("创建节点 node_id=%s name=%s region=%s", result.node.id, result.node.name, result.node.region)
     return result
@@ -248,7 +260,7 @@ def rotate_agent_token(
     token = generate_token("l42agent")
     node.agent_token_hash = hash_token(token)
     db.flush()
-    result = schemas.NodeCreateResult(node=node_read_with_runtime_status(node), agent_token=token)
+    result = _issued_credentials(db, node, token)
     db.commit()
     logger.warning("轮换节点 Agent token node_id=%s name=%s", result.node.id, result.node.name)
     return result

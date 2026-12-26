@@ -10,6 +10,7 @@ export type NodeItem = {
   internal_ipv4s: string[];
   topology_endpoint: string | null;
   github_proxy_url: string | null;
+  agent_controller_url?: string | null;
   topology_x: number | null;
   topology_y: number | null;
   topology_locked: boolean;
@@ -383,6 +384,7 @@ export type ImportCandidate = {
 export type NodeCreateResult = {
   node: NodeItem;
   agent_token: string;
+  effective_controller_url?: string | null;
 };
 
 export type LoginResult = {

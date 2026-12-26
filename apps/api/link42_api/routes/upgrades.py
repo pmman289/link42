@@ -6,6 +6,7 @@ import logging
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException
+from link42_common.time import utc_now
 from sqlalchemy.orm import Session
 
 from .. import models, schemas
@@ -20,6 +21,7 @@ from ..node_runtime import require_task_supported
 from ..node_tasks import enqueue_node_task, lock_node
 from ..revisions import RevisionHeader, check_revision, node_revision
 from ..schemas.validation import PathId
+from ..task_lifecycle import fail_active_task
 from ..task_summary import summarize_agent_task
 from ..upgrade_progress import WAITING_FOR_RESTART, observe_upgrade
 
@@ -61,11 +63,11 @@ def request_agent_upgrade(
     if plan.upgrade_mode != "self_upgrade" or not plan.target_version or not plan.matched_platform or not plan.matched_asset:
         raise HTTPException(status_code=409, detail=plan.reason or "agent self upgrade is not available")
     require_task_supported(node, "agent.self_upgrade")
-    controller_url = controller_url_for_agent(db)
+    controller_url = controller_url_for_agent(db, node)
     if not controller_url:
         raise HTTPException(status_code=400, detail="controller url is required before agent upgrade")
     asset = plan.matched_asset
-    task = models.AgentTask(
+    requested = models.AgentTask(
         node_id=node_id,
         type="agent.self_upgrade",
         dedup_key=f"node:{node_id}:agent.self_upgrade",
@@ -85,7 +87,15 @@ def request_agent_upgrade(
             "rollback": True,
         },
     )
-    task, created = enqueue_node_task(db, task)
+    task, created = enqueue_node_task(db, requested)
+    if not created and task.payload.get("download_url") != requested.payload["download_url"]:
+        # 同版本重试时不能复用仍指向旧主控的任务。已被领取的任务必须等它结束。
+        if task.status != "pending" or not fail_active_task(
+            db, task, utc_now(), {"error": "升级下载地址已变化，已替换未领取的升级任务"},
+            expected_status="pending",
+        ):
+            raise HTTPException(status_code=409, detail="旧升级任务已在执行，请等待结束后重试")
+        task, created = enqueue_node_task(db, requested)
     if not created:
         response = schemas.TaskRequestResult(task_id=task.id, status=task.status, message="升级任务已存在")
         db.commit()
