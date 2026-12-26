@@ -46,8 +46,8 @@ export function ManagedForm(props: Props) {
   const multi = configs.data?.some(multiplePeerImport) || remote.data?.some(multiplePeerImport);
   const localConfig = localOptions.find((item) => item.id === localId);
   const remoteConfig = remoteOptions.find((item) => item.id === remoteId);
-  const localPeer = useResource<PeerItem | null>(replacementPath(localConfig?.id ?? null));
-  const remotePeer = useResource<PeerItem | null>(replacementPath(remoteConfig?.id ?? null));
+  const localPeer = useResource<PeerItem | null>(replacementPath(localConfig?.id ?? null), undefined, localConfig?.revision);
+  const remotePeer = useResource<PeerItem | null>(replacementPath(remoteConfig?.id ?? null), undefined, remoteConfig?.revision);
   const localImport = { config: localConfig, peer: localPeer.data };
   const peerImport = { config: remoteConfig, peer: remotePeer.data };
   const draft = managedDraft({ node, peerNode, link, localImport, peerImport, localImportPeerId });

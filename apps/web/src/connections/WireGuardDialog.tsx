@@ -22,11 +22,19 @@ import { useWireGuardRuntime } from "./useWireGuardRuntime";
 type Props = { node: NodeItem; config: ConfigItem; open: OpenDialog };
 type Operation = "local" | "peer" | "managed" | "generate" | "confirm" | "sync" | "start" | "stop" | "delete";
 
-export default function WireGuardDialog({ node, config, open }: Props) {
+export default function WireGuardDialog(props: Props) {
+  // 接管后重建编辑器和删除确认。已确认的部署仍属于这份配置，需要继续跟踪结果。
+  const deployment = useDeploymentPlan(useNotify());
+  return <WireGuardEditor key={String(props.config.managed)} {...props} deployment={deployment} />;
+}
+
+function WireGuardEditor({ node, config, open, deployment }: Props & {
+  deployment: ReturnType<typeof useDeploymentPlan>;
+}) {
   const { configs, candidates, saveConfig, refreshLinks } = useNetwork();
   const notify = useNotify();
   const { run, busy, pending } = useOperations<Operation>();
-  const { plan, clearPlan, requestPlan, deploying } = useDeploymentPlan(notify);
+  const { plan, clearPlan, requestPlan, deploying } = deployment;
   const details = useWireGuardDetails(config);
   const { managedLink, detailsReady, detailsError, revision } = details;
   const { path, localOnline, online, managed, peerNode, peerStatus, status } =

@@ -13,6 +13,16 @@ afterEach(() => {
 });
 
 describe("工作区资源", () => {
+  it("同一编号的导入接口被替换后不能将新 Peer 与旧选择组合", async () => {
+    const requests = pendingReads();
+    const resource = new Resource("/api/wireguard/configs/1/peer", undefined, "selected");
+    const read = resource.refresh();
+    requests[0].respond(Response.json({ name: "other" }, { headers: { "X-Link42-Revision": "replaced" } }));
+    await read;
+    expect(resource.snapshot().data).toBeUndefined();
+    expect(resource.snapshot().error).toContain("重新选择");
+  });
+
   it("共享同一读取，手动刷新可抢先完成，晚到的未授权响应不会影响会话", async () => {
     const requests = pendingReads();
     const dispatchEvent = vi.fn();

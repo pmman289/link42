@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { api, authRequests, AUTH_EXPIRED_EVENT } from "./api";
+import { api, apiWithRevision, authRequests, AUTH_EXPIRED_EVENT, revisionHeaders } from "./api";
 import { formatApiError, formatPluginTaskError } from "./errors";
 import { StaleRequestError } from "./requestGeneration";
 import { formatDateTime, parseApiDate } from "./dateTime";
@@ -11,6 +11,23 @@ afterEach(() => {
 });
 
 describe("API 请求", () => {
+  it("从同次响应读取版本，空响应也更新后续写入条件", async () => {
+    const fetch = vi.fn()
+      .mockResolvedValueOnce(Response.json({ id: 1 }, { headers: { "X-Link42-Revision": "old" } }))
+      .mockResolvedValueOnce(new Response(null, { status: 204, headers: { "X-Link42-Revision": "new" } }))
+      .mockResolvedValueOnce(Response.json({ detail: "resource revision changed" }, { status: 412 }));
+    vi.stubGlobal("fetch", fetch);
+    const initial = await apiWithRevision("/api/items/1");
+    expect(initial).toEqual({ data: { id: 1 }, revision: "old" });
+    const saved = await apiWithRevision("/api/items/1", { method: "PATCH", headers: revisionHeaders(initial.revision) });
+    expect(saved).toEqual({ data: undefined, revision: "new" });
+    expect(new Headers(fetch.mock.calls[1][1].headers).get("X-Link42-If-Revision")).toBe("old");
+    await expect(api("/api/items/1", { method: "DELETE", headers: revisionHeaders(saved.revision) }))
+      .rejects.toThrow(/重新打开核对/);
+    expect(fetch).toHaveBeenCalledTimes(3);
+    expect(revisionHeaders(null)).toEqual({});
+  });
+
   it("调用者主动终止与会话切换一样丢弃解析中的正文", async () => {
     const controller = new AbortController();
     const fetch = vi.fn().mockResolvedValue({

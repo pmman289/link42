@@ -1,4 +1,4 @@
-import { api } from "../api";
+import { api, apiWithRevision } from "../api";
 import { formatUserError } from "../errors";
 import { StaleRequestError } from "../requestGeneration";
 
@@ -18,6 +18,7 @@ export class Resource<T> {
   constructor(
     readonly path: string | null,
     private merge?: (current: T, incoming: T) => T,
+    private revision?: string | null,
   ) {
     this.state = { error: "", loading: !!path };
   }
@@ -66,7 +67,11 @@ export class Resource<T> {
 
   private async read(path: string, signal: AbortSignal) {
     try {
-      const incoming = await api<T>(path, { signal });
+      const response = this.revision ? await apiWithRevision<T>(path, { signal }) : null;
+      if (response && response.revision !== this.revision) {
+        throw new Error("接口已发生变化，请刷新列表后重新选择。");
+      }
+      const incoming = response ? response.data : await api<T>(path, { signal });
       if (signal.aborted) return;
       const { data } = this.state;
       this.update({
