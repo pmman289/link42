@@ -17,6 +17,8 @@ from .commands import interface_is_absent, require_cleanup_success
 from .openwrt_network import (
     OPENWRT_NETWORK_CONFIG,
     OPENWRT_NETWORK_CONFIG_MAX_BYTES as OPENWRT_NETWORK_CONFIG_MAX_BYTES,
+    NetworkTransition,
+    command_summary,
     network_sections,
     protect_network_file,
     read_network,
@@ -642,19 +644,31 @@ def openwrt_apply_gre_commands(config: dict[str, Any], *, autostart: bool = True
     return [*cleanup, *commands, [uci_command(), "commit", "network"]]
 
 
-def run_openwrt_gre_commands(commands: list[list[str]]) -> list[dict[str, Any]]:
+def run_openwrt_gre_commands(
+    commands: list[list[str]], transition: NetworkTransition | None = None,
+) -> list[dict[str, Any]]:
     """仅忽略 ifdown 已确认的设备不存在。已查明的旧 section 删除失败时不能继续。"""
 
     results: list[dict[str, Any]] = []
     if not commands:
         return results
     with uci_changes(run_command, uci_command()):
+        expected: dict[str, bool] = {}
+        if transition is not None:
+            for command in commands:
+                if command[0] in (transition.ifup, transition.ifdown):
+                    expected[command[1]] = command[0] == transition.ifup
+            transition.capture(list(reversed(expected)))
         for command in commands:
             stopping = command[0] == ifdown_command()
+            if transition is not None and (stopping or command[0] == transition.ifup):
+                transition.touched = True
             result = run_command(command, allow_failure=stopping)
             if stopping:
                 require_cleanup_success(result)
             results.append(result)
+        if transition is not None:
+            transition.verify(expected)
     return results
 
 
@@ -667,9 +681,20 @@ def _configure_openwrt_gre(
     name = config["interface_name"]
     path = gre_config_path(name, config_dir)
     response = {"changed": True, "service_backend": "openwrt-uci", "config_path": str(path)}
-    with nullcontext() if dry_run else protect_network_file(OPENWRT_NETWORK_CONFIG):
+    transition = NetworkTransition(run_command, uci_command(), ifup_command(), ifdown_command()) if start else None
+    with nullcontext() if dry_run else protect_network_file(OPENWRT_NETWORK_CONFIG, transition):
         commands = openwrt_apply_gre_commands(config)
         if start:
+            previous = config.get("previous_interface_name")
+            if previous and previous != name:
+                # 旧隧道与新隧道可能使用同一组外层地址和 key，必须在同次 UCI 提交中切换。
+                cleanup = openwrt_delete_gre_config_commands(previous)
+                owned = {command[-1] for command in cleanup}
+                stop = [
+                    [ifdown_command(), section] for section in (openwrt_gre_addr_section(previous), previous)
+                    if f"network.{section}" in owned
+                ]
+                commands = [*stop, *cleanup, *commands]
             address = openwrt_gre_addr_section(name)
             commands.extend([
                 [ifdown_command(), address], [ifdown_command(), name],
@@ -681,12 +706,12 @@ def _configure_openwrt_gre(
         old_content = read_gre_config_snapshot(path)
         write_gre_config(config, config_dir)
         try:
-            response["commands"] = run_openwrt_gre_commands(commands)
+            response.update(command_summary(run_openwrt_gre_commands(commands, transition)))
+            if start:
+                response["previous_config_cleanup"] = delete_gre_config_file(config.get("previous_interface_name"), config_dir)
         except Exception:
             restore_gre_config(path, old_content)
             raise
-    if start:
-        response["previous_config_cleanup"] = delete_openwrt_gre_config_file(config.get("previous_interface_name"), config_dir)
     return response
 
 
@@ -717,8 +742,9 @@ def stop_openwrt_gre_interface(interface_name: str, dry_run: bool = False) -> di
     response = {"changed": bool(commands), "service_backend": "openwrt-uci", "runtime_status": "stopped"}
     if dry_run:
         return {**response, "dry_run": True, "commands": commands}
-    with protect_network_file(OPENWRT_NETWORK_CONFIG):
-        return {**response, "commands": run_openwrt_gre_commands(commands)}
+    transition = NetworkTransition(run_command, uci_command(), ifup_command(), ifdown_command())
+    with protect_network_file(OPENWRT_NETWORK_CONFIG, transition):
+        return {**response, **command_summary(run_openwrt_gre_commands(commands, transition))}
 
 
 def delete_openwrt_gre_config_file(interface_name: str | None, config_dir: str | None = None, dry_run: bool = False) -> dict[str, Any]:
@@ -743,7 +769,7 @@ def delete_openwrt_gre_config_file(interface_name: str | None, config_dir: str |
         except Exception:
             restore_gre_config(path, old_content)
             raise
-    return {**config, "service_backend": "openwrt-uci", "commands": results}
+    return {**config, "service_backend": "openwrt-uci", **command_summary(results)}
 
 
 def gre_systemd_start_commands(config: dict[str, Any]) -> list[list[str]]:

@@ -1491,6 +1491,8 @@ def test_openwrt_gre_start_writes_uci_and_reloads_netifd(monkeypatch, tmp_path: 
         """记录 OpenWrt GRE 启动时调用的 UCI 和 netifd 命令。"""
 
         commands.append((command, allow_failure))
+        if command[0] == "ifstatus":
+            return command_result(command, stdout='{"up": true}')
         if command == ["/sbin/uci", "-q", "show", "network"]:
             return command_result(command, stdout="network.old_r4_0.link42_gre_name='gre_ab'\n")
         return command_result(command)
@@ -1597,7 +1599,7 @@ def test_openwrt_gre_ipv6_writes_grev6_fields_and_reads_gre6_device(monkeypatch,
         commands.append(command)
         if command == ["/sbin/uci", "-q", "show", "network"]:
             return command_result(command, stdout="")
-        if command == ["ifstatus", "gre6_ab"]:
+        if command in (["ifstatus", "gre6_ab"], ["ifstatus", "gre6_ab_addr"]):
             return command_result(command, stdout='{"up": true}\n')
         if command == ["/sbin/ip", "link", "show", "dev", "gre6-gre6_ab"]:
             return command_result(command, stdout="9: gre6-gre6_ab@NONE: <POINTOPOINT,NOARP,UP> state UNKNOWN\n")
@@ -3435,6 +3437,8 @@ def test_openwrt_apply_restores_network_file_when_ifup_fails(tmp_path: Path, mon
         commands.append(command)
         if command == ["ifup", "wg0"]:
             raise RuntimeError("ifup failed")
+        if command == ["ifstatus", "wg0"]:
+            return command_result(command, stdout='{"up": false}')
         if command == ["uci", "-q", "show", "network"]:
             return command_result(command)
         return command_result(command)
@@ -4035,6 +4039,8 @@ def test_apply_config_uses_openwrt_uci_backend(tmp_path: Path, monkeypatch) -> N
             ))
         if command == ["uci", "add", "network", "wireguard_wg0"]:
             return command_result(command, stdout="cfg123\n")
+        if command == ["ifstatus", "wg0"]:
+            return command_result(command, stdout='{"up": true}')
         return command_result(command)
 
     use_service_binaries(monkeypatch, systemd=False, openrc=False, openwrt=True, wg_quick=False)

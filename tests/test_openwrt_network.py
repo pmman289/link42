@@ -1,10 +1,14 @@
 """OpenWrt UCI 缓冲区和磁盘文件的独立故障路径，所有系统命令均使用替身。"""
 
+import json
 import stat
 
 import pytest
 
-from link42_agent import gre, service_manager
+from link42_agent import gre, openwrt_network, service_manager
+from link42_agent.client import AgentClient
+from link42_agent.config import AgentConfig
+from link42_common.agent_protocol import AGENT_BODY_LIMIT, validate_agent_result_json
 
 
 WG = "[Interface]\nPrivateKey = fake\n"
@@ -22,6 +26,11 @@ class Commands:
         self.output = ""
         self.truncated = False
         self.failure = None
+        self.once = None
+        self.active = set()
+        self.up_noop = set()
+        self.snapshots = []
+        self.status_error = None
 
     def __call__(self, command, allow_failure):
         self.log.append(command)
@@ -33,7 +42,17 @@ class Commands:
         if command == ["uci", "commit", "network"]:
             self.path.write_bytes(b"partially written")
             self.path.chmod(0o600)
-        failed = command == self.failure
+        failed = command == self.failure or command == self.once
+        if command == self.once:
+            self.once = None
+        if command[0] == "ifstatus":
+            stdout = self.status_error or json.dumps({"up": command[1] in self.active})
+        if command[0] == "ifup" and not failed and command[1] not in self.up_noop:
+            self.active.add(command[1])
+        if command[0] == "ifdown" and not failed:
+            self.active.discard(command[1])
+        if command == ["ubus", "call", "network", "reload"]:
+            self.snapshots.append(self.path.read_bytes())
         if failed and not allow_failure:
             raise RuntimeError("simulated UCI failure")
         return {
@@ -51,6 +70,7 @@ def runner(tmp_path, monkeypatch):
     monkeypatch.setattr(service_manager, "OPENWRT_NETWORK_CONFIG", network)
     monkeypatch.setattr(gre, "OPENWRT_NETWORK_CONFIG", network)
     monkeypatch.setattr(gre, "run_command", commands)
+    monkeypatch.setattr(openwrt_network.time, "sleep", lambda _: None)
     for binary in ("uci", "ifup", "ifdown"):
         monkeypatch.setattr(gre, f"{binary}_command", lambda command=binary: command)
     return commands
@@ -143,3 +163,94 @@ def test_gre_stop_requires_an_owned_section(runner):
     assert ["ifdown", "gre0"] in runner.log
     assert ["ifdown", "gre0_addr"] not in runner.log
     assert ["uci", "-q", "set", "network.gre0.auto=0"] in runner.log
+
+
+@pytest.mark.parametrize(
+    ("protocol", "active", "failure"),
+    [
+        ("wireguard", {"wg0"}, ["ifup", "wg0"]),
+        ("wireguard", set(), ["ifup", "wg0"]),
+        ("gre", {"gre0", "gre0_addr"}, ["ifup", "gre0_addr"]),
+        ("gre", {"gre0"}, ["ifup", "gre0"]),
+        ("gre", set(), ["ifup", "gre0_addr"]),
+    ],
+)
+def test_rollback_restores_only_original_active_interfaces(runner, protocol, active, failure):
+    runner.active = {"wan", *active}
+    runner.once = failure
+    with pytest.raises(RuntimeError, match="simulated") as exc:
+        apply(runner, protocol)
+    assert "restore failed" not in str(exc.value)
+    assert runner.snapshots == [b"original\r\n"]
+    assert runner.active == {"wan", *active}
+    rollback = runner.log[runner.log.index(["ubus", "call", "network", "reload"]) + 1:]
+    assert [name for command, name in rollback if command == "ifup"] == sorted(active)
+    assert all("wan" not in command for command in runner.log)
+
+
+def test_cannot_confirm_recovery_after_second_error(runner):
+    runner.active.add("wg0")
+    runner.failure = ["ifup", "wg0"]
+    with pytest.raises(RuntimeError, match="simulated UCI failure.*runtime restore failed.*wg0"):
+        apply(runner, "wireguard")
+    assert runner.log.count(runner.failure) == 2
+    assert runner.path.read_bytes() == b"original\r\n"
+
+
+@pytest.mark.parametrize("protocol", ["wireguard", "gre"])
+@pytest.mark.parametrize("error", ["broken sensitive", '{"up":true,"pending":true}', '{"up":"false"}'])
+def test_unknown_or_unsettled_state_prevents_deployment(runner, protocol, error):
+    runner.status_error = error
+    with pytest.raises(RuntimeError, match="OpenWrt interface") as exc:
+        apply(runner, protocol)
+    assert "sensitive" not in str(exc.value)
+    assert not any({"set", "commit", "ifdown", "ifup", "reload"}.intersection(command) for command in runner.log)
+
+
+def test_failed_gre_stop_commit_restores_both_interfaces(runner):
+    runner.active.update(["gre0", "gre0_addr"])
+    runner.output = "network.gre0.link42_gre_name='gre0'\nnetwork.gre0_addr.link42_gre_name='gre0'"
+    runner.once = ["uci", "commit", "network"]
+    with pytest.raises(RuntimeError, match="simulated"):
+        gre.stop_openwrt_gre_interface("gre0")
+    assert runner.active == {"gre0", "gre0_addr"}
+    assert runner.snapshots == [b"original\r\n"]
+
+
+def test_gre_rename_restores_owned_sections_after_delayed_failure(runner):
+    runner.output = "network.old.link42_gre_name='old'\nnetwork.old_addr.link42_gre_name='old'"
+    runner.active.update(["old", "old_addr"])
+    runner.up_noop.add("gre0_addr")
+    config = {**GRE, "previous_interface_name": "old"}
+    saved = runner.path.parent / "old.json"
+    saved.write_text('{"interface_name":"old"}')
+    with pytest.raises(RuntimeError, match="did not settle: gre0_addr"):
+        gre.start_openwrt_gre_interface(config, str(runner.path.parent))
+    assert runner.active == {"old", "old_addr"}
+    assert saved.exists() and not (runner.path.parent / "gre0.json").exists()
+    assert runner.snapshots == [b"original\r\n"]
+    runner.log.clear()
+    runner.up_noop.clear()
+    result = gre.start_openwrt_gre_interface(config, str(runner.path.parent))
+    assert runner.log.count(["uci", "commit", "network"]) == 1
+    assert runner.active == {"gre0", "gre0_addr"}
+    assert not saved.exists() and result["previous_config_cleanup"]["deleted"]
+
+
+def test_full_gre_route_budget_executes_all_writes_and_reports_success(runner, monkeypatch):
+    routes = [f"10.{i}.0.0/16" for i in range(256)]
+    result = gre.start_openwrt_gre_interface({**GRE, "routes": routes}, str(runner.path.parent))
+    targets = [command for command in runner.log if ".target=" in command[-1] and "_r4_" in command[-1]]
+    assert len(targets) == 256
+    assert targets[-1][-1] == "network.gre0_r4_255.target=10.255.0.0"
+    assert result["command_count"] > 1280 and result["commands_truncated"]
+    assert result["runtime_status"] == "running"
+    validate_agent_result_json(result)
+    client = AgentClient(AgentConfig("http://controller", 1, "token"))
+    sent = []
+    monkeypatch.setattr(client, "_post_json", lambda path, data: sent.append((path, data)))
+    client.report_task(12, "succeeded", result)
+    assert len(sent) == 1 and sent[0][1]["status"] == "succeeded"
+    assert len(json.dumps(sent[0][1]).encode()) < AGENT_BODY_LIMIT
+    assert not client.pending_task_reports
+    client.close()

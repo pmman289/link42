@@ -10,6 +10,8 @@ from .commands import require_cleanup_success
 from .openwrt_network import (
     OPENWRT_NETWORK_CONFIG,
     OPENWRT_NETWORK_CONFIG_MAX_BYTES as OPENWRT_NETWORK_CONFIG_MAX_BYTES,
+    NetworkTransition,
+    command_summary,
     network_sections,
     protect_network_file,
     read_network,
@@ -347,16 +349,20 @@ class OpenWrtUciManager(ServiceManager):
         if any(not peer.public_key for peer in parsed.peers):
             raise ValueError("OpenWrt UCI deployment requires every Peer.PublicKey")
 
-        with protect_network_file(OPENWRT_NETWORK_CONFIG), uci_changes(self.run_command, "uci"):
+        transition = NetworkTransition(self.run_command, "uci", "ifup", "ifdown")
+        with protect_network_file(OPENWRT_NETWORK_CONFIG, transition), uci_changes(self.run_command, "uci"):
+            transition.capture([interface_name])
             commands = self._write_interface(interface_name, parsed)
+            transition.touched = True
             restart_result = self.restart(interface_name)
+            transition.verify({interface_name: True})
         return {
             "changed": True,
             "manager": self.name,
             "config_backend": "uci",
             "enable_on_boot": enable_on_boot,
             "warnings": parsed.warnings + [warning for peer in parsed.peers for warning in peer.warnings],
-            "commands": commands,
+            **command_summary(commands),
             "restart": restart_result,
         }
 
@@ -411,7 +417,7 @@ class OpenWrtUciManager(ServiceManager):
             commands = self._delete_existing_config(interface_name)
             if commands:
                 commands.append(self.run_command(["uci", "commit", "network"], False))
-        return {"changed": bool(commands), "manager": self.name, "commands": commands}
+        return {"changed": bool(commands), "manager": self.name, **command_summary(commands)}
 
     def _delete_existing_config(self, interface_name: str) -> list[dict[str, Any]]:
         """仅清理确认存在的 WireGuard 配置，保护同名的 LAN、WAN 和其他协议。"""
