@@ -55,7 +55,12 @@ def controller(tmp_path, monkeypatch):
             if self.path == "/slow":
                 self.server.started.set()
                 self.server.release.wait(3)
-            body = b'{"tasks":[],"monitors":[]}'
+            body = {
+                "/api/agent/register": b'{"status":"registered"}',
+                "/api/agent/heartbeat": b'{"status":"ok"}',
+                "/api/agent/tasks/poll": b'{"tasks":[]}',
+                "/api/agent/link-monitors/poll": b'{"monitors":[]}',
+            }.get(self.path, b'{"status":"recorded"}')
             self.send_response(403 if self.path == "/denied" else 200)
             if self.path == "/close":
                 self.send_header("Connection", "close")
@@ -174,11 +179,15 @@ def test_proxy_uses_cached_context_and_preserves_http_errors(monkeypatch):
     monkeypatch.setattr(request, "proxy_bypass", lambda host: False)
     seen = []
 
-    def denied(req, timeout, context):
+    def opener(context):
         seen.append(context)
+
+        return Mock(open=denied)
+
+    def denied(req, timeout):
         raise error.HTTPError(req.full_url, 403, "denied", {}, io.BytesIO(b"blocked"))
 
-    monkeypatch.setattr(request, "urlopen", denied)
+    monkeypatch.setattr("link42_agent.client.controller_opener", opener)
     client = AgentClient(AgentConfig("https://controller", 1, "token"))
     for _ in range(2):
         with pytest.raises(AgentHttpError) as caught:

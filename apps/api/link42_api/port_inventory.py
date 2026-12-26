@@ -6,8 +6,8 @@ from sqlalchemy.orm import Session
 
 from . import models, schemas
 from .database import ensure_sqlite_transaction, get_db
+from .schemas.validation import PathId
 from .write_conflicts import commit_unique_or_conflict, flush_unique_or_conflict
-
 
 router = APIRouter(prefix="/api/nodes/{node_id}/port-inventory")
 Entry = models.PortInventoryEntry
@@ -38,7 +38,7 @@ def _validate_port(db: Session, node_id: int, port: int) -> None:
 
 
 @router.get("", response_model=schemas.PortInventoryRead)
-def get_port_inventory(node_id: int, q: str | None = None, db: Session = Depends(get_db)) -> schemas.PortInventoryRead:
+def get_port_inventory(node_id: PathId, q: str | None = None, db: Session = Depends(get_db)) -> schemas.PortInventoryRead:
     """直接从查询结果生成响应，避免提交后逐条重新加载。"""
 
     setting = db.execute(
@@ -64,7 +64,7 @@ def get_port_inventory(node_id: int, q: str | None = None, db: Session = Depends
 
 @router.put("/range", response_model=schemas.PortInventorySettingRead)
 def update_port_inventory_range(
-    node_id: int,
+    node_id: PathId,
     payload: schemas.PortInventorySettingUpdate,
     db: Session = Depends(get_db),
 ) -> schemas.PortInventorySettingRead:
@@ -94,7 +94,7 @@ def _save_entry(db: Session, entry: Entry) -> schemas.PortInventoryEntryRead:
 
 @router.post("/entries", response_model=schemas.PortInventoryEntryRead)
 def create_port_inventory_entry(
-    node_id: int,
+    node_id: PathId,
     payload: schemas.PortInventoryEntryCreate,
     db: Session = Depends(get_db),
 ) -> schemas.PortInventoryEntryRead:
@@ -109,8 +109,8 @@ def create_port_inventory_entry(
 
 @router.patch("/entries/{entry_id}", response_model=schemas.PortInventoryEntryRead)
 def update_port_inventory_entry(
-    node_id: int,
-    entry_id: int,
+    node_id: PathId,
+    entry_id: PathId,
     payload: schemas.PortInventoryEntryUpdate,
     db: Session = Depends(get_db),
 ) -> schemas.PortInventoryEntryRead:
@@ -127,7 +127,7 @@ def update_port_inventory_entry(
 
 
 @router.delete("/entries/{entry_id}")
-def delete_port_inventory_entry(node_id: int, entry_id: int, db: Session = Depends(get_db)) -> dict[str, str]:
+def delete_port_inventory_entry(node_id: PathId, entry_id: PathId, db: Session = Depends(get_db)) -> dict[str, str]:
     """仅允许删除当前节点的记录。"""
 
     db.delete(_require_entry(db, node_id, entry_id))

@@ -9,6 +9,7 @@ from link42_agent import upgrade
 def test_schedule_systemd_upgrade_uses_transient_unit(monkeypatch, tmp_path):
     script = tmp_path / "upgrade.sh"
     monkeypatch.setattr(upgrade, "UPGRADE_SCRIPT", script)
+    monkeypatch.setattr(upgrade, "subprocess_env", lambda: {"PATH": "/bin"})
     monkeypatch.setattr(upgrade.shutil, "which", lambda name: "/usr/bin/systemd-run")
     calls = []
     monkeypatch.setattr(subprocess, "run", lambda *args, **kwargs: calls.append((args, kwargs)))
@@ -17,13 +18,14 @@ def test_schedule_systemd_upgrade_uses_transient_unit(monkeypatch, tmp_path):
 
     assert calls == [(([
         "systemd-run", "--unit=link42-agent-upgrade", "--on-active=1", str(script),
-    ],), {"check": True, "timeout": 15})]
+    ],), {"check": True, "timeout": 15, "env": {"PATH": "/bin"}})]
 
 
 @pytest.mark.parametrize("manager", ["systemd", "openwrt-uci"])
 def test_schedule_upgrade_fallback_detaches_process(monkeypatch, tmp_path, manager):
     script = tmp_path / "upgrade's script.sh"
     monkeypatch.setattr(upgrade, "UPGRADE_SCRIPT", script)
+    monkeypatch.setattr(upgrade, "subprocess_env", lambda: {"PATH": "/bin"})
     monkeypatch.setattr(upgrade.shutil, "which", lambda name: None)
     calls = []
     monkeypatch.setattr(subprocess, "Popen", lambda *args, **kwargs: calls.append((args, kwargs)))
@@ -33,7 +35,8 @@ def test_schedule_upgrade_fallback_detaches_process(monkeypatch, tmp_path, manag
     assert calls == [(([
         "sh", "-c", f"sleep 2; exec sh {upgrade.shell_quote(str(script))}",
     ],), {
-        "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL, "start_new_session": True,
+        "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL, "stdin": subprocess.DEVNULL,
+        "start_new_session": True, "env": {"PATH": "/bin"},
     })]
 
 

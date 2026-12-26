@@ -16,7 +16,7 @@ from link42_common.time import utc_now
 def db(monkeypatch):
     """保留真实数据库行为，避免访问任何运行中的节点。"""
 
-    monkeypatch.setattr(main, "verify_token", lambda *_: True)
+    monkeypatch.setattr("link42_api.node_runtime.verify_token", lambda *_: True)
     engine = create_engine("sqlite://")
     Base.metadata.create_all(engine)
     with Session(engine, autoflush=False) as session:
@@ -76,7 +76,7 @@ def test_summary_and_chart_use_one_ordered_sample_set(db, monkeypatch):
     for latency in (100, 10, 20, 40):
         db.add(models.LinkMonitorSample(monitor_id=monitor.id, checked_at=now, success=True, latency_ms=latency))
     db.commit()
-    monkeypatch.setattr(main, "LINK_MONITOR_SAMPLE_LIMIT", 3)
+    monkeypatch.setattr("link42_api.routes.monitors.LINK_MONITOR_SAMPLE_LIMIT", 3)
     with count_selects(db) as queries:
         detail = main.get_link_monitor_samples(1, "1h", db)
     assert len([statement for statement in queries if "FROM link_monitor_samples" in statement]) == 1

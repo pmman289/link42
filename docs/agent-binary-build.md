@@ -1,5 +1,7 @@
 # Agent x64 二进制构建
 
+本文介绍 Linux x64 构建以及 OpenWrt、Alpine 的源码安装。配置和运行限制见 [节点运行与故障处理](agent-runtime.md)，版本匹配及回滚见 [Agent 版本与升级](agent-versioning-and-upgrade.md)。
+
 当前只支持在 Linux x86_64 主机上构建 x64 Agent 单文件二进制。
 
 Linux 单文件二进制仍会受 glibc 版本影响。不要在过新的发行版上直接用本机
@@ -50,7 +52,7 @@ LINK42_NODE_ID=节点ID \
 LINK42_AGENT_TOKEN=节点Token \
 LINK42_WIREGUARD_DIR=/etc/wireguard \
 LINK42_AGENT_DRY_RUN=0 \
-LINK42_POLL_INTERVAL=2 \
+LINK42_POLL_INTERVAL=5 \
 ./dist/agent/link42-agent-linux-x64
 ```
 
@@ -115,13 +117,11 @@ http://controller:8000/res/link42/link42-agent-source.tar.gz
 scripts/agent/build-source.sh
 ```
 
-目标机要求：
+源码运行需要 Python 3.9 或更新版本的标准库、可用的 SSL 与 IDNA 编码支持，以及系统的 WireGuard 管理工具。OpenWrt 目标机还需以下组件。
 
-- `python3`
-- `curl` 或 `wget`
-- `wireguard-tools`
 - `uci`
 - `ifup`
+- `ifdown`
 - `/etc/rc.common`
 
 安装后会写入：
@@ -134,5 +134,5 @@ scripts/agent/build-source.sh
 ```
 
 OpenWrt Agent 使用 UCI 写入 WireGuard 配置，不依赖 `/etc/wireguard/*.conf` 或
-`wg-quick`。Alpine/OpenRC 节点仍使用普通 Linux `wg-quick` 后端。目前 OpenWrt 节点只上报基础 WireGuard/UCI 能力，不上报
-`agent.self_upgrade` 和 systemd 版 udp2raw 中间层能力。
+`wg-quick`。具备 OpenWrt UCI 后端的节点会报告源码自升级能力。Alpine/OpenRC
+节点使用普通 Linux 的 `wg-quick` 后端，升级时使用安装器覆盖安装。

@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import json
 
-from sqlalchemy import or_, select
-from sqlalchemy.orm import Session
-
 from link42_common.connection_types import CONNECTION_TYPE_GRE, GRE_TASKS, WIREGUARD_TASKS, ConnectionTaskSet
+from link42_common.diagnostics import scrub_text_for_log
+from sqlalchemy import ColumnElement, or_, select
+from sqlalchemy.orm import Session
 
 from . import models
 from .task_identity import task_dependency_id, task_targets
@@ -50,7 +50,7 @@ def agent_task_error_summary(result: dict, _depth: int = 0) -> str | None:
     for key in ["error", "message", "stderr", "stdout"]:
         value = str(result.get(key) or "").strip()
         if value:
-            return value[:500]
+            return scrub_text_for_log(value, limit=500)
     if _depth >= 12:
         return None
     for value in result.values():
@@ -101,6 +101,7 @@ def _superseded(
 
     key = "interface_id" if isinstance(target, models.WireGuardInterface) else "connection_endpoint_id"
     later = models.AgentTask.id > task.id
+    conflict: ColumnElement[bool]
     if baseline:
         # 只有已成功的写入或读回才能取代实际部署快照。
         conflict = (
@@ -178,20 +179,23 @@ def apply_connection_result(db: Session, task: models.AgentTask) -> None:
     if task.type.startswith("wireguard."):
         tasks = WIREGUARD_TASKS
         item_id = payload.get("interface_id")
-        model = models.WireGuardInterface
     elif task.type.startswith("gre."):
         tasks = GRE_TASKS
         item_id = payload.get("connection_endpoint_id")
-        model = models.ConnectionEndpoint
     else:
         return
     if type(item_id) is not int or not 0 < item_id < 2**63:
         return
-    target = db.get(model, item_id)
+    target = (
+        db.get(models.WireGuardInterface, item_id)
+        if tasks is WIREGUARD_TASKS
+        else db.get(models.ConnectionEndpoint, item_id)
+    )
     if target is None or not task_targets(task, target):
         return
-    is_gre = isinstance(target, models.ConnectionEndpoint)
-    if is_gre and (target.connection is None or target.connection.protocol_type != CONNECTION_TYPE_GRE):
+    if isinstance(target, models.ConnectionEndpoint) and (
+        target.connection is None or target.connection.protocol_type != CONNECTION_TYPE_GRE
+    ):
         return
     if task.status == "succeeded":
         _record_baseline(db, task, target, tasks, result)
@@ -204,7 +208,7 @@ def apply_connection_result(db: Session, task: models.AgentTask) -> None:
         if task.type == tasks.status:
             return
         target.runtime_status = "failed"
-        if is_gre:
+        if isinstance(target, models.ConnectionEndpoint):
             set_extra_value(target, "last_error", agent_task_error_summary(result) or "Agent 任务执行失败")
     elif task.status == "succeeded":
         if task.type == tasks.status:
@@ -213,9 +217,9 @@ def apply_connection_result(db: Session, task: models.AgentTask) -> None:
                 target.runtime_status = status
         elif task.type == tasks.stop:
             target.runtime_status = "stopped"
-        elif task.type == tasks.start or not is_gre:
+        elif task.type == tasks.start or isinstance(target, models.WireGuardInterface):
             target.runtime_status = "running"
-        if is_gre and task.type in (tasks.start, tasks.stop):
+        if isinstance(target, models.ConnectionEndpoint) and task.type in (tasks.start, tasks.stop):
             set_extra_value(target, "last_error", None)
             if (
                 task.type == tasks.start
@@ -224,5 +228,5 @@ def apply_connection_result(db: Session, task: models.AgentTask) -> None:
                 and gre_previous_config_cleanup_confirmed(task, result)
             ):
                 set_extra_value(target, "previous_interface_name", None)
-    if is_gre:
+    if isinstance(target, models.ConnectionEndpoint):
         target.connection.status = gre_connection_status(target.connection)

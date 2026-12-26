@@ -36,6 +36,14 @@ from link42_agent.plugins import port_inventory
 from link42_agent.task_handlers import TASK_HANDLERS, execute_registered_task
 
 
+@pytest.fixture(autouse=True)
+def isolated_device_paths(monkeypatch, tmp_path):
+    """默认系统配置目录和 GRE 设备清单全部映射到各用例的临时目录。"""
+
+    monkeypatch.setattr(gre, "SYS_CLASS_NET", tmp_path)
+    monkeypatch.setattr(system, "DEFAULT_WIREGUARD_DIR", str(tmp_path))
+
+
 def command_result(command: list[str], returncode: int = 0, stdout: str = "", stderr: str = "") -> dict[str, Any]:
     """构造测试用的命令执行结果。"""
     return {"command": command, "returncode": returncode, "stdout": stdout, "stderr": stderr}
@@ -113,8 +121,10 @@ def test_agent_client_uses_short_heartbeat_timeout(monkeypatch) -> None:
         def __exit__(self, *args):
             return False
 
-        def read(self):
-            return b'{"tasks": []}'
+        def read(self, size):
+            data = getattr(self, "body", b'{"status":"ok","tasks":[]}')
+            self.body = data[size:]
+            return data[:size]
 
         def getcode(self):
             return 200
@@ -710,6 +720,7 @@ def test_run_command_timeout_returns_result_or_raises(monkeypatch) -> None:
         raise AssertionError("timeout did not raise for required command")
 
 
+@pytest.mark.python_helper
 def test_run_command_bounds_large_stdout(monkeypatch) -> None:
     """系统命令的大量输出不能让 Agent 保留无界结果。"""
 
@@ -2348,7 +2359,7 @@ def test_agent_main_reports_401_without_traceback(monkeypatch, capsys) -> None:
     monkeypatch.setattr(main, "get_hostname", lambda: "node-a")
     monkeypatch.setattr(main, "build_capabilities", lambda platform_info=None: ["wireguard"])
     monkeypatch.setattr(main, "get_agent_platform", lambda: {})
-    monkeypatch.setattr(main.time, "sleep", fake_sleep)
+    monkeypatch.setattr(main, "sleep_with_jitter", lambda seconds, *_args, **_kwargs: fake_sleep(seconds))
 
     try:
         main.main()
@@ -2407,7 +2418,7 @@ def test_agent_main_reports_connection_failure_without_traceback(monkeypatch, ca
     monkeypatch.setattr(main, "AgentClient", FakeClient)
     monkeypatch.setattr(main, "get_hostname", lambda: "node-a")
     monkeypatch.setattr(main, "collect_agent_snapshot", lambda: main.AgentSnapshot(["wireguard"], {}))
-    monkeypatch.setattr(main.time, "sleep", fake_sleep)
+    monkeypatch.setattr(main, "sleep_with_jitter", lambda seconds, *_args, **_kwargs: fake_sleep(seconds))
 
     with pytest.raises(KeyboardInterrupt):
         main.main()
@@ -2445,7 +2456,7 @@ def test_agent_main_reuses_client_across_retry_cycles(monkeypatch) -> None:
     monkeypatch.setattr(main, "AgentClient", FakeClient)
     monkeypatch.setattr(main, "collect_agent_snapshot", lambda: main.AgentSnapshot(["wireguard"], {}))
     monkeypatch.setattr(main, "get_hostname", lambda: "node-a")
-    monkeypatch.setattr(main.time, "sleep", fake_sleep)
+    monkeypatch.setattr(main, "sleep_with_jitter", lambda seconds, *_args, **_kwargs: fake_sleep(seconds))
 
     with pytest.raises(KeyboardInterrupt):
         main.main()
@@ -2480,7 +2491,7 @@ def test_agent_main_explains_cdn_403_without_duplicate_warning(monkeypatch, caps
     monkeypatch.setattr(main, "AgentClient", FakeClient)
     monkeypatch.setattr(main, "get_hostname", lambda: "node-a")
     monkeypatch.setattr(main, "collect_agent_snapshot", lambda: main.AgentSnapshot(["wireguard"], {}))
-    monkeypatch.setattr(main.time, "sleep", fake_sleep)
+    monkeypatch.setattr(main, "sleep_with_jitter", lambda seconds, *_args, **_kwargs: fake_sleep(seconds))
 
     with pytest.raises(KeyboardInterrupt):
         main.main()
@@ -2523,8 +2534,10 @@ def test_agent_client_normalizes_controller_trailing_slash(monkeypatch) -> None:
         def __exit__(self, *args):
             return False
 
-        def read(self):
-            return b'{"status":"ok"}'
+        def read(self, size):
+            data = getattr(self, "body", b'{"status":"ok"}')
+            self.body = data[size:]
+            return data[:size]
 
         def getcode(self):
             return 200
@@ -2567,7 +2580,10 @@ def test_agent_client_rejects_oversized_response(monkeypatch) -> None:
 def test_agent_client_accepts_full_poll_batch_response(monkeypatch) -> None:
     """五个接近 2 MiB 上限的任务不能因客户端响应上限被误拒绝。"""
 
-    payload = json.dumps({"tasks": [{"id": index, "payload": "x" * (2 * 1024 * 1024 - 256)} for index in range(5)]})
+    payload = json.dumps({"tasks": [
+        {"id": index + 1, "type": "test.large", "payload": {"text": "x" * (2 * 1024 * 1024 - 256)}}
+        for index in range(5)
+    ]})
 
     class FakeResponse:
         def __init__(self):
@@ -2625,7 +2641,7 @@ def test_udp2raw_asset_download_sends_agent_auth_and_checks_sha256(tmp_path: Pat
         seen.append(request_obj)
         return FakeResponse()
 
-    monkeypatch.setattr(middleware.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(middleware, "open_controller_asset", fake_urlopen)
     middleware.download_asset(AgentConfig("https://controller.example/", 7, "secret"), "udp2raw_amd64", target)
     assert target.read_bytes() == b"udp2raw-test-binary"
     assert seen[0].get_header("X-link42-node-id") == "7"
@@ -4076,7 +4092,7 @@ def test_openwrt_backend_is_reported_as_agent_capability(monkeypatch, tmp_path: 
             """模拟 Agent 心跳请求。"""
             return None
 
-        def poll_tasks(self, capabilities: list[str] | None = None) -> list[dict[str, Any]]:
+        def poll_tasks(self, capabilities: list[str], platform: dict[str, Any]) -> list[dict[str, Any]]:
             """模拟 Agent 轮询任务。"""
             seen_capabilities.extend(capabilities or [])
             return []
@@ -4107,7 +4123,7 @@ def test_run_once_reports_service_manager_capability(monkeypatch, tmp_path: Path
             """模拟 Agent 心跳请求。"""
             return None
 
-        def poll_tasks(self, capabilities: list[str] | None = None) -> list[dict[str, Any]]:
+        def poll_tasks(self, capabilities: list[str], platform: dict[str, Any]) -> list[dict[str, Any]]:
             """模拟 Agent 轮询任务。"""
             seen_capabilities.extend(capabilities or [])
             return []
@@ -4157,7 +4173,10 @@ def test_run_once_polls_and_reports_link_monitors(monkeypatch, tmp_path: Path) -
 
     main.run_once(FakeClient(), str(tmp_path))
 
-    assert reported == [{"monitor_id": 7, "success": True, "latency_ms": 12.3, "error": None, "checked_at": "2026-06-30T00:00:00"}]
+    assert reported == [{
+        "monitor_id": 7, "target_host": "10.42.0.2", "success": True, "latency_ms": 12.3,
+        "error": None, "checked_at": "2026-06-30T00:00:00",
+    }]
     assert not any("链路监测" in message for message in info_messages)
     assert any("开始执行链路监测" in message for message in debug_messages)
     assert any("链路监测结果已上报 count=1 failed=0" in message for message in debug_messages)
@@ -4440,9 +4459,9 @@ def test_download_file_enforces_expected_size_and_atomic_replace(monkeypatch, tm
     target = tmp_path / "link42-agent.new"
     target.write_bytes(b"old")
     response = _UpgradeResponse(b"new-agent", content_length="9")
-    monkeypatch.setattr(upgrade.request, "urlopen", lambda *args, **kwargs: response)
+    monkeypatch.setattr(upgrade, "open_controller_asset", lambda *args, **kwargs: response)
 
-    upgrade.download_file(None, "http://controller/agent", target, expected_size=9)
+    upgrade.download_file(AgentConfig("http://controller", 1, "test"), "http://controller/agent", target, expected_size=9)
 
     assert target.read_bytes() == b"new-agent"
     assert not list(tmp_path.glob(".*.tmp"))
@@ -4466,10 +4485,10 @@ def test_download_file_rejects_size_mismatch_and_preserves_target(
     target.write_bytes(b"old")
     response = _UpgradeResponse(data, content_length=content_length)
     monkeypatch.setattr(upgrade, "MAX_DOWNLOAD_SIZE", 8 if expected_size is None else 64)
-    monkeypatch.setattr(upgrade.request, "urlopen", lambda *args, **kwargs: response)
+    monkeypatch.setattr(upgrade, "open_controller_asset", lambda *args, **kwargs: response)
 
     with pytest.raises(RuntimeError, match=error):
-        upgrade.download_file(None, "http://controller/agent", target, expected_size=expected_size)
+        upgrade.download_file(AgentConfig("http://controller", 1, "test"), "http://controller/agent", target, expected_size=expected_size)
 
     assert target.read_bytes() == b"old"
     assert not list(tmp_path.glob(".*.tmp"))
@@ -4482,7 +4501,8 @@ def test_extract_source_archive_checks_version_and_paths(tmp_path: Path) -> None
     version_file = source_root / "packages/link42_common/version.py"
     version_file.parent.mkdir(parents=True)
     version_file.write_text('AGENT_VERSION = "0.6.14"\n', encoding="utf-8")
-    (source_root / "apps/agent").mkdir(parents=True)
+    (source_root / "apps/agent/link42_agent").mkdir(parents=True)
+    (source_root / "apps/agent/link42_agent/main.py").write_text("# Agent entry point\n", encoding="utf-8")
     archive = tmp_path / "agent.tar.gz"
     with tarfile.open(archive, "w:gz") as output:
         output.add(source_root / "apps", arcname="apps")

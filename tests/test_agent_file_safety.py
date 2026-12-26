@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
 import stat
 from unittest.mock import Mock
 
@@ -25,13 +24,34 @@ def test_wireguard_backup_permissions_and_exact_bytes(direct, tmp_path):
     original = b"# old\r\nPrivateKey = previous\r\n"
     target.write_bytes(original)
     target.chmod(0o644)
-    result = system.apply_wireguard_config(
-        {"interface_name": "wg0", "config": "new"}, str(tmp_path), dry_run=True
-    )
-    backup = Path(result["backup_path"])
+    backup = system.publish_wireguard_config(target, "new")
+    assert backup == tmp_path / "wg0.conf.link42-backup"
+    assert target.read_bytes() == b"new"
     assert backup.read_bytes() == original
     assert stat.S_IMODE(backup.stat().st_mode) == 0o600
     assert stat.S_IMODE(target.stat().st_mode) == 0o600
+    direct.assert_not_called()
+
+
+@pytest.mark.parametrize("existing", [True, False])
+def test_wireguard_dry_run_never_publishes_or_rotates_backups(direct, tmp_path, existing):
+    root = tmp_path / "wg"
+    target = root / "wg0.conf"
+    backup = root / "wg0.conf.link42-backup"
+    if existing:
+        root.mkdir()
+        target.write_bytes(b"old")
+        backup.write_bytes(b"older")
+    result = system.apply_wireguard_config(
+        {"interface_name": "wg0", "previous_interface_name": "wg1", "config": "[Interface]\nPrivateKey = test"},
+        str(root), dry_run=True,
+    )
+    assert result["dry_run"] is True and result["changed"] is False
+    if existing:
+        assert target.read_bytes() == b"old"
+        assert backup.read_bytes() == b"older"
+    else:
+        assert not root.exists()
     direct.assert_not_called()
 
 
@@ -74,6 +94,7 @@ def test_unknown_wireguard_state_never_allows_delete(direct, tmp_path, code, det
 
 
 def test_unknown_disable_result_keeps_wireguard_file(direct, tmp_path, monkeypatch):
+    monkeypatch.setattr(system, "DEFAULT_WIREGUARD_DIR", str(tmp_path))
     target = tmp_path / "wg0.conf"
     target.write_text("current")
     manager = Mock()
@@ -90,8 +111,9 @@ def test_unknown_disable_result_keeps_wireguard_file(direct, tmp_path, monkeypat
 
 
 @pytest.fixture
-def gre_runner(monkeypatch):
+def gre_runner(monkeypatch, tmp_path):
     runner = Mock(return_value={"returncode": 0, "stdout": "", "stderr": ""})
+    monkeypatch.setattr(gre, "SYS_CLASS_NET", tmp_path)
     monkeypatch.setattr(gre, "ip_command", lambda: "ip")
     monkeypatch.setattr(gre, "systemctl_command", lambda: "systemctl")
     monkeypatch.setattr(gre, "gre_systemd_available", lambda: False)

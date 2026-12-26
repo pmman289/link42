@@ -5,10 +5,9 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 
 from fastapi import Response
+from link42_common.time import utc_now
 from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
-
-from link42_common.time import utc_now
 
 from . import models
 

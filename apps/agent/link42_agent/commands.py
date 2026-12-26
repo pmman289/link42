@@ -15,6 +15,26 @@ from link42_common.diagnostics import scrub_text_for_log
 MAX_COMMAND_OUTPUT_BYTES = 256 * 1024
 
 
+def subprocess_env(overrides: Mapping[str, str] | None = None) -> dict[str, str]:
+    """保留系统工具使用的环境，移除节点凭据和 PyInstaller 私有库路径。"""
+
+    effective = os.environ.copy()
+    original_path = effective.pop("LD_LIBRARY_PATH_ORIG", None)
+    if "/_MEI" in effective.get("LD_LIBRARY_PATH", ""):
+        if original_path:
+            effective["LD_LIBRARY_PATH"] = original_path
+        else:
+            effective.pop("LD_LIBRARY_PATH", None)
+    if overrides:
+        effective.update(overrides)
+    for name in (
+        "LINK42_AGENT_TOKEN", "LINK42_MASTER_KEY", "LINK42_MASTER_KEY_FILE",
+        "LINK42_ADMIN_PASSWORD", "LINK42_DATABASE_URL",
+    ):
+        effective.pop(name, None)
+    return effective
+
+
 @dataclass(frozen=True)
 class CommandResult:
     returncode: int
@@ -90,7 +110,8 @@ def run_bounded_command(
         command,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        env=env,
+        env=env if env is not None else subprocess_env(),
+        stdin=subprocess.DEVNULL,
         start_new_session=True,
     )
 
@@ -133,8 +154,9 @@ def run_bounded_command(
         process.wait()
         raise
     finally:
-        process.stdout.close()
-        process.stderr.close()
+        for stream in (process.stdout, process.stderr):
+            if stream is not None:
+                stream.close()
     return CommandResult(
         process.returncode,
         decode_output(bytes(captured["stdout"]), limit),

@@ -1,0 +1,94 @@
+"""节点 Agent 升级计划和排队。"""
+
+from __future__ import annotations
+
+import logging
+from uuid import uuid4
+
+from fastapi import APIRouter, Depends, HTTPException
+from sqlalchemy.orm import Session
+
+from .. import models, schemas
+from ..agent_releases import build_agent_upgrade_plan, controller_url_for_agent
+from ..database import get_db
+from ..node_runtime import require_task_supported
+from ..node_tasks import enqueue_node_task, lock_node
+from ..schemas.validation import PathId
+from ..task_summary import summarize_agent_task
+from ..upgrade_progress import WAITING_FOR_RESTART, observe_upgrade
+
+router = APIRouter(tags=["Agent 升级"])
+logger = logging.getLogger(__name__)
+
+
+@router.get("/api/nodes/{node_id}/agent/upgrade-plan", response_model=schemas.AgentUpgradePlan)
+def get_agent_upgrade_plan(
+    node_id: PathId,
+    target_version: str | None = None,
+    force: bool = False,
+    db: Session = Depends(get_db),
+) -> schemas.AgentUpgradePlan:
+    """为节点生成 Agent 升级计划。"""
+
+    node = db.get(models.Node, node_id)
+    if node is None:
+        raise HTTPException(status_code=404, detail="node not found")
+    return build_agent_upgrade_plan(node, db, target_version=target_version, force=force)
+
+
+@router.post("/api/nodes/{node_id}/agent/upgrade", response_model=schemas.TaskRequestResult)
+def request_agent_upgrade(
+    node_id: PathId,
+    payload: schemas.AgentUpgradeRequest,
+    db: Session = Depends(get_db),
+) -> schemas.TaskRequestResult:
+    """创建 Agent 自升级任务。"""
+
+    node = lock_node(db, node_id)
+    observe_upgrade(db, node)
+    if node.agent_update_status in WAITING_FOR_RESTART:
+        raise HTTPException(status_code=409, detail="agent upgrade is awaiting restart confirmation")
+    plan = build_agent_upgrade_plan(node, db, target_version=payload.target_version, force=payload.force)
+    if plan.upgrade_mode != "self_upgrade" or not plan.target_version or not plan.matched_platform or not plan.matched_asset:
+        raise HTTPException(status_code=409, detail=plan.reason or "agent self upgrade is not available")
+    require_task_supported(node, "agent.self_upgrade")
+    controller_url = controller_url_for_agent(db)
+    if not controller_url:
+        raise HTTPException(status_code=400, detail="controller url is required before agent upgrade")
+    asset = plan.matched_asset
+    task = models.AgentTask(
+        node_id=node_id,
+        type="agent.self_upgrade",
+        dedup_key=f"node:{node_id}:agent.self_upgrade",
+        payload={
+            "upgrade_id": uuid4().hex,
+            "target_version": plan.target_version,
+            "download_url": (
+                f"{controller_url}/api/agent/releases/{plan.target_version}/download"
+                f"?platform={plan.matched_platform}"
+            ),
+            "sha256": asset.sha256,
+            "size": asset.size,
+            "upgrade_mode": asset.install_mode,
+            "binary_args": ["--version"],
+            "install_path": "/usr/local/bin/link42-agent",
+            "rollback": True,
+        },
+    )
+    task, created = enqueue_node_task(db, task)
+    if not created:
+        response = schemas.TaskRequestResult(task_id=task.id, status=task.status, message="升级任务已存在")
+        db.commit()
+        return response
+    node.agent_update_status = "queued"
+    node.agent_last_error = None
+    db.commit()
+    db.refresh(task)
+    logger.info(
+        "创建 Agent 升级任务 node_id=%s target_version=%s platform=%s task=%s",
+        node_id,
+        plan.target_version,
+        plan.matched_platform,
+        summarize_agent_task(task),
+    )
+    return schemas.TaskRequestResult(task_id=task.id, status=task.status, message="升级任务已创建")

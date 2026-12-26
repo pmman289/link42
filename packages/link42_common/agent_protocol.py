@@ -1,4 +1,4 @@
-"""Agent 与主控共享的上报大小和数据结构约束。"""
+"""协议 v1 的批次、任务类别及上报大小约束。仅依赖 Python 标准库。"""
 from __future__ import annotations
 
 from collections.abc import Iterable
@@ -6,10 +6,25 @@ import json
 import math
 from typing import Any
 
+from .connection_types import GRE_TASKS, WIREGUARD_TASKS
+
 
 AGENT_BODY_LIMIT = 1024 * 1024
 AGENT_RESULT_NODE_LIMIT = 10_000
 AGENT_RESULT_LIST_LIMIT = 2000
+AGENT_TASK_BATCH_LIMIT = 5
+AGENT_MONITOR_BATCH_LIMIT = 10
+AGENT_TASK_PAYLOAD_LIMIT = 2 * 1024 * 1024
+
+# 演练不能确认部署成功，也不能放行依赖它的任务。BIRD 的完整校验会
+# 临时替换节点配置，因此同样属于会写本机文件的操作。
+AGENT_MUTATING_TASKS = frozenset({
+    WIREGUARD_TASKS.apply_config, WIREGUARD_TASKS.start, WIREGUARD_TASKS.stop, WIREGUARD_TASKS.delete_config,
+    GRE_TASKS.apply_config, GRE_TASKS.start, GRE_TASKS.stop, GRE_TASKS.delete_config,
+    "node_plugin.bird.validate", "node_plugin.bird.apply", "node_plugin.bird.apply_many",
+    "agent.self_upgrade", "middleware.install",
+    *(f"middleware.{name}.{action}" for name in ("udp2raw", "mimic") for action in ("apply", "start", "stop", "delete")),
+})
 
 
 def validate_agent_result_json(value: Any, *, _depth: int = 0, _budget: list[int] | None = None) -> None:

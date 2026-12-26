@@ -11,7 +11,7 @@ _FIELD_VALUE = re.compile(
 )
 _AUTHORIZATION = re.compile(r"""(?i)(authorization["']?\s*[:=]\s*)[^\r\n,}]+""")
 _GENERATED_TOKEN = re.compile(r"\b(?:l42agent|l42lg|l42web|u2r)_[a-zA-Z0-9._-]+")
-_LOG_CONTROLS = re.compile(r"[\x00-\x1f\x7f]+")
+_LOG_CONTROLS = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028-\u202e\u2066-\u2069\ud800-\udfff]+")
 _TASK_FIELDS = (
     "node_id", "interface_id", "interface_name", "plugin", "mode", "instance", "depends_on_task_id",
     "range_start", "range_end", "ip", "asn", "target", "protocol_name", "count", "max_hops",

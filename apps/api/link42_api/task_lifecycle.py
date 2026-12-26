@@ -2,22 +2,22 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
 import logging
+from datetime import datetime, timedelta
 from typing import Any
 
-from sqlalchemy import and_, or_, select, update
-from sqlalchemy.orm import Session
-
+from link42_common.agent_protocol import AGENT_MUTATING_TASKS
 from link42_common.connection_types import GRE_TASKS, WIREGUARD_TASKS
 from link42_common.diagnostics import scrub_text_for_log, summarize_task_result
 from link42_common.time import utc_now
+from sqlalchemy import and_, or_, select, update
+from sqlalchemy.orm import Session
 
 from . import models
 from .connection_state import apply_connection_result
+from .database_results import affected_rows
 from .looking_glass_queries import refresh_looking_glass_query_from_task
 from .task_identity import task_dependency_id
-
 
 logger = logging.getLogger("link42.api.tasks")
 # 保留长耗时安装、升级等任务的执行窗口。
@@ -29,6 +29,8 @@ MAX_AGENT_TASK_DEPENDENCY_DEPTH = 64
 def update_change_plan_task_status(db: Session, plan: models.ChangePlan) -> None:
     """聚合任务状态，避免为了检查状态而读取解密所有任务正文。"""
 
+    if plan.status == "cancelled":
+        return
     states = set(db.scalars(
         select(models.AgentTask.status).where(models.AgentTask.change_plan_id == plan.id)
     ))
@@ -62,10 +64,12 @@ def _update_node_task_status(db: Session, task: models.AgentTask) -> None:
         reported = result.get("status")
         if task.status != "succeeded":
             status = "rolled_back" if reported == "rolled_back" else "failed"
-        elif reported in ("staged", "restarting", "healthy", "rolled_back", "failed", "ok"):
-            status = reported
+        elif reported == "restarting" or node.agent_update_status == "restarting":
+            status = "restarting"
+        elif reported in ("healthy", "ok") and node.agent_version == payload.get("target_version"):
+            status = "ok"
         else:
-            status = task.status
+            status = "staged"
         node.agent_update_status = status
         node.agent_last_error = None
         if status in {"failed", "rolled_back"}:
@@ -127,7 +131,7 @@ def fail_active_task(
         .values(status="failed", finished_at=now, result=result)
         .execution_options(synchronize_session="fetch")
     )
-    if recorded.rowcount != 1:
+    if affected_rows(recorded) != 1:
         return False
     apply_task_outcome(db, task)
     return True
@@ -143,6 +147,7 @@ def _expire_agent_tasks(
         query = query.where(models.AgentTask.node_id == node_id)
     expired = 0
     for task in db.scalars(query.order_by(models.AgentTask.id)):
+        result: dict[str, Any]
         if task.queue == "query":
             result = {"error_code": "query_timeout", "error": "query execution deadline expired"}
         elif status == "running":
@@ -160,22 +165,49 @@ def _expire_agent_tasks(
     return expired
 
 
+def _running_overdue(now: datetime):
+    query_expired = and_(
+        models.AgentTask.queue == "query",
+        select(models.LookingGlassQuery.id).where(
+            models.LookingGlassQuery.agent_task_id == models.AgentTask.id,
+            models.LookingGlassQuery.node_id == models.AgentTask.node_id,
+            models.LookingGlassQuery.deadline_at <= now,
+        ).exists(),
+    )
+    cutoff = now - AGENT_TASK_RUNNING_TIMEOUT
+    return or_(
+        models.AgentTask.started_at <= cutoff,
+        and_(models.AgentTask.started_at.is_(None), models.AgentTask.created_at <= cutoff),
+        query_expired,
+    )
+
+
+def expire_task_if_overdue(db: Session, task: models.AgentTask, now: datetime) -> bool:
+    """读取详情或接收结果时，独立检查这条任务的有效期，无需等待下一次轮询。"""
+
+    if task.status == "running":
+        start = task.started_at or task.created_at
+        if task.queue != "query" and (not start or start > now - AGENT_TASK_RUNNING_TIMEOUT):
+            return False
+        condition = _running_overdue(now)
+    elif task.status == "pending" and task.deadline_at and task.deadline_at <= now:
+        condition = models.AgentTask.deadline_at <= now
+    else:
+        return False
+    return bool(_expire_agent_tasks(
+        db, task.node_id, now, status=task.status,
+        condition=and_(models.AgentTask.id == task.id, condition),
+    ))
+
+
 def expire_stale_running_agent_tasks(
     db: Session, node_id: int | None = None, now: datetime | None = None,
 ) -> int:
     """回收 Agent 领取后长时间未上报结果的任务。"""
 
     now = now or utc_now()
-    query_expired = and_(
-        models.AgentTask.queue == "query",
-        select(models.LookingGlassQuery.id).where(
-            models.LookingGlassQuery.agent_task_id == models.AgentTask.id,
-            models.LookingGlassQuery.deadline_at <= now,
-        ).exists(),
-    )
     return _expire_agent_tasks(
-        db, node_id, now, status="running",
-        condition=or_(models.AgentTask.started_at < now - AGENT_TASK_RUNNING_TIMEOUT, query_expired),
+        db, node_id, now, status="running", condition=_running_overdue(now),
     )
 
 
@@ -233,14 +265,15 @@ def is_task_ready_for_poll(db: Session, task: models.AgentTask, now: datetime) -
         next_id = task_dependency_id(cursor)
         if next_id is None:
             break
-        cursor = db.get(models.AgentTask, next_id)
-        if cursor is None:
+        next_task = db.get(models.AgentTask, next_id)
+        if next_task is None:
             result = {
                 "error": f"dependency task {next_id} was not found",
                 "dependency_task_id": dependency_id,
             }
             logger.warning("Agent 任务依赖链断裂 task_id=%s dependency_task_id=%s", task.id, dependency_id)
             return fail_dependency(result)
+        cursor = next_task
         if cursor.node_id != task.node_id:
             result = {
                 "error": f"dependency task {next_id} belongs to another node",
@@ -316,6 +349,10 @@ def normalize_agent_task_report(
 
     if status != "succeeded":
         return status, result
+    if task.type in AGENT_MUTATING_TASKS and result.get("dry_run") is True:
+        return "failed", {**result, "error_code": "dry_run", "error": "dry run did not apply changes"}
+    if task.type == "agent.self_upgrade" and result.get("status") in ("failed", "rolled_back"):
+        return "failed", result
     if task.type == WIREGUARD_TASKS.stop and stop_task_result_failed(result):
         return (
             "failed",

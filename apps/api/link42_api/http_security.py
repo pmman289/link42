@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import json
 from collections.abc import Awaitable, Callable
 from typing import Any
 
 from link42_common.agent_protocol import AGENT_BODY_LIMIT
 
+from .api_errors import looking_glass_path
 
 LOGIN_BODY_LIMIT = 16 * 1024
 THIRD_PARTY_BODY_LIMIT = 64 * 1024
@@ -40,16 +42,17 @@ class RequestBodyLimitMiddleware:
         if scope.get("type") != "http":
             await self.app(scope, receive, send)
             return
-        limit = request_body_limit(str(scope.get("path") or ""))
+        path = str(scope.get("path") or "")
+        limit = request_body_limit(path)
         headers = {key.lower(): value for key, value in scope.get("headers") or []}
         content_length = headers.get(b"content-length")
         if content_length:
             try:
                 if int(content_length) > limit:
-                    await self.send_too_large(send)
+                    await self.send_too_large(send, path)
                     return
             except ValueError:
-                await self.send_too_large(send)
+                await self.send_too_large(send, path)
                 return
         body = bytearray()
         while True:
@@ -58,7 +61,7 @@ class RequestBodyLimitMiddleware:
                 return
             chunk = message.get("body", b"")
             if len(body) + len(chunk) > limit:
-                await self.send_too_large(send)
+                await self.send_too_large(send, path)
                 return
             body.extend(chunk)
             if not message.get("more_body", False):
@@ -80,10 +83,12 @@ class RequestBodyLimitMiddleware:
         await self.app(scope, replay_receive, send)
 
     @staticmethod
-    async def send_too_large(send) -> None:
+    async def send_too_large(send, path: str = "") -> None:
         """返回统一的 413 JSON 响应。"""
 
         payload = b'{"detail":"request body is too large"}'
+        if looking_glass_path(path):
+            payload = json.dumps({"error": {"code": "request_too_large", "message": "请求体过大"}}).encode()
         await send(
             {
                 "type": "http.response.start",

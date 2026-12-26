@@ -11,6 +11,8 @@ import shutil
 import sys
 from typing import Any
 
+from link42_common.diagnostics import scrub_text_for_log
+
 from .commands import interface_is_absent, require_cleanup_success
 from .openwrt_network import (
     OPENWRT_NETWORK_CONFIG,
@@ -34,6 +36,9 @@ DEFAULT_GRE_DIR = "/etc/link42/gre"
 GRE_CONFIG_MAX_BYTES = 256 * 1024
 DEFAULT_GRE_SYSTEMD_UNIT_PATH = "/etc/systemd/system/link42-gre@.service"
 OPENWRT_GRE_PROTO_PATH = "/lib/netifd/proto/gre.sh"
+SYS_CLASS_NET = Path("/sys/class/net")
+# Linux UAPI <linux/if_arp.h>，只允许三层 GRE 与 IP6GRE，不能删除同名网桥或网卡。
+GRE_DEVICE_TYPES = {"778", "823"}
 
 
 @lru_cache(maxsize=1)
@@ -113,7 +118,8 @@ def validate_gre_outer_address(value: object, label: str = "GRE outer address") 
         raise ValueError(f"{label} must be an IPv4 or IPv6 address") from exc
     scope_id = getattr(address, "scope_id", None)
     if scope_id is not None and (
-        address.version != 6 or not re.fullmatch(r"[A-Za-z0-9_.-]{1,15}", scope_id, flags=re.ASCII)
+        address.version != 6 or scope_id in {".", ".."} or scope_id.startswith("-")
+        or not re.fullmatch(r"[A-Za-z0-9_.-]{1,15}", scope_id, flags=re.ASCII)
     ):
         raise ValueError(f"{label} has an invalid IPv6 zone")
     return address
@@ -221,7 +227,7 @@ def render_gre_systemd_unit(config_dir: str | None = None) -> str:
             "RemainAfterExit=yes",
             *service_environment,
             f"ExecStart={agent_binary_path()} gre-start %i",
-            f"ExecStop=-{ip_command()} link del %i",
+            f"ExecStop={agent_binary_path()} gre-stop %i",
             "",
             "[Install]",
             "WantedBy=multi-user.target",
@@ -256,6 +262,24 @@ def install_gre_systemd_unit(config_dir: str | None = None, dry_run: bool = Fals
     return {"changed": True, "unit_path": str(path)}
 
 
+def _gre_number(value: object, label: str, minimum: int, maximum: int) -> int:
+    """允许旧配置中的十进制字符串，拒绝布尔值、小数及其他隐式转换。"""
+
+    text = str(value).strip()
+    if not re.fullmatch(r"[0-9]{1,10}", text) or not minimum <= int(text) <= maximum:
+        raise ValueError(f"{label} must be between {minimum} and {maximum}")
+    return int(text)
+
+
+def _gre_addresses(value: object, *, interface: bool) -> list[str]:
+    if value is None:
+        return []
+    label = "GRE tunnel address" if interface else "GRE route"
+    if not isinstance(value, list) or len(value) > (128 if interface else 256):
+        raise ValueError(f"invalid {label} list")
+    return [_validate_gre_cidr(item, label, interface=interface) for item in value if str(item).strip()]
+
+
 def normalize_gre_payload(payload: dict[str, Any]) -> dict[str, Any]:
     """清洗 Agent GRE 任务 payload，确保后续渲染字段稳定。"""
 
@@ -265,18 +289,20 @@ def normalize_gre_payload(payload: dict[str, Any]) -> dict[str, Any]:
     remote_address = validate_gre_outer_address(outer_remote_ip, "GRE outer remote address")
     if local_address.version != remote_address.version:
         raise ValueError("GRE outer addresses must use the same IP version")
-    tunnel_ips = [_validate_gre_cidr(item, "GRE tunnel address", interface=True) for item in payload.get("tunnel_ips") or [] if str(item).strip()]
-    routes = [_validate_gre_cidr(item, "GRE route") for item in payload.get("routes") or [] if str(item).strip()]
-    mtu = int(payload.get("mtu") or (1456 if local_address.version == 6 else 1476))
-    if not 576 <= mtu <= 9000:
-        raise ValueError("GRE MTU must be between 576 and 9000")
-    ttl = int(payload["ttl"]) if payload.get("ttl") is not None else None
-    if ttl is not None and not 1 <= ttl <= 255:
-        raise ValueError("GRE TTL must be between 1 and 255")
-    key = str(payload.get("key") or "").strip() or None
-    if key is not None and (not key.isdigit() or not 0 <= int(key) <= 4294967295):
-        raise ValueError("GRE key must be between 0 and 4294967295")
-    config = {
+    tunnel_ips = _gre_addresses(payload.get("tunnel_ips"), interface=True)
+    routes = _gre_addresses(payload.get("routes"), interface=False)
+    mtu = 1456 if local_address.version == 6 else 1476
+    if payload.get("mtu") is not None:
+        mtu = _gre_number(payload["mtu"], "GRE MTU", 576, 9000)
+    ttl = _gre_number(payload["ttl"], "GRE TTL", 1, 255) if payload.get("ttl") is not None else None
+    key = str(payload["key"]).strip() if payload.get("key") is not None else ""
+    if key:
+        _gre_number(key, "GRE key", 0, 4294967295)
+    pmtudisc = payload.get("pmtudisc", True)
+    if not isinstance(pmtudisc, bool):
+        raise ValueError("GRE pmtudisc must be a boolean")
+    encaplimit = payload.get("encaplimit")
+    config: dict[str, Any] = {
         "interface_name": validate_interface_name(payload["interface_name"]),
         "previous_interface_name": (
             validate_interface_name(payload["previous_interface_name"], "previous interface name")
@@ -289,10 +315,10 @@ def normalize_gre_payload(payload: dict[str, Any]) -> dict[str, Any]:
         "tunnel_ips": tunnel_ips,
         "routes": routes,
         "mtu": mtu,
-        "key": key,
+        "key": key or None,
         "ttl": ttl,
-        "pmtudisc": bool(payload.get("pmtudisc", True)),
-        "encaplimit": int(payload["encaplimit"]) if payload.get("encaplimit") is not None else None,
+        "pmtudisc": pmtudisc,
+        "encaplimit": _gre_number(encaplimit, "encaplimit", 0, 255) if encaplimit is not None else None,
     }
     if config["previous_interface_name"] == config["interface_name"]:
         config["previous_interface_name"] = None
@@ -300,8 +326,6 @@ def normalize_gre_payload(payload: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("GRE ttl requires PMTU discovery")
     if config["outer_ip_version"] == 4 and config["encaplimit"] is not None:
         raise ValueError("encaplimit is only supported by GRE over IPv6")
-    if config["encaplimit"] is not None and not 0 <= config["encaplimit"] <= 255:
-        raise ValueError("encaplimit must be between 0 and 255")
     return config
 
 
@@ -375,6 +399,31 @@ def read_gre_config(payload: dict[str, Any], config_dir: str | None = None) -> d
     if path.stat().st_size > GRE_CONFIG_MAX_BYTES:
         raise ValueError("GRE config file is too large")
     return {"exists": True, "config_path": str(path), "config": json.loads(read_existing_text(path))}
+
+
+def require_managed_gre_device(interface_name: str, config_dir: str | None) -> None:
+    """现存设备须同时符合内核类型与本地管理记录，设备缺失支持首次部署和重复清理。"""
+
+    name = validate_interface_name(interface_name)
+    device = SYS_CLASS_NET / name
+    try:
+        kind = (device / "type").read_text(encoding="ascii").strip()
+    except FileNotFoundError as exc:
+        if SYS_CLASS_NET.is_dir():
+            try:
+                device.lstat()
+            except FileNotFoundError:
+                return
+            except OSError:
+                pass
+        raise RuntimeError(f"cannot determine device type for {name}") from exc
+    except (OSError, ValueError) as exc:
+        raise RuntimeError(f"cannot determine device type for {name}") from exc
+    if kind not in GRE_DEVICE_TYPES:
+        raise RuntimeError(f"refusing to modify a non-GRE device: {name}")
+    saved = read_gre_config({"interface_name": name}, config_dir).get("config")
+    if not isinstance(saved, dict) or saved.get("interface_name") != name:
+        raise RuntimeError(f"cannot confirm Link42 ownership of GRE device: {name}")
 
 
 def ip_command() -> str:
@@ -594,7 +643,7 @@ def openwrt_apply_gre_commands(config: dict[str, Any], *, autostart: bool = True
 def run_openwrt_gre_commands(commands: list[list[str]]) -> list[dict[str, Any]]:
     """仅忽略 ifdown 已确认的设备不存在。已查明的旧 section 删除失败时不能继续。"""
 
-    results = []
+    results: list[dict[str, Any]] = []
     if not commands:
         return results
     with uci_changes(run_command, uci_command()):
@@ -727,15 +776,18 @@ def apply_gre_config(payload: dict[str, Any], config_dir: str | None = None, dry
         return apply_openwrt_gre_config(config, config_dir, dry_run=dry_run)
     path = gre_config_path(config["interface_name"], config_dir)
     if not dry_run:
+        require_managed_gre_device(config["interface_name"], config_dir)
         write_gre_config(config, config_dir)
-    return {"changed": True, "config_path": str(path), "config": config, "dry_run": dry_run}
+    return {"changed": not dry_run, "config_path": str(path), "config": config, "dry_run": dry_run}
 
 
-def _run_gre_link_command(command: list[str]) -> dict[str, Any]:
+def _run_gre_link_command(command: list[str], config_dir: str | None) -> dict[str, Any]:
     """删除旧设备或禁用旧服务时只忽略已不存在的目标。"""
 
     disabling = command[1:3] == ["disable", "--now"]
     removing = command[1:3] == ["link", "del"]
+    if removing:
+        require_managed_gre_device(command[3], config_dir)
     result = run_command(command, allow_failure=disabling or removing)
     if disabling or removing:
         require_cleanup_success(result, service=disabling)
@@ -754,6 +806,11 @@ def start_gre_interface(
     if use_service and openwrt_gre_available():
         return start_openwrt_gre_interface(config, config_dir, dry_run=dry_run)
     config_path = gre_config_path(config["interface_name"], config_dir)
+    if not dry_run:
+        # 在任何覆盖、停服之前要同时检查两个名字，不能用刚写入的新配置证明归属。
+        require_managed_gre_device(config["interface_name"], config_dir)
+        if config["previous_interface_name"]:
+            require_managed_gre_device(config["previous_interface_name"], config_dir)
     commands: list[dict[str, Any]] = []
     if use_service and gre_systemd_available():
         service_commands = gre_systemd_start_commands(config)
@@ -773,7 +830,7 @@ def start_gre_interface(
             write_gre_config(config, config_dir)
             unit_result = install_gre_systemd_unit(config_dir)
             for command in service_commands:
-                commands.append(_run_gre_link_command(command))
+                commands.append(_run_gre_link_command(command, config_dir))
         except Exception:
             restore_gre_config(config_path, old_content)
             raise
@@ -799,16 +856,21 @@ def start_gre_interface(
     created = False
     try:
         for command in gre_start_commands(config):
-            commands.append(_run_gre_link_command(command))
+            commands.append(_run_gre_link_command(command, config_dir))
             if "tunnel" in command and "add" in command:
                 created = True
-    except Exception:
+    except Exception as failure:
+        try:
+            if created:
+                _run_gre_link_command([ip_command(), "link", "del", config["interface_name"]], config_dir)
+        except Exception as cleanup:
+            # 新接口无法删除时保留管理文件，便于再次清理；已有配置仍优先恢复。
+            if old_content is not None:
+                restore_gre_config(config_path, old_content)
+            raise RuntimeError(
+                f"{scrub_text_for_log(failure)}; GRE cleanup incomplete: {scrub_text_for_log(cleanup)}"
+            ) from cleanup
         restore_gre_config(config_path, old_content)
-        if created:
-            try:
-                run_command([ip_command(), "link", "del", config["interface_name"]], allow_failure=True)
-            except Exception:
-                pass
         raise
     previous_cleanup = delete_gre_config_file(config.get("previous_interface_name"), config_dir)
     return {"changed": True, "commands": commands, "previous_config_cleanup": previous_cleanup, "runtime_status": "running"}
@@ -837,7 +899,9 @@ def gre_systemd_stop_commands(interface_name: str) -> list[list[str]]:
     ]
 
 
-def stop_gre_interface(payload: dict[str, Any], dry_run: bool = False, use_service: bool = True) -> dict[str, Any]:
+def stop_gre_interface(
+    payload: dict[str, Any], dry_run: bool = False, use_service: bool = True, *, config_dir: str | None = None,
+) -> dict[str, Any]:
     """幂等停止 GRE 接口，接口不存在也视为成功。"""
 
     interface_name = validate_interface_name(payload["interface_name"])
@@ -853,7 +917,8 @@ def stop_gre_interface(payload: dict[str, Any], dry_run: bool = False, use_servi
                 "commands": service_commands,
                 "runtime_status": "stopped",
             }
-        results = [_run_gre_link_command(command) for command in service_commands]
+        require_managed_gre_device(interface_name, config_dir)
+        results = [_run_gre_link_command(command, config_dir) for command in service_commands]
         return {
             "changed": any(result["returncode"] == 0 for result in results),
             "service_backend": "systemd",
@@ -863,7 +928,7 @@ def stop_gre_interface(payload: dict[str, Any], dry_run: bool = False, use_servi
     command = [ip_command(), "link", "del", interface_name]
     if dry_run:
         return {"changed": True, "dry_run": True, "commands": [command], "runtime_status": "stopped"}
-    result = _run_gre_link_command(command)
+    result = _run_gre_link_command(command, config_dir)
     return {"changed": result["returncode"] == 0, "delete": result, "runtime_status": "stopped"}
 
 
@@ -871,14 +936,16 @@ def delete_gre_config(payload: dict[str, Any], config_dir: str | None = None, dr
     """停止 GRE 接口并删除 Link42 管理的配置文件。"""
 
     interface_name = validate_interface_name(payload["interface_name"])
-    previous_value = str(payload.get("previous_interface_name") or "").strip()
+    previous_value = payload.get("previous_interface_name")
     previous = validate_interface_name(previous_value, "previous interface name") if previous_value else None
     openwrt = openwrt_gre_available()
     delete_config = delete_openwrt_gre_config_file if openwrt else delete_gre_config_file
-    stop_result = stop_gre_interface(payload, dry_run=dry_run)
+    if not openwrt and not dry_run and previous and previous != interface_name:
+        require_managed_gre_device(previous, config_dir)
+    stop_result = stop_gre_interface(payload, dry_run=dry_run, config_dir=config_dir)
     previous_stop = previous_config = None
     if previous and previous != interface_name:
-        previous_stop = stop_gre_interface({"interface_name": previous}, dry_run=dry_run)
+        previous_stop = stop_gre_interface({"interface_name": previous}, dry_run=dry_run, config_dir=config_dir)
         previous_config = delete_config(previous, config_dir, dry_run=dry_run)
     current_config = delete_config(interface_name, config_dir, dry_run=dry_run)
     return {

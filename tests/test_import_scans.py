@@ -16,7 +16,7 @@ from link42_common.agent_protocol import AGENT_BODY_LIMIT
 def db(monkeypatch):
     engine = create_engine("sqlite://")
     database.Base.metadata.create_all(engine)
-    monkeypatch.setattr(main, "require_agent", lambda *_: None)
+    monkeypatch.setattr("link42_api.routes.agent.require_agent", lambda *_: None)
     with Session(engine, autoflush=False, expire_on_commit=False) as session:
         session.add(models.Node(id=1, name="node", agent_token_hash="unused"))
         session.commit()

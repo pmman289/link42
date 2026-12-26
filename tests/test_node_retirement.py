@@ -65,7 +65,7 @@ def test_retirement_rollback_restores_both_endpoints(browser, monkeypatch):
     def conflict(*args, **kwargs):
         raise HTTPException(status_code=409, detail="node has connections")
 
-    monkeypatch.setattr(main, "_remove_node_records", conflict)
+    monkeypatch.setattr("link42_api.routes.nodes._remove_node_records", conflict)
     assert browser.post(path, json=preview).status_code == 409
     assert confirmation(browser, path) == preview
     with main.SessionLocal() as db:
@@ -77,8 +77,8 @@ def test_retirement_rollback_restores_both_endpoints(browser, monkeypatch):
 @pytest.mark.parametrize("retired,other", [(1, 2), (2, 1)])
 def test_retirement_preserves_remote_interfaces_and_tasks(browser, monkeypatch, retired, other):
     keys = iter([("private-one", "public-one"), ("private-two", "public-two")])
-    monkeypatch.setattr(main, "generate_wireguard_keypair", lambda: next(keys))
-    monkeypatch.setattr(main, "generate_preshared_key", lambda: "test-shared")
+    monkeypatch.setattr("link42_api.routes.managed_links.generate_wireguard_keypair", lambda: next(keys))
+    monkeypatch.setattr("link42_api.routes.managed_links.generate_preshared_key", lambda: "test-shared")
     for index in (1, 2):
         register(browser, f"node-{index}", f"192.0.2.{index}")
     browser.post("/api/nodes/1/wireguard/managed-links", json={

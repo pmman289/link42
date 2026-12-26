@@ -14,7 +14,7 @@ from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from sqlalchemy.types import JSON, Text, TypeDecorator
 
-from .config import settings
+from .config import Settings, settings
 
 
 ENCRYPTED_PREFIX = "l42enc:v1:"
@@ -37,7 +37,7 @@ def decode_master_key(value: str) -> bytes:
 def master_key_path() -> Path:
     """返回独立于数据库目录的主密钥文件路径。"""
 
-    configured = os.getenv("LINK42_MASTER_KEY_FILE", "").strip()
+    configured = (Settings().master_key_file or "").strip()
     return Path(configured) if configured else Path(settings.config_dir) / "master.key"
 
 
@@ -95,7 +95,9 @@ def read_master_key_file(path: Path) -> bytes:
             raise RuntimeError("Link42 master key path must be a regular file")
         if metadata.st_size > MAX_MASTER_KEY_FILE_BYTES:
             raise RuntimeError("Link42 master key file is too large")
-        os.fchmod(source.fileno(), 0o600)
+        # 只读挂载的 0400/0600 凭据无需改动；有额外访问位的普通文件必须收紧。
+        if stat.S_IMODE(metadata.st_mode) & ~0o600:
+            os.fchmod(source.fileno(), 0o600)
         encoded_value = source.read(MAX_MASTER_KEY_FILE_BYTES + 1)
     if len(encoded_value) > MAX_MASTER_KEY_FILE_BYTES:
         raise RuntimeError("Link42 master key file is too large")
@@ -108,7 +110,8 @@ def read_master_key_file(path: Path) -> bytes:
 def require_existing_master_key() -> None:
     """已加密数据库恢复时禁止在错误的配置目录生成另一把主密钥。"""
 
-    if not os.getenv("LINK42_MASTER_KEY", "").strip() and not master_key_path().is_file():
+    configured = Settings().master_key
+    if not (configured and configured.get_secret_value().strip()) and not master_key_path().is_file():
         raise RuntimeError("encrypted database requires the original Link42 master key. Restore it before startup")
 
 
@@ -116,9 +119,9 @@ def require_existing_master_key() -> None:
 def load_master_key() -> bytes:
     """从环境变量或权限受限文件加载主密钥，缺失时安全生成。"""
 
-    configured = os.getenv("LINK42_MASTER_KEY", "").strip()
-    if configured:
-        return decode_master_key(configured)
+    configured = Settings().master_key
+    if configured and configured.get_secret_value().strip():
+        return decode_master_key(configured.get_secret_value())
     path = master_key_path()
     _reject_symlink_components(path.parent)
     if not path.exists():

@@ -17,6 +17,8 @@ from sqlalchemy.orm import Session
 
 from link42_agent import gre, middleware, system
 from link42_agent.validation import managed_child_path
+from link42_api.schemas import AgentTaskStatusRead, ChangePlanRead, LoginRequest
+from link42_common.security import hash_password, hash_token, verify_password
 from link42_api import models
 from link42_api.database import Base, protect_sqlite_sensitive_values
 from link42_api.http_security import RequestBodyLimitMiddleware
@@ -39,6 +41,7 @@ from link42_api.secret_store import create_master_key_file, decrypt_text, encryp
 
 
 @pytest.mark.parametrize("operation", ["load_master_key", "create_master_key_file"])
+@pytest.mark.python_helper
 def test_master_key_fifo_is_rejected_without_blocking(tmp_path, operation):
     path = tmp_path / "master.key"
     os.mkfifo(path)
@@ -91,8 +94,8 @@ def test_master_key_creation_publishes_only_complete_key(tmp_path, monkeypatch):
         assert pending.result(timeout=3) == winner
     assert path.stat().st_mode & 0o777 == 0o600
     assert list(tmp_path.iterdir()) == [path]
-from link42_api.schemas import AgentTaskStatusRead, ChangePlanRead, LoginRequest
-from link42_common.security import hash_password, hash_token, verify_password
+
+
 
 
 def request_with_cookie(token: str) -> Request:
@@ -231,6 +234,7 @@ def test_request_body_limit_replays_body_once_then_waits_for_real_disconnect() -
     asyncio.run(scenario())
 
 
+@pytest.mark.python_helper
 def test_request_body_limit_serves_static_file_with_legacy_asgi_disconnect_listener(tmp_path) -> None:
     """用子进程限时验证 ASGI 2.3 静态响应，防止忙循环挂住整个测试进程。"""
 

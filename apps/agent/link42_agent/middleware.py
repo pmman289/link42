@@ -7,6 +7,7 @@ import os
 import platform
 import re
 import shutil
+import sys
 import tempfile
 from pathlib import Path
 from typing import Any, Optional
@@ -15,6 +16,7 @@ from urllib.parse import urlsplit
 
 from .commands import service_unit_is_absent
 from .config import AgentConfig
+from .controller_http import open_controller_asset
 from .service_manager import OpenWrtUciManager, detect_service_manager
 from .system import kernel_newer_than, mimic_runtime_health, read_os_release, run_command
 from .validation import (
@@ -600,13 +602,13 @@ def install_udp2raw(config: AgentConfig, dry_run: bool = False) -> dict[str, Any
             write_units()
         result = reload_services()
     except Exception:
-        for path, backup in backups.items():
+        for path, saved_path in backups.items():
             try:
-                if backup is None:
+                if saved_path is None:
                     path.unlink(missing_ok=True)
                 else:
                     ensure_managed_directory(path.parent)
-                    shutil.copy2(backup, path)
+                    shutil.copy2(saved_path, path)
             except OSError:
                 # Preserve the original install error; the next task/status
                 # call will still expose any file that could not be restored.
@@ -644,7 +646,7 @@ def cpu_has_aes() -> bool:
 def machine_endian() -> str:
     """返回当前机器字节序，用于选择 mips udp2raw 资产。"""
 
-    return "le" if os.sys.byteorder == "little" else "be"
+    return "le" if sys.byteorder == "little" else "be"
 
 
 def download_asset(config: AgentConfig, asset: str, target: Path) -> None:
@@ -663,7 +665,7 @@ def download_asset(config: AgentConfig, asset: str, target: Path) -> None:
     fd, tmp_name = tempfile.mkstemp(prefix="udp2raw-", dir=str(target.parent))
     fd_owned = True
     try:
-        with request.urlopen(http_request, timeout=60) as response:
+        with open_controller_asset(http_request, timeout=60) as response:
             expected_sha256 = str(response.headers.get("X-Link42-Asset-SHA256") or "").strip().lower()
             if not re.fullmatch(r"[0-9a-f]{64}", expected_sha256):
                 raise RuntimeError("udp2raw asset response is missing a valid SHA-256")
@@ -893,7 +895,7 @@ def init_path(mode: str, instance: str) -> Path:
     return OPENWRT_INIT_DIR / init_name(mode, instance)
 
 
-def validate_instance_name(instance: str) -> str:
+def validate_instance_name(instance: object) -> str:
     """校验中间层实例名只包含服务名安全字符。"""
 
     return validate_managed_instance_name(instance, "udp2raw instance")
@@ -1380,6 +1382,7 @@ def mimic_service_action(payload: dict[str, Any], action: str, dry_run: bool = F
     }
     if dry_run:
         result["dry_run"] = True
+    snippet: str | None
     if action == "apply":
         snippet = build_mimic_snippet(payload)
     elif action == "start":

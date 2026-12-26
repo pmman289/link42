@@ -68,7 +68,7 @@ def test_invalid_fixed_addresses(values):
 @pytest.mark.parametrize("legacy", [False, True])
 @pytest.mark.parametrize("replace", [False, True])
 def test_task_results_keep_configuration_identity_protection(engine, monkeypatch, protocol, legacy, replace):
-    monkeypatch.setattr(main, "verify_token", lambda *_: True)
+    monkeypatch.setattr("link42_api.node_runtime.verify_token", lambda *_: True)
     with Session(engine) as db:
         node = main.create_node(schemas.NodeCreate(endpoint_ips=["192.0.2.1"], name="a"), db).node
         node_id = node.id

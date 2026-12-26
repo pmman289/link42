@@ -16,7 +16,7 @@ from link42_common.version import AGENT_VERSION
 def db(monkeypatch):
     """使用独立的 SQLite 数据库和真实的任务入队、回写逻辑。"""
 
-    monkeypatch.setattr(main, "verify_token", lambda *_: True)
+    monkeypatch.setattr("link42_api.node_runtime.verify_token", lambda *_: True)
     engine = create_engine("sqlite://")
     Base.metadata.create_all(engine)
     with Session(engine, autoflush=False) as session:

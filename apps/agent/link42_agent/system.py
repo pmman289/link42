@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
+from heapq import nsmallest
 import logging
 import math
 import os
@@ -11,14 +12,22 @@ import socket
 import subprocess
 import time
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any
 
 from link42_common.agent_protocol import bounded_list_result
 from link42_common.diagnostics import scrub_text_for_log
 from link42_wireguard import parse_wg_quick, parsed_interface_to_dict
 
-from .service_manager import DirectWgQuickManager, OpenWrtUciManager, UnsupportedServiceManager, detect_service_manager
-from .commands import MAX_COMMAND_OUTPUT_BYTES, interface_is_absent, require_cleanup_success, run_bounded_command
+from .service_manager import (
+    DirectWgQuickManager,
+    OpenRCServiceManager,
+    OpenWrtUciManager,
+    ServiceManager,
+    SystemdServiceManager,
+    UnsupportedServiceManager,
+    detect_service_manager,
+)
+from .commands import MAX_COMMAND_OUTPUT_BYTES, interface_is_absent, require_cleanup_success, run_bounded_command, subprocess_env
 from .validation import atomic_write_bytes, atomic_write_text, ensure_managed_directory, managed_child_path, read_existing_bytes, read_existing_text, validate_interface_name
 
 
@@ -93,7 +102,8 @@ def get_agent_platform() -> dict[str, Any]:
     service_manager = get_service_manager_name()
     release = platform.release()
     os_release = read_os_release()
-    libc_name, libc_version = platform.libc_ver()
+    libc_name, version = platform.libc_ver()
+    libc_version: str | None = version or None
     if platform.system().lower() == "linux" and shutil.which("ldd"):
         result = run_command(["ldd", "--version"], allow_failure=True, log_failure=False)
         output = f"{result.get('stdout', '')}\n{result.get('stderr', '')}".lower()
@@ -211,13 +221,15 @@ def network_interfaces() -> list[str]:
     """返回可用于中间层绑定的普通网络接口名。"""
 
     sys_class_net = Path("/sys/class/net")
-    if not sys_class_net.exists():
+    try:
+        # 协议 v1 每个元数据列表最多 256 项。超限会让整台节点无法注册。
+        return nsmallest(256, (
+            item.name for item in sys_class_net.iterdir()
+            if item.name != "lo" and not item.name.startswith(("wg", "tun", "tap"))
+            and item.name.isprintable()
+        ))
+    except OSError:
         return []
-    return sorted(
-        item.name
-        for item in sys_class_net.iterdir()
-        if item.name != "lo" and not item.name.startswith(("wg", "tun", "tap"))
-    )
 
 
 def scan_wg_quick_configs(wireguard_dir: str = DEFAULT_WIREGUARD_DIR) -> list[dict[str, Any]]:
@@ -271,157 +283,140 @@ def _wireguard_candidates(wireguard_dir: str) -> Iterator[dict[str, Any] | None]
             yield None
 
 
+def _validate_wireguard_text(content: object) -> str:
+    if not isinstance(content, str) or "\x00" in content:
+        raise ValueError("WireGuard config must be text without NUL")
+    if len(content.encode("utf-8")) > WIREGUARD_CONFIG_MAX_BYTES:
+        raise ValueError("WireGuard config is too large")
+    return content
+
+
+def publish_wireguard_config(target: Path, content: str) -> Path | None:
+    """只负责文件发布。必须完成受限权限的备份以后才能替换现有配置。"""
+
+    _validate_wireguard_text(content)
+    ensure_managed_directory(target.parent)
+    backup = rotate_wireguard_backup(target) if target.exists() else None
+    atomic_write_text(target, content)
+    return backup
+
+
+def _restore_wireguard_config(
+    interface_name: str,
+    target: Path,
+    proposed: str,
+    backup: Path | None,
+    manager: ServiceManager,
+    service_state: dict[str, Any],
+) -> None:
+    """既有配置必须从备份恢复，找不到备份或发生并发修改时保留现场。"""
+
+    if target.exists() and read_existing_bytes(target) != proposed.encode("utf-8"):
+        raise RuntimeError("WireGuard config changed during deployment")
+    if backup is None:
+        stopped = manager.stop(interface_name)
+        if isinstance(manager, DirectWgQuickManager):
+            require_cleanup_success(stopped)
+        target.unlink(missing_ok=True)
+        return
+    atomic_write_bytes(target, read_existing_bytes(backup))
+    if not isinstance(manager, DirectWgQuickManager) and service_state["active_state"] == "inactive":
+        manager.stop(interface_name)
+    else:
+        # direct 模式缺乏服务状态；沿用重启旧配置的恢复语义。
+        manager.restart(interface_name)
+
+
+def _direct_wireguard_manager(manager: ServiceManager, wireguard_dir: str) -> DirectWgQuickManager:
+    """复用当前后端的执行器，切换到 direct 时不能跳过注入的隔离边界。"""
+
+    root = Path(wireguard_dir)
+    directory = None if root == Path(DEFAULT_WIREGUARD_DIR) else root
+    if isinstance(manager, DirectWgQuickManager) and manager.config_dir == directory:
+        return manager
+    if not isinstance(manager, (DirectWgQuickManager, SystemdServiceManager, OpenRCServiceManager)):
+        raise RuntimeError("direct wg-quick is not available on this host")
+    return DirectWgQuickManager(manager.run_command, directory)
+
+
+def _require_service_config_dir(manager: ServiceManager, wireguard_dir: str) -> None:
+    """按接口名安装的 wg-quick 服务只会读取系统默认目录。"""
+
+    if manager.name in {"systemd", "openrc"} and Path(wireguard_dir) != Path(DEFAULT_WIREGUARD_DIR):
+        raise RuntimeError(
+            f"{manager.name} wg-quick services require {DEFAULT_WIREGUARD_DIR}; "
+            "cannot use a custom WireGuard directory"
+        )
+
+
 def apply_wireguard_config(
     payload: dict[str, Any],
     wireguard_dir: str = DEFAULT_WIREGUARD_DIR,
     dry_run: bool = False,
 ) -> dict[str, Any]:
-    """写入 WireGuard 配置并调用 wg-quick 应用。
-
-    如果目标配置已存在，先原子更新上一次的备份，避免接管导入配置时误丢原文件。
-    本地体验模式下 dry_run=True，只写配置和备份，不调用 wg-quick 改动网络。
-    """
+    """先校验配置和改名目标，再发布文件并应用。演练模式不操作服务或文件。"""
 
     interface_name = validate_interface_name(payload["interface_name"])
-    config_text = payload["config"]
-    if not isinstance(config_text, str):
-        raise ValueError("WireGuard config must be text")
-    if len(config_text.encode("utf-8")) > WIREGUARD_CONFIG_MAX_BYTES:
-        raise ValueError("WireGuard config is too large")
-    enable_on_boot = bool(payload.get("enable_on_boot"))
+    config_text = _validate_wireguard_text(payload["config"])
+    enable_on_boot = payload.get("enable_on_boot", False)
+    if not isinstance(enable_on_boot, bool):
+        raise ValueError("enable_on_boot must be a boolean")
+    previous = payload.get("previous_interface_name")
+    previous_name = validate_interface_name(previous, "previous interface name") if previous else None
     manager = detect_service_manager(run_command)
-    previous_value = str(payload.get("previous_interface_name") or "").strip()
-    previous_interface_name = validate_interface_name(previous_value, "previous interface name") if previous_value else None
-    if isinstance(manager, OpenWrtUciManager) and dry_run:
-        parsed = parse_wg_quick(config_text, name=interface_name)
-        return {
-            "changed": False,
-            "dry_run": True,
-            "manager": manager.name,
-            "config_backend": "uci",
-            "warnings": parsed.warnings + [warning for peer in parsed.peers for warning in peer.warnings],
-            "message": "dry-run enabled, UCI and network state were not changed",
-        }
-    rename_cleanup = None
     if dry_run:
-        rename_cleanup = cleanup_previous_wireguard_interface(
-            previous_interface_name,
-            interface_name,
-            manager,
-            wireguard_dir,
-            dry_run=True,
-        )
-    if isinstance(manager, OpenWrtUciManager):
-        result = manager.apply_config(interface_name, config_text, enable_on_boot=enable_on_boot)
-        rename_cleanup = cleanup_previous_wireguard_interface(
-            previous_interface_name,
-            interface_name,
-            manager,
-            wireguard_dir,
-        )
-        if rename_cleanup:
-            result["rename_cleanup"] = rename_cleanup
-        return result
+        parsed = parse_wg_quick(config_text, name=interface_name)
+        uci = isinstance(manager, OpenWrtUciManager)
+        return {
+            "changed": False, "dry_run": True, "manager": manager.name,
+            "config_backend": "uci" if uci else "wg-quick",
+            "config_path": None if uci else str(wireguard_config_path(wireguard_dir, interface_name)),
+            "warnings": parsed.warnings + [warning for peer in parsed.peers for warning in peer.warnings],
+            "message": "dry-run enabled, configuration and network state were not changed",
+        }
     if isinstance(manager, UnsupportedServiceManager):
         raise RuntimeError(manager.state(interface_name)["message"])
-
-    target = wireguard_config_path(wireguard_dir, interface_name)
-    ensure_managed_directory(target.parent)
-    service_state = manager.state(interface_name)
-
-    backup_path: Optional[str] = None
-    if target.exists():
-        if target.stat().st_size > WIREGUARD_CONFIG_MAX_BYTES:
-            raise ValueError("WireGuard config file is too large")
-        backup_path = str(rotate_wireguard_backup(target))
-
-    config_written = False
-    apply_manager = manager if service_state["managed"] or enable_on_boot else DirectWgQuickManager(run_command)
-    try:
-        atomic_write_text(target, config_text)
-        config_written = True
-
-        if dry_run:
-            return {
-                "changed": True,
-                "dry_run": True,
-                "config_path": str(target),
-                "backup_path": backup_path,
-                "rename_cleanup": rename_cleanup,
-                "message": "dry-run enabled, wg-quick was not executed",
-            }
-
-        if service_state["managed"]:
-            apply_result = manager.restart(interface_name)
-            enable_result = manager.enable(interface_name) if enable_on_boot else None
-            result = {
-                "changed": True,
-                "config_path": str(target),
-                "backup_path": backup_path,
-                "service": service_state,
-                "restart": apply_result,
-                "enable": enable_result,
-            }
-        elif enable_on_boot:
-            enable_result = manager.enable(interface_name)
-            restart_result = manager.restart(interface_name)
-            result = {
-                "changed": True,
-                "config_path": str(target),
-                "backup_path": backup_path,
-                "service": service_state,
-                "enable": enable_result,
-                "restart": restart_result,
-            }
-        else:
-            restart_result = DirectWgQuickManager(run_command).restart(interface_name)
-            if "down" in restart_result and "up" in restart_result:
-                result = {
-                    "changed": True,
-                    "config_path": str(target),
-                    "backup_path": backup_path,
-                    "service": service_state,
-                    "down": restart_result["down"],
-                    "up": restart_result["up"],
-                }
-            else:
-                result = {
-                    "changed": True,
-                    "config_path": str(target),
-                    "backup_path": backup_path,
-                    "service": service_state,
-                    "restart": restart_result,
-                }
-    except Exception:
-        if config_written:
-            try:
-                if backup_path and Path(backup_path).exists():
-                    atomic_write_bytes(target, read_existing_bytes(Path(backup_path)))
-                    if isinstance(apply_manager, DirectWgQuickManager):
-                        # direct 模式没有可靠的 active 状态；重启旧配置才能
-                        # 恢复在尝试新配置前已经运行的隧道。
-                        apply_manager.restart(interface_name)
-                    elif service_state["active_state"] == "inactive":
-                        apply_manager.stop(interface_name)
-                    else:
-                        apply_manager.restart(interface_name)
-                else:
-                    try:
-                        apply_manager.stop(interface_name)
-                    finally:
-                        target.unlink(missing_ok=True)
-            except Exception as restore_error:
-                logger.error("WireGuard 配置失败回滚异常 interface=%s error=%s", interface_name, scrub_text_for_log(restore_error))
-        raise
-
-    if not dry_run:
-        rename_cleanup = cleanup_previous_wireguard_interface(
-            previous_interface_name,
-            interface_name,
-            manager,
-            wireguard_dir,
+    if isinstance(manager, OpenWrtUciManager):
+        result = manager.apply_config(interface_name, config_text, enable_on_boot=enable_on_boot)
+    else:
+        target = wireguard_config_path(wireguard_dir, interface_name)
+        state = manager.state(interface_name)
+        use_service = state["managed"] or enable_on_boot
+        if use_service:
+            _require_service_config_dir(manager, wireguard_dir)
+        if previous_name and previous_name != interface_name and Path(wireguard_dir) != Path(DEFAULT_WIREGUARD_DIR):
+            if manager.state(previous_name).get("managed"):
+                _require_service_config_dir(manager, wireguard_dir)
+        backend = (
+            manager if use_service and not isinstance(manager, DirectWgQuickManager)
+            else _direct_wireguard_manager(manager, wireguard_dir)
         )
-    result["rename_cleanup"] = rename_cleanup
+        backup = publish_wireguard_config(target, config_text)
+        result = {
+            "changed": True, "config_path": str(target), "backup_path": str(backup) if backup else None,
+            "service": state,
+        }
+        try:
+            restarted = backend.restart(interface_name)
+            if use_service:
+                # 新配置可以启动后再启用自启，避免首次部署失败留下空服务。
+                result["restart"] = restarted
+                result["enable"] = backend.enable(interface_name) if enable_on_boot else None
+                if enable_on_boot and isinstance(backend, DirectWgQuickManager):
+                    result["warnings"] = ["直接调用 wg-quick 的节点无法设置开机自启"]
+            else:
+                result.update(restarted)
+        except Exception as failure:
+            try:
+                _restore_wireguard_config(interface_name, target, config_text, backup, backend, state)
+            except Exception as rollback:
+                raise RuntimeError(
+                    f"{scrub_text_for_log(failure)}; WireGuard rollback incomplete: {scrub_text_for_log(rollback)}"
+                ) from rollback
+            raise
+    cleanup = cleanup_previous_wireguard_interface(previous_name, interface_name, manager, wireguard_dir)
+    if cleanup or not isinstance(manager, OpenWrtUciManager):
+        result["rename_cleanup"] = cleanup
     return result
 
 
@@ -451,21 +446,25 @@ def cleanup_previous_wireguard_interface(
         }
     if isinstance(manager, OpenWrtUciManager):
         state = manager.state(previous_interface_name)
+        if state["active_state"] == "active" and not state["managed"]:
+            raise RuntimeError("cannot confirm OpenWrt WireGuard interface ownership")
         stop_result = manager.stop(previous_interface_name) if state["active_state"] == "active" else None
-        runtime_after = assert_wireguard_stopped(
+        openwrt_runtime = assert_wireguard_stopped(
             previous_interface_name, {"stop": stop_result}, wait_seconds=OPENWRT_INTERFACE_STOP_TIMEOUT_SECONDS
         )
         return {
             "previous_interface_name": previous_interface_name,
             "service": state,
             "stop": stop_result,
-            "runtime": runtime_after,
+            "runtime": openwrt_runtime,
             "delete_config": manager.delete_config(previous_interface_name),
         }
     if isinstance(manager, UnsupportedServiceManager):
         return None
 
     state = manager.state(previous_interface_name)
+    if state.get("managed"):
+        _require_service_config_dir(manager, wireguard_dir)
     wg_state = run_command(["wg", "show", previous_interface_name], allow_failure=True)
     if wg_state["returncode"] != 0 and not interface_is_absent(wg_state):
         raise RuntimeError("cannot confirm previous WireGuard interface status")
@@ -473,7 +472,7 @@ def cleanup_previous_wireguard_interface(
     if state.get("active_state") == "active":
         stop_result = manager.stop(previous_interface_name)
     elif wg_state["returncode"] == 0:
-        stop_result = DirectWgQuickManager(run_command).stop(previous_interface_name)
+        stop_result = _direct_wireguard_manager(manager, wireguard_dir).stop(previous_interface_name)
     runtime_after = assert_wireguard_stopped(previous_interface_name, {"stop": stop_result}) if stop_result else None
 
     disable_result = disable_wireguard_service(previous_interface_name, manager, state)
@@ -497,7 +496,10 @@ def rotate_wireguard_backup(target: Path) -> Path:
     """先以仅属主可读写的权限替换备份，再清理同接口旧版的时间戳备份。"""
 
     backup = target.with_name(f"{target.name}.link42-backup")
-    atomic_write_bytes(backup, read_existing_bytes(target), mode=0o600)
+    original = read_existing_bytes(target)
+    if len(original) > WIREGUARD_CONFIG_MAX_BYTES:
+        raise ValueError("WireGuard config file is too large")
+    atomic_write_bytes(backup, original, mode=0o600)
     for old_backup in target.parent.glob(f"{target.name}.link42-backup-*"):
         old_backup.unlink(missing_ok=True)
     return backup
@@ -594,7 +596,9 @@ def disable_wireguard_service(interface_name: str, manager: Any, service_state: 
     return result
 
 
-def start_wireguard_interface(payload: dict[str, Any], dry_run: bool = False) -> dict[str, Any]:
+def start_wireguard_interface(
+    payload: dict[str, Any], dry_run: bool = False, *, wireguard_dir: str | None = None,
+) -> dict[str, Any]:
     """启动指定 WireGuard 接口。"""
 
     interface_name = validate_interface_name(payload["interface_name"])
@@ -607,16 +611,22 @@ def start_wireguard_interface(payload: dict[str, Any], dry_run: bool = False) ->
         return {"changed": False, "runtime_status": "running", "message": "interface already running"}
     service_state = current["service"]
     manager = detect_service_manager(run_command)
-    if service_state["managed"] or isinstance(manager, OpenWrtUciManager):
+    wireguard_dir = wireguard_dir or DEFAULT_WIREGUARD_DIR
+    if isinstance(manager, OpenWrtUciManager) and not service_state["managed"]:
+        raise RuntimeError("cannot confirm OpenWrt WireGuard interface ownership")
+    if service_state["managed"]:
+        _require_service_config_dir(manager, wireguard_dir)
         return {
             "changed": True,
             "service": service_state,
             "start": manager.start(interface_name),
         }
-    return {"changed": True, "up": run_command(["wg-quick", "up", interface_name], allow_failure=False)}
+    return {"changed": True, "up": _direct_wireguard_manager(manager, wireguard_dir).start(interface_name)}
 
 
-def stop_wireguard_interface(payload: dict[str, Any], dry_run: bool = False) -> dict[str, Any]:
+def stop_wireguard_interface(
+    payload: dict[str, Any], dry_run: bool = False, *, wireguard_dir: str | None = None,
+) -> dict[str, Any]:
     """关闭指定 WireGuard 接口。"""
 
     interface_name = validate_interface_name(payload["interface_name"])
@@ -629,7 +639,11 @@ def stop_wireguard_interface(payload: dict[str, Any], dry_run: bool = False) -> 
         return {"changed": False, "runtime_status": "stopped", "message": "interface already stopped"}
     service_state = current["service"]
     manager = detect_service_manager(run_command)
-    if service_state["managed"] or isinstance(manager, OpenWrtUciManager):
+    wireguard_dir = wireguard_dir or DEFAULT_WIREGUARD_DIR
+    if isinstance(manager, OpenWrtUciManager) and not service_state["managed"]:
+        raise RuntimeError("cannot confirm OpenWrt WireGuard interface ownership")
+    if service_state["managed"]:
+        _require_service_config_dir(manager, wireguard_dir)
         result = {
             "changed": True,
             "service": service_state,
@@ -638,7 +652,7 @@ def stop_wireguard_interface(payload: dict[str, Any], dry_run: bool = False) -> 
         wait_seconds = OPENWRT_INTERFACE_STOP_TIMEOUT_SECONDS if isinstance(manager, OpenWrtUciManager) else 0
         result["runtime"] = assert_wireguard_stopped(interface_name, result, wait_seconds=wait_seconds)
         return result
-    result = {"changed": True, "down": run_command(["wg-quick", "down", interface_name], allow_failure=True)}
+    result = {"changed": True, "down": _direct_wireguard_manager(manager, wireguard_dir).stop(interface_name)}
     result["runtime"] = assert_wireguard_stopped(interface_name, result)
     return result
 
@@ -667,6 +681,8 @@ def delete_wireguard_config(
         return manager.delete_config(interface_name)
     if isinstance(manager, UnsupportedServiceManager):
         raise RuntimeError(manager.state(interface_name)["message"])
+    if current["service"].get("managed"):
+        _require_service_config_dir(manager, wireguard_dir)
     service_disable = disable_wireguard_service(interface_name, manager, current["service"])
     if target.exists():
         target.unlink()
@@ -696,10 +712,9 @@ def run_command(
     """执行系统命令，并按调用场景决定是否记录预期失败。"""
 
     effective_timeout = timeout if timeout is not None else command_timeout_seconds()
-    effective_env = subprocess_env()
-    if env:
-        effective_env.update(env)
+    effective_env = subprocess_env(env)
     safe_command = sanitize_command_for_log(command)
+    contains_credentials = safe_command != command
     started_at = time.monotonic()
     logger.debug("执行系统命令 command=%s timeout=%s allow_failure=%s", safe_command, effective_timeout, allow_failure)
     try:
@@ -709,6 +724,18 @@ def run_command(
             output_limit=MAX_COMMAND_OUTPUT_BYTES,
             env=effective_env,
         )
+    except (FileNotFoundError, PermissionError) as exc:
+        # 可选工具在探测后仍可能被卸载。此处不能把命令缺失解释成设备已停止。
+        if not allow_failure:
+            raise
+        missing = isinstance(exc, FileNotFoundError)
+        return {
+            "command": safe_command,
+            "returncode": 127 if missing else 126,
+            "stdout": "",
+            "stderr": "command not found" if missing else "permission denied",
+            "truncated": False,
+        }
     except subprocess.TimeoutExpired as exc:
         duration = time.monotonic() - started_at
         log_method = logger.warning if log_failure else logger.debug
@@ -716,8 +743,8 @@ def run_command(
         result = {
             "command": safe_command,
             "returncode": 124,
-            "stdout": str(exc.stdout or ""),
-            "stderr": str(exc.stderr or "") or f"command timed out after {effective_timeout:g}s",
+            "stdout": "" if contains_credentials else str(exc.stdout or ""),
+            "stderr": ("" if contains_credentials else str(exc.stderr or "")) or f"command timed out after {effective_timeout:g}s",
             "timeout": effective_timeout,
             "truncated": True,
         }
@@ -725,11 +752,13 @@ def run_command(
             raise RuntimeError(f"command timed out after {effective_timeout:g}s: {' '.join(safe_command)}") from exc
         return result
     duration = time.monotonic() - started_at
+    # UCI 等工具可能把参数原样写入错误消息。含凭据的命令无需保留输出。
+    stderr = "command output redacted" if contains_credentials and bounded.stderr else bounded.stderr
     result = {
         "command": safe_command,
         "returncode": bounded.returncode,
-        "stdout": bounded.stdout,
-        "stderr": bounded.stderr,
+        "stdout": "" if contains_credentials else bounded.stdout,
+        "stderr": stderr,
         "truncated": bounded.truncated,
     }
     if bounded.returncode == 0:
@@ -741,22 +770,8 @@ def run_command(
             safe_command,
             bounded.returncode,
             duration,
-            scrub_text_for_log(bounded.stderr),
+            scrub_text_for_log(stderr),
         )
     if bounded.returncode != 0 and not allow_failure:
-        raise RuntimeError(f"command failed: {' '.join(safe_command)}\n{scrub_text_for_log(bounded.stderr, limit=4096)}")
+        raise RuntimeError(f"command failed: {' '.join(safe_command)}\n{scrub_text_for_log(stderr, limit=4096)}")
     return result
-
-
-def subprocess_env() -> dict[str, str]:
-    """返回执行系统命令使用的环境，避免 PyInstaller 私有库污染子进程。"""
-
-    effective_env = os.environ.copy()
-    original_library_path = effective_env.pop("LD_LIBRARY_PATH_ORIG", None)
-    library_path = effective_env.get("LD_LIBRARY_PATH")
-    if library_path and "/_MEI" in library_path:
-        if original_library_path:
-            effective_env["LD_LIBRARY_PATH"] = original_library_path
-        else:
-            effective_env.pop("LD_LIBRARY_PATH", None)
-    return effective_env

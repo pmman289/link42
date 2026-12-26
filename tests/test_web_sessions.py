@@ -21,6 +21,7 @@ def sessions(tmp_path, monkeypatch):
     Base.metadata.create_all(engine)
     factory = sessionmaker(bind=engine, autoflush=False)
     monkeypatch.setattr(main, "SessionLocal", factory)
+    monkeypatch.setattr("link42_api.database.SessionLocal", factory)
     monkeypatch.setattr(main.settings, "config_dir", str(tmp_path / "config"))
     monkeypatch.setattr(main.settings, "web_session_idle_seconds", 600)
     monkeypatch.setattr(main.settings, "web_session_absolute_seconds", 3600)

@@ -40,6 +40,7 @@ def session():
 
 
 @pytest.mark.parametrize("database_relative_path", ["data/link42.db", "custom/nested/controller.db"])
+@pytest.mark.python_helper
 def test_fresh_startup_creates_database_directory_in_empty_runtime(tmp_path, database_relative_path):
     """模拟空宿主机目录覆盖镜像 /link42 后，完整首次启动及重启都应成功。"""
 
@@ -483,7 +484,7 @@ def test_gre_stop_cancels_stale_deployments_and_waits_for_running_apply(session,
     assert stop_task is not None
     assert stop_task.status == "pending"
     assert stop_task.payload["depends_on_task_id"] == running_apply.id
-    monkeypatch.setattr(main, "verify_token", lambda token, token_hash: token == "token")
+    monkeypatch.setattr("link42_api.node_runtime.verify_token", lambda token, token_hash: token == "token")
     poll = schemas.AgentPollRequest(node_id=node.id, token="token", agent_version="0.6.0", capabilities=["gre"])
     assert main.agent_poll(poll, session).tasks == []
     running_apply.status = running_status
@@ -547,7 +548,7 @@ def test_wireguard_stop_cancels_pending_apply_and_start(session, monkeypatch, ru
     for task in stale_tasks:
         session.refresh(task)
         assert task.status == "cancelled"
-    monkeypatch.setattr(main, "verify_token", lambda token, token_hash: token == "token")
+    monkeypatch.setattr("link42_api.node_runtime.verify_token", lambda token, token_hash: token == "token")
     poll = schemas.AgentPollRequest(node_id=node.id, token="token", agent_version="0.6.0", capabilities=["wireguard"])
     assert main.agent_poll(poll, session).tasks == []
     running_apply.status = running_status
@@ -740,7 +741,7 @@ def test_missing_logo_returns_not_found(tmp_path):
 def test_branding_logo_route_is_registered_without_web_static_directory():
     """开发模式未挂载 Web 静态目录时，上传 Logo 的公开读取路由仍存在。"""
 
-    assert any(route.path == "/branding/logo" for route in main.app.routes)
+    assert main.app.url_path_for("serve_uploaded_logo") == "/branding/logo"
 
 
 @pytest.mark.parametrize(
@@ -853,7 +854,7 @@ def test_node_delete_preserves_connection_created_after_empty_check(monkeypatch,
             created_ids.append(child.id)
         return cleanup(db, predicate)
 
-    monkeypatch.setattr(main, "delete_link_monitors_where", create_connection_before_cleanup)
+    monkeypatch.setattr("link42_api.routes.nodes.delete_link_monitors_where", create_connection_before_cleanup)
     try:
         with Session(engine) as db:
             with pytest.raises(HTTPException) as error:
@@ -1048,7 +1049,7 @@ def test_monitor_result_rejects_invalid_latency(value):
 
 
 def test_monitor_result_clamps_future_timestamp(session, monkeypatch):
-    monkeypatch.setattr(main, "require_agent", lambda db, node_id, token: db.get(models.Node, node_id))
+    monkeypatch.setattr("link42_api.routes.agent.require_agent", lambda db, node_id, token: db.get(models.Node, node_id))
     node = models.Node(name="monitor-node", agent_token_hash="hash")
     session.add(node)
     session.flush()
@@ -1069,7 +1070,7 @@ def test_monitor_result_clamps_future_timestamp(session, monkeypatch):
 
 
 def test_monitor_result_replay_is_idempotent(session, monkeypatch):
-    monkeypatch.setattr(main, "require_agent", lambda db, node_id, token: db.get(models.Node, node_id))
+    monkeypatch.setattr("link42_api.routes.agent.require_agent", lambda db, node_id, token: db.get(models.Node, node_id))
     node = models.Node(name="monitor-replay", agent_token_hash="hash")
     session.add(node)
     session.flush()
@@ -1091,7 +1092,7 @@ def test_monitor_result_duplicate_timestamp_within_batch_is_idempotent(session, 
     """同一批次重复结果不能绕过禁用 autoflush 的重放去重。"""
 
     session.autoflush = False
-    monkeypatch.setattr(main, "require_agent", lambda db, node_id, token: db.get(models.Node, node_id))
+    monkeypatch.setattr("link42_api.routes.agent.require_agent", lambda db, node_id, token: db.get(models.Node, node_id))
     node = models.Node(name="monitor-batch-replay", agent_token_hash="hash")
     session.add(node)
     session.flush()
@@ -1116,7 +1117,7 @@ def test_monitor_result_duplicate_timestamp_within_batch_is_idempotent(session, 
 
 
 def test_malformed_import_scan_result_is_ignored_instead_of_crashing(session, monkeypatch):
-    monkeypatch.setattr(main, "verify_token", lambda token, token_hash: token == "token")
+    monkeypatch.setattr("link42_api.node_runtime.verify_token", lambda token, token_hash: token == "token")
     node = models.Node(name="scan-node", agent_token_hash="hash", endpoint_ips=["10.0.0.1"])
     session.add(node)
     session.flush()
@@ -1142,7 +1143,7 @@ def test_malformed_import_scan_result_is_ignored_instead_of_crashing(session, mo
 def test_deep_agent_task_result_is_rejected_before_persistence(session, monkeypatch):
     """拒绝持久化异常深度 JSON，并用安全错误结束任务。"""
 
-    monkeypatch.setattr(main, "verify_token", lambda token, token_hash: token == "token")
+    monkeypatch.setattr("link42_api.node_runtime.verify_token", lambda token, token_hash: token == "token")
     node = models.Node(name="deep-result", agent_token_hash="hash")
     session.add(node)
     session.flush()
@@ -1173,7 +1174,7 @@ def test_deep_agent_task_result_is_rejected_before_persistence(session, monkeypa
 def test_invalid_agent_result_cannot_overwrite_concurrently_completed_task(session, monkeypatch):
     """结果校验期间的有效终态不得被随后无效请求的失败写入覆盖。"""
 
-    monkeypatch.setattr(main, "verify_token", lambda token, token_hash: token == "token")
+    monkeypatch.setattr("link42_api.node_runtime.verify_token", lambda token, token_hash: token == "token")
     node = models.Node(name="result-race", agent_token_hash="hash")
     session.add(node)
     session.flush()
@@ -1190,7 +1191,7 @@ def test_invalid_agent_result_cannot_overwrite_concurrently_completed_task(sessi
             winner.commit()
         raise ValueError("invalid result")
 
-    monkeypatch.setattr(main, "validate_agent_result_json", complete_then_reject)
+    monkeypatch.setattr("link42_api.routes.agent.validate_agent_result_json", complete_then_reject)
     with pytest.raises(HTTPException) as caught:
         main.agent_task_result(task_id, schemas.AgentTaskResultRequest(
             node_id=node.id, token="token", status="succeeded", result={},
@@ -1205,7 +1206,7 @@ def test_invalid_agent_result_cannot_overwrite_concurrently_completed_task(sessi
 def test_agent_result_handles_non_object_legacy_task_payload(session, monkeypatch, malformed_payload):
     """旧库中 payload 根类型异常时，迟到结果仍应稳定落库而非触发 500。"""
 
-    monkeypatch.setattr(main, "verify_token", lambda token, token_hash: token == "token")
+    monkeypatch.setattr("link42_api.node_runtime.verify_token", lambda token, token_hash: token == "token")
     node = models.Node(name="legacy-payload", agent_token_hash="hash")
     session.add(node)
     session.flush()
@@ -1315,7 +1316,7 @@ def test_confirm_change_plan_rejects_missing_or_reassigned_interface(session, mo
     else:
         interface.node_id = other_node.id
         session.commit()
-    monkeypatch.setattr(main, "require_task_supported", lambda *_: None)
+    monkeypatch.setattr("link42_api.routes.plans.require_task_supported", lambda *_: None)
     with pytest.raises(HTTPException) as caught:
         main.confirm_change_plan(plan.id, session)
     assert caught.value.status_code == 409
@@ -1346,7 +1347,7 @@ def test_deleted_interface_draft_cannot_apply_to_reused_id(session, monkeypatch,
     session.add(replacement)
     session.commit()
     assert replacement.id == interface_id
-    monkeypatch.setattr(main, "require_task_supported", lambda *_: None)
+    monkeypatch.setattr("link42_api.routes.plans.require_task_supported", lambda *_: None)
     with pytest.raises(HTTPException) as caught:
         main.confirm_change_plan(plan.id, session)
     assert caught.value.status_code == 409
@@ -1405,7 +1406,7 @@ def test_created_looking_glass_query_follows_agent_result(session, monkeypatch):
     assert query.agent_task_id == task.id
     task.status = "running"
     session.commit()
-    monkeypatch.setattr(main, "verify_token", lambda token, token_hash: token == "token")
+    monkeypatch.setattr("link42_api.node_runtime.verify_token", lambda token, token_hash: token == "token")
     main.agent_task_result(task.id, schemas.AgentTaskResultRequest(
         node_id=node_id, token="token", status="succeeded", result={"stdout": "ping success"},
     ), session)
@@ -1417,7 +1418,7 @@ def test_created_looking_glass_query_follows_agent_result(session, monkeypatch):
 def test_full_query_queue_still_reuses_identical_query(session, monkeypatch):
     node_id, key_id = make_query_node_and_key(session)
     first = submit_ping(session, node_id, key_id)
-    monkeypatch.setattr(main, "LOOKING_GLASS_QUERY_QUEUE_LIMIT", 1)
+    monkeypatch.setattr("link42_api.looking_glass_requests.LOOKING_GLASS_QUERY_QUEUE_LIMIT", 1)
     second = submit_ping(session, node_id, key_id)
     assert first.query_id == second.query_id
     assert session.scalar(select(func.count(models.AgentTask.id))) == 1
@@ -1450,7 +1451,7 @@ def test_concurrent_plan_confirm_creates_tasks_only_once(tmp_path, monkeypatch):
         db.commit()
         plan_id = plan.id
     barrier = threading.Barrier(2)
-    monkeypatch.setattr(main, "require_task_supported", lambda *_: None)
+    monkeypatch.setattr("link42_api.routes.plans.require_task_supported", lambda *_: None)
     def confirm():
         with Session(engine, autoflush=False) as db:
             # Race before acquisition of the database allocation lock. Waiting
@@ -1520,7 +1521,7 @@ def test_concurrent_interface_enqueue_preserves_transaction(monkeypatch, tmp_pat
             selected.wait(timeout=10)
         return task
 
-    monkeypatch.setattr(main, "get_interface_task", synchronize_pending_reads)
+    monkeypatch.setattr("link42_api.wireguard_tasks.get_interface_task", synchronize_pending_reads)
 
     def enqueue():
         with Session(engine, autoflush=False) as db:
@@ -1545,7 +1546,7 @@ def test_concurrent_agent_polls_claim_each_task_once(monkeypatch, tmp_path):
 
     engine = create_engine(f"sqlite:///{tmp_path / 'poll.db'}", connect_args={"timeout": 10})
     Base.metadata.create_all(engine)
-    monkeypatch.setattr(main, "verify_token", lambda token, token_hash: token == "token")
+    monkeypatch.setattr("link42_api.node_runtime.verify_token", lambda token, token_hash: token == "token")
     with Session(engine) as db:
         node = models.Node(name="poll-node", agent_token_hash="hash")
         db.add(node)
@@ -1599,7 +1600,7 @@ def test_agent_task_dependency_cycle_is_failed_instead_of_stuck(session):
     session.commit()
 
     monkeypatch = pytest.MonkeyPatch()
-    monkeypatch.setattr(main, "verify_token", lambda token, token_hash: token == "token")
+    monkeypatch.setattr("link42_api.node_runtime.verify_token", lambda token, token_hash: token == "token")
     try:
         result = main.agent_poll(schemas.AgentPollRequest(node_id=node.id, token="token", agent_version="0.6.0", capabilities=["wireguard"]), session)
     finally:
@@ -1623,7 +1624,7 @@ def test_agent_poll_rejects_oversized_legacy_payload(session):
     session.add_all([plan, task])
     session.commit()
     monkeypatch = pytest.MonkeyPatch()
-    monkeypatch.setattr(main, "verify_token", lambda token, token_hash: token == "token")
+    monkeypatch.setattr("link42_api.node_runtime.verify_token", lambda token, token_hash: token == "token")
     try:
         result = main.agent_poll(schemas.AgentPollRequest(node_id=node.id, token="token", agent_version="0.6.0", capabilities=["wireguard"]), session)
     finally:
@@ -1651,7 +1652,7 @@ def test_agent_poll_refreshes_node_heartbeat(session):
     session.add(node)
     session.commit()
     with pytest.MonkeyPatch.context() as monkeypatch:
-        monkeypatch.setattr(main, "verify_token", lambda token, token_hash: token == "token")
+        monkeypatch.setattr("link42_api.node_runtime.verify_token", lambda token, token_hash: token == "token")
         result = main.agent_poll(
             schemas.AgentPollRequest(node_id=node.id, token="token", agent_version="0.6.0", capabilities=["wireguard"]),
             session,
@@ -1673,7 +1674,7 @@ def test_agent_poll_rejects_non_object_legacy_payload_and_updates_plan(session):
     session.add(task)
     session.commit()
     monkeypatch = pytest.MonkeyPatch()
-    monkeypatch.setattr(main, "verify_token", lambda token, token_hash: token == "token")
+    monkeypatch.setattr("link42_api.node_runtime.verify_token", lambda token, token_hash: token == "token")
     try:
         result = main.agent_poll(schemas.AgentPollRequest(node_id=node.id, token="token", agent_version="0.6.0", capabilities=["wireguard"]), session)
     finally:
@@ -1702,7 +1703,7 @@ def test_invalid_agent_result_ends_running_task_and_plan(session, monkeypatch, r
     )
     session.add(task)
     session.commit()
-    monkeypatch.setattr(main, "verify_token", lambda token, token_hash: token == "token")
+    monkeypatch.setattr("link42_api.node_runtime.verify_token", lambda token, token_hash: token == "token")
     request = schemas.AgentTaskResultRequest(
         node_id=node.id,
         token="token",

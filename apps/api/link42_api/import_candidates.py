@@ -6,9 +6,9 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.orm import Session, load_only
 
-from . import models, schemas
+from . import models
+from .schemas import validation
 from .wireguard_service import split_endpoint
-
 
 MAX_CONFIG_BYTES = 512 * 1024
 MAX_SCAN_CANDIDATES = 1000
@@ -63,13 +63,13 @@ def normalize_import_candidate_parsed(value: Any) -> dict[str, Any] | None:
     try:
         if not isinstance(value.get("name"), str):
             return None
-        name = schemas._validate_linux_interface_name(value["name"])
+        name = validation._validate_linux_interface_name(value["name"])
         raw = value.get("raw_config")
         if raw is not None and (not isinstance(raw, str) or len(raw.encode("utf-8")) > MAX_CONFIG_BYTES):
             return None
         private_key = value.get("private_key")
         if private_key is not None:
-            private_key = schemas._validate_wireguard_key(private_key, "WireGuard private key")
+            private_key = validation._validate_wireguard_key(private_key, "WireGuard private key")
 
         def text_list(key: str, max_items: int = 128, max_length: int = 4096) -> list[str]:
             items = value.get(key, [])
@@ -82,7 +82,7 @@ def normalize_import_candidate_parsed(value: Any) -> dict[str, Any] | None:
                 normalized.append(item)
             return normalized
 
-        addresses = schemas._validate_cidrs(text_list("addresses", max_length=128))
+        addresses = validation._validate_cidrs(text_list("addresses", max_length=128))
         dns = text_list("dns", max_length=255)
         pre_up = text_list("pre_up")
         post_up = text_list("post_up")
@@ -115,23 +115,23 @@ def normalize_import_candidate_parsed(value: Any) -> dict[str, Any] | None:
                 raise ValueError("invalid import candidate peer")
             public_key = peer.get("public_key")
             if public_key is not None:
-                public_key = schemas._validate_wireguard_key(public_key, "WireGuard public key")
+                public_key = validation._validate_wireguard_key(public_key, "WireGuard public key")
             preshared_key = peer.get("preshared_key")
             if preshared_key is not None:
-                preshared_key = schemas._validate_wireguard_key(preshared_key, "WireGuard preshared key")
+                preshared_key = validation._validate_wireguard_key(preshared_key, "WireGuard preshared key")
             allowed_ips_value = peer.get("allowed_ips", [])
             if not isinstance(allowed_ips_value, list) or len(allowed_ips_value) > 256:
                 raise ValueError("invalid import candidate allowed_ips")
             if any(not isinstance(item, str) for item in allowed_ips_value):
                 raise ValueError("invalid import candidate allowed_ips")
-            allowed_ips = schemas._validate_cidrs(allowed_ips_value)
+            allowed_ips = validation._validate_cidrs(allowed_ips_value)
             endpoint = peer.get("endpoint")
             if endpoint is not None:
                 if not isinstance(endpoint, str) or len(endpoint) > 255 or any(ord(char) < 0x20 or ord(char) == 0x7F for char in endpoint):
                     raise ValueError("invalid import candidate endpoint")
                 host, port = split_endpoint(endpoint)
                 if host is not None:
-                    schemas._validate_endpoint_host(host)
+                    validation._validate_endpoint_host(host)
                 if port is not None and not 1 <= port <= 65535:
                     raise ValueError("invalid import candidate endpoint port")
             keepalive = peer.get("persistent_keepalive")
@@ -205,8 +205,8 @@ def merge_import_scan(db: Session, node_id: int, result: dict[str, Any]) -> bool
         if candidate is None:
             partial = True
             continue
-        path, parsed = candidate
-        scanned[path] = parsed
+        path, candidate_data = candidate
+        scanned[path] = candidate_data
 
     names = existing_interface_names(db, node_id)
     model = models.ImportCandidate

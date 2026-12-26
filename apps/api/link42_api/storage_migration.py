@@ -140,7 +140,9 @@ def sqlite_storage_is_current(path: Path) -> bool:
                 require_existing_master_key()
                 if not isinstance(row[0], str) or not row[0].startswith(ENCRYPTED_PREFIX):
                     raise RuntimeError("invalid Link42 storage revision")
-                return decrypt_text(row[0]) == STORAGE_REVISION
+                if decrypt_text(row[0]) != STORAGE_REVISION:
+                    raise RuntimeError("unknown Link42 storage revision")
+                return True
         sample = _existing_ciphertext(connection)
         if sample is not None:
             require_existing_master_key()
@@ -176,21 +178,27 @@ def _protect_column(
         last_id = rows[-1][0]
 
 
-def protect_sqlite_sensitive_values(path: Path) -> int:
-    """原子迁移已有列，容忍升级备份缺表、缺列，清除可恢复 Agent Token。"""
+def protect_connection(connection: sqlite3.Connection) -> int:
+    """在调用者事务中保护敏感列，兼容缺表、缺列的历史库。"""
 
     changed = 0
-    with closing(sqlite3.connect(path)) as connection, connection:
-        connection.execute("PRAGMA secure_delete=ON")
-        connection.execute("BEGIN IMMEDIATE")
-        node_columns = {row[1] for row in connection.execute("PRAGMA table_info(nodes)")}
-        if "agent_token_value" in node_columns:
-            changed += connection.execute(
-                "UPDATE nodes SET agent_token_value = NULL WHERE agent_token_value IS NOT NULL"
-            ).rowcount
-        for table, columns in SENSITIVE_COLUMNS.items():
-            existing = {row[1] for row in connection.execute(f"PRAGMA table_info({table})")}
-            for column, protect in columns.items():
-                if column in existing:
-                    changed += _protect_column(connection, table, column, protect)
+    connection.execute("PRAGMA secure_delete=ON")
+    node_columns = {row[1] for row in connection.execute("PRAGMA table_info(nodes)")}
+    if "agent_token_value" in node_columns:
+        changed += connection.execute(
+            "UPDATE nodes SET agent_token_value = NULL WHERE agent_token_value IS NOT NULL"
+        ).rowcount
+    for table, columns in SENSITIVE_COLUMNS.items():
+        existing = {row[1] for row in connection.execute(f"PRAGMA table_info({table})")}
+        for column, protect in columns.items():
+            if column in existing:
+                changed += _protect_column(connection, table, column, protect)
     return changed
+
+
+def protect_sqlite_sensitive_values(path: Path) -> int:
+    """在独立事务中升级 SQLite 快照。"""
+
+    with closing(sqlite3.connect(path)) as connection, connection:
+        connection.execute("BEGIN IMMEDIATE")
+        return protect_connection(connection)

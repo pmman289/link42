@@ -3,7 +3,6 @@
 使用进程内 ASGI 测试客户端，无需侦听端口或启动 Agent。
 """
 
-from link42_api import main
 from http_fixtures import browser as browser, register
 
 
@@ -82,8 +81,8 @@ def test_http_both_sides_keep_roles_and_restart_after_interrupted_deployment(bro
     """两端轮询互相独立，测试不运行任何真实服务或系统命令。"""
 
     keys = iter([("one-private", "one-public"), ("two-private", "two-public")])
-    monkeypatch.setattr(main, "generate_wireguard_keypair", lambda: next(keys))
-    monkeypatch.setattr(main, "generate_preshared_key", lambda: "shared-test-value")
+    monkeypatch.setattr("link42_api.routes.managed_links.generate_wireguard_keypair", lambda: next(keys))
+    monkeypatch.setattr("link42_api.routes.managed_links.generate_preshared_key", lambda: "shared-test-value")
     agents = [register(browser, f"node{i}", f"192.0.2.{i}") for i in (1, 2)]
     body = {
         "peer_node_id": agents[1]["node_id"],

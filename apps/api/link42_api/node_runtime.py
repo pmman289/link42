@@ -1,0 +1,197 @@
+"""节点心跳、版本与能力快照，按当前时间判定在线状态。"""
+
+from __future__ import annotations
+
+import logging
+from datetime import datetime, timedelta
+from typing import Any
+
+from fastapi import HTTPException
+from link42_common.connection_types import TASK_REQUIREMENTS
+from link42_common.security import verify_token
+from link42_common.time import utc_now
+from sqlalchemy.orm import Session
+
+from . import models, schemas
+from .config import settings
+from .node_tasks import lock_node
+from .schemas.agent import AgentMetadata
+from .upgrade_progress import observe_upgrade
+
+logger = logging.getLogger(__name__)
+
+
+def json_object(value: Any) -> dict[str, Any]:
+    """将旧库/外部 JSON 字段安全规整为对象。"""
+
+    return value if isinstance(value, dict) else {}
+
+
+def require_agent(db: Session, node_id: int, token: str) -> models.Node:
+    """校验 Agent 身份，并返回对应节点。"""
+    node = db.get(models.Node, node_id)
+    if node is None or not verify_token(token, node.agent_token_hash):
+        logger.warning("Agent 鉴权失败 node_id=%s", node_id)
+        raise HTTPException(status_code=401, detail="invalid agent credentials")
+    return node
+
+
+def is_node_online(node: models.Node, now: datetime | None = None) -> bool:
+    """根据状态和最近心跳判断节点是否在线。"""
+
+    if node.status != "online" or node.last_seen_at is None:
+        return False
+    current_time = now or utc_now()
+    return current_time - node.last_seen_at <= timedelta(seconds=settings.agent_offline_after_seconds)
+
+
+def refresh_node_runtime_status(node: models.Node, now: datetime | None = None) -> models.Node:
+    """把心跳超时的节点标记为离线，避免前端看到过期在线状态。"""
+
+    if node.status == "online" and not is_node_online(node, now=now):
+        node.status = "offline"
+    return node
+
+
+def touch_node_heartbeat(node: models.Node, now: datetime | None = None) -> datetime:
+    """统一更新 Agent 入口的在线状态和最近上报时间。"""
+
+    current_time = now or utc_now()
+    node.status = "online"
+    node.last_seen_at = current_time
+    return current_time
+
+
+def node_runtime_status(node: models.Node, now: datetime | None = None) -> str:
+    """计算节点当前展示状态，不修改数据库对象。"""
+
+    if node.status == "online" and not is_node_online(node, now=now):
+        return "offline"
+    return node.status
+
+
+def node_read_with_runtime_status(node: models.Node, now: datetime | None = None) -> schemas.NodeRead:
+    """把节点转换为响应模型，并用实时心跳结果覆盖展示状态。"""
+
+    result = schemas.NodeRead.model_validate(node)
+    return result.model_copy(update={"status": node_runtime_status(node, now=now)})
+
+
+def parse_version(value: str | None) -> tuple[int, int, int]:
+    """把 SemVer 前三段解析成可比较元组。"""
+
+    if not value:
+        return (0, 1, 0)
+    parts = value.split("-", 1)[0].split("+", 1)[0].split(".")
+    parsed: list[int] = []
+    for part in parts[:3]:
+        try:
+            parsed.append(int(part))
+        except ValueError:
+            parsed.append(0)
+    while len(parsed) < 3:
+        parsed.append(0)
+    return parsed[0], parsed[1], parsed[2]
+
+
+def update_agent_metadata(
+    node: models.Node,
+    agent_version: str | None,
+    protocol_version: int | None,
+    capabilities: list[str] | None,
+    platform: dict | None,
+) -> None:
+    """保存 Agent 上报的版本、能力和平台信息。"""
+
+    previous_version = node.agent_version
+    if agent_version:
+        node.agent_version = agent_version
+    if protocol_version is not None:
+        node.agent_protocol_version = protocol_version
+    # Agent 每次注册/心跳都会完整上报能力列表；空列表也必须覆盖旧值，
+    # 否则 Agent 降级或插件卸载后主控仍会把任务派给已不存在的能力。
+    if capabilities is not None:
+        node.agent_capabilities = sorted(set(capabilities))
+        if "middleware.mimic" in set(capabilities):
+            node.middleware_install_status = "mimic_ready"
+        elif node.middleware_install_status == "mimic_ready":
+            node.middleware_install_status = None
+    if platform is not None:
+        current_platform = dict(platform)
+        current_platform.pop("agent_upgrade", None)
+        if "middleware.mimic" in set(node.agent_capabilities or []):
+            current_platform.pop("mimic_reboot_required", None)
+        elif node.middleware_install_status == "mimic_reboot_required":
+            current_platform["mimic_reboot_required"] = True
+        platform = current_platform
+        node.agent_platform = platform
+    if node.agent_update_status in {None, "healthy"}:
+        node.agent_update_status = "ok"
+        node.agent_last_error = None
+    if agent_version and previous_version and previous_version != agent_version:
+        logger.info("Agent 版本变化 node_id=%s previous=%s current=%s", node.id, previous_version, agent_version)
+
+
+def record_agent_metadata(db: Session, node: models.Node, payload: AgentMetadata) -> None:
+    """旧 Agent 可省略字段。显式上报空快照时清除已有能力或平台数据。"""
+
+    observe_upgrade(db, node, payload.agent_version, payload.platform.get("agent_upgrade"))
+    update_agent_metadata(
+        node,
+        payload.agent_version,
+        payload.protocol_version,
+        payload.capabilities if "capabilities" in payload.model_fields_set else None,
+        payload.platform if "platform" in payload.model_fields_set else None,
+    )
+
+
+def agent_satisfies_task(node: models.Node, task_type: str) -> bool:
+    """判断节点当前 Agent 是否满足任务要求。"""
+
+    requirement = TASK_REQUIREMENTS.get(task_type)
+    if not requirement:
+        return True
+    minimum_version = requirement.get("min_agent_version")
+    if isinstance(minimum_version, str) and parse_version(node.agent_version) < parse_version(minimum_version):
+        return False
+    capabilities = set(node.agent_capabilities or [])
+    # 尚未注册过的旧节点没有能力快照，保留第一版 WireGuard 兼容默认值；
+    # 已注册 Agent 即使上报空列表也必须按空列表处理。
+    if node.agent_version is None:
+        capabilities.update({"wireguard", "wg_quick_import"})
+    return all(capability in capabilities for capability in requirement.get("capabilities", []))
+
+
+def node_uses_openwrt_uci(node: models.Node | None) -> bool:
+    """判断节点是否使用 OpenWrt UCI WireGuard 后端。"""
+
+    if node is None:
+        return False
+    platform = json_object(node.agent_platform)
+    capabilities = set(node.agent_capabilities or [])
+    return platform.get("service_manager") == "openwrt-uci" or "service:openwrt-uci" in capabilities
+
+
+def require_task_supported(node: models.Node, task_type: str) -> None:
+    """创建任务前校验 Agent 版本和能力。"""
+
+    if not agent_satisfies_task(node, task_type):
+        logger.warning(
+            "Agent 不支持任务 node_id=%s task_type=%s agent_version=%s capabilities=%s",
+            node.id,
+            task_type,
+            node.agent_version,
+            node.agent_capabilities,
+        )
+        raise HTTPException(status_code=409, detail=f"agent does not support task: {task_type}")
+
+
+def require_online_node(db: Session, node_id: int, *, writing: bool = False) -> models.Node:
+    """读取节点并要求 Agent 当前在线，否则返回可展示的业务错误。"""
+
+    node = lock_node(db, node_id) if writing else db.get(models.Node, node_id)
+    if node is None:
+        raise HTTPException(status_code=404, detail="node not found")
+    if node_runtime_status(node) != "online":
+        raise HTTPException(status_code=409, detail="agent is offline")
+    return node

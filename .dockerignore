@@ -29,3 +29,5 @@ output
 .ruff_cache
 .mypy_cache
 *.egg-info
+
+**/.*.startup.lock

@@ -141,7 +141,7 @@ def test_udp2raw_public_download_does_not_remove_agent_api_auth(client):
 ])
 def test_public_scripts_and_udp2raw_reject_symlink_files(client, tmp_path, monkeypatch, relative, url):
     root = tmp_path / "source"
-    monkeypatch.setattr(main, "__file__", str(root / "apps/api/link42_api/main.py"))
+    monkeypatch.setattr("link42_api.routes.downloads.__file__", str(root / "apps/api/link42_api/routes/downloads.py"))
     path = root / relative
     path.parent.mkdir(parents=True)
     secret = tmp_path / "private"

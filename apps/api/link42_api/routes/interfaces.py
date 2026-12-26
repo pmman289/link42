@@ -1,0 +1,295 @@
+"""WireGuard 单端配置和 Peer 操作，保留旧 interfaces 路径。"""
+
+from __future__ import annotations
+
+import logging
+
+from fastapi import APIRouter, Depends, HTTPException
+from sqlalchemy import delete, select
+from sqlalchemy.orm import Session, selectinload
+
+from .. import models, schemas
+from ..connection_drivers import connection_driver_for_interface
+from ..connection_state import set_extra_value
+from ..database import get_db
+from ..import_candidates import mark_import_candidate_available_for_interface
+from ..interface_lifecycle import (
+    active_interface_name,
+    ensure_unique_interface_name,
+    record_rename,
+    require_not_stopping,
+)
+from ..monitoring import delete_link_monitors_where, load_monitor_summaries
+from ..node_runtime import node_uses_openwrt_uci, require_online_node
+from ..schemas.validation import PathId
+from ..wireguard_configs import (
+    apply_peer_fields,
+    get_unique_peer,
+    get_wireguard_config_or_404,
+    interface_read,
+    set_unique_peer,
+    should_delete_node_config_file,
+    validate_wireguard_ipv6_mtu,
+)
+from ..wireguard_plans import require_individual_config
+from ..wireguard_service import CLEARED_SECRET_REF
+from ..wireguard_tasks import (
+    cancel_draft_interface_change_plans,
+    cancel_pending_interface_deployment_tasks,
+    enqueue_interface_task_once,
+    queue_interface_stop,
+    require_stopped_for_delete,
+)
+from ..write_conflicts import commit_unique_or_conflict
+
+router = APIRouter(tags=["WireGuard 单端"])
+logger = logging.getLogger(__name__)
+
+
+@router.post("/api/nodes/{node_id}/wireguard/interfaces", response_model=schemas.InterfaceRead)
+@router.post("/api/nodes/{node_id}/wireguard/configs", response_model=schemas.InterfaceRead)
+def create_interface(
+    node_id: PathId,
+    payload: schemas.InterfaceCreate,
+    db: Session = Depends(get_db),
+) -> models.WireGuardInterface:
+    """在指定节点上创建 WireGuard 点对点配置期望状态。"""
+    validate_wireguard_ipv6_mtu(payload.mtu, payload.tunnel_ips)
+    require_online_node(db, node_id)
+
+    ensure_unique_interface_name(db, node_id, payload.name)
+
+    interface = models.WireGuardInterface(
+        node_id=node_id,
+        name=payload.name,
+        tunnel_ips=payload.tunnel_ips,
+        listen_port=payload.listen_port,
+        private_key_ref="local-db" if payload.private_key else None,
+        private_key_value=payload.private_key,
+        public_key=payload.public_key,
+        mtu=payload.mtu,
+        table_name=payload.table_name,
+        dns=payload.dns,
+        source="created",
+        managed=True,
+    )
+    set_extra_value(interface, "custom_config", payload.interface_custom_config)
+    if payload.peer is not None:
+        peer = models.WireGuardPeer()
+        apply_peer_fields(peer, payload.peer)
+        interface.peers.append(peer)
+    db.add(interface)
+    commit_unique_or_conflict(db, "interface name already exists on node")
+    db.refresh(interface)
+    logger.info("创建 WireGuard 配置 node_id=%s interface_id=%s name=%s", node_id, interface.id, interface.name)
+    return interface
+
+
+@router.get("/api/nodes/{node_id}/wireguard/interfaces", response_model=list[schemas.InterfaceRead])
+@router.get("/api/nodes/{node_id}/wireguard/configs", response_model=list[schemas.InterfaceRead])
+def list_interfaces(node_id: PathId, db: Session = Depends(get_db)) -> list[schemas.InterfaceRead]:
+    """列出指定节点上的 WireGuard 点对点配置。"""
+    if db.get(models.Node, node_id) is None:
+        raise HTTPException(status_code=404, detail="node not found")
+    interfaces = list(
+        db.scalars(
+            select(models.WireGuardInterface)
+            .options(selectinload(models.WireGuardInterface.peers))
+            .where(models.WireGuardInterface.node_id == node_id)
+            .order_by(models.WireGuardInterface.name)
+        )
+    )
+    summaries = load_monitor_summaries(db, interface_ids=[interface.id for interface in interfaces])
+    return [interface_read(db, interface, summaries) for interface in interfaces]
+
+
+@router.get("/api/wireguard/interfaces/{interface_id}", response_model=schemas.InterfaceRead)
+@router.get("/api/wireguard/configs/{interface_id}", response_model=schemas.InterfaceRead)
+def get_interface(interface_id: PathId, db: Session = Depends(get_db)) -> schemas.InterfaceRead:
+    """读取单个 WireGuard 点对点配置。"""
+    interface = db.scalar(
+        select(models.WireGuardInterface)
+        .options(selectinload(models.WireGuardInterface.peers))
+        .where(models.WireGuardInterface.id == interface_id)
+    )
+    if interface is None:
+        raise HTTPException(status_code=404, detail="interface not found")
+    return interface_read(db, interface)
+
+
+@router.patch("/api/wireguard/interfaces/{interface_id}", response_model=schemas.InterfaceRead)
+@router.patch("/api/wireguard/configs/{interface_id}", response_model=schemas.InterfaceRead)
+def update_interface(
+    interface_id: PathId,
+    payload: schemas.InterfaceUpdate,
+    db: Session = Depends(get_db),
+) -> models.WireGuardInterface:
+    """修改已有 WireGuard 点对点配置的期望状态。"""
+
+    interface = get_wireguard_config_or_404(interface_id, db, writing=True)
+    require_individual_config(interface)
+    require_online_node(db, interface.node_id)
+    fields = payload.model_fields_set
+    validate_wireguard_ipv6_mtu(
+        payload.mtu if "mtu" in fields else interface.mtu,
+        payload.tunnel_ips if "tunnel_ips" in fields else interface.tunnel_ips,
+    )
+    ensure_unique_interface_name(db, interface.node_id, payload.name, exclude_interface_id=interface.id)
+
+    record_rename(db, interface, payload.name)
+    interface.name = payload.name
+    for field in ("tunnel_ips", "listen_port", "public_key", "mtu", "table_name", "dns"):
+        if field in fields:
+            setattr(interface, field, getattr(payload, field))
+    if payload.private_key:
+        interface.private_key_ref = "local-db"
+        interface.private_key_value = payload.private_key
+    elif payload.clear_private_key:
+        interface.private_key_ref = CLEARED_SECRET_REF
+        interface.private_key_value = None
+    if "interface_custom_config" in fields:
+        set_extra_value(interface, "custom_config", payload.interface_custom_config)
+    commit_unique_or_conflict(db, "interface name already exists on node")
+    db.refresh(interface)
+    return interface
+
+
+@router.post("/api/wireguard/interfaces/{interface_id}/peers", response_model=schemas.PeerRead)
+def create_peer(
+    interface_id: PathId,
+    payload: schemas.PeerCreate,
+    db: Session = Depends(get_db),
+) -> models.WireGuardPeer:
+    """兼容旧接口：设置 WireGuard 配置的唯一对端。"""
+
+    return set_unique_peer(interface_id, payload, db)
+
+
+@router.put("/api/wireguard/configs/{config_id}/peer", response_model=schemas.PeerRead)
+def put_config_peer(
+    config_id: PathId,
+    payload: schemas.PeerCreate,
+    db: Session = Depends(get_db),
+) -> models.WireGuardPeer:
+    """设置 WireGuard 点对点配置的唯一对端。"""
+
+    return set_unique_peer(config_id, payload, db)
+
+
+@router.get("/api/wireguard/configs/{config_id}/peer", response_model=schemas.PeerRead | None)
+def get_config_peer(config_id: PathId, db: Session = Depends(get_db)) -> models.WireGuardPeer | None:
+    """读取 WireGuard 点对点配置的唯一对端。"""
+
+    return get_unique_peer(config_id, db)
+
+
+@router.delete("/api/wireguard/configs/{config_id}/peer")
+def delete_config_peer(config_id: PathId, db: Session = Depends(get_db)) -> dict[str, str]:
+    """删除 WireGuard 点对点配置的唯一对端。"""
+
+    interface = get_wireguard_config_or_404(config_id, db, writing=True)
+    require_individual_config(interface)
+    require_online_node(db, interface.node_id)
+    db.execute(delete(models.WireGuardPeer).where(models.WireGuardPeer.interface_id == config_id))
+    db.commit()
+    return {"status": "deleted"}
+
+
+@router.get("/api/wireguard/interfaces/{interface_id}/peers", response_model=list[schemas.PeerRead])
+def list_peers(interface_id: PathId, db: Session = Depends(get_db)) -> list[models.WireGuardPeer]:
+    """列出指定 WireGuard 配置下的对端；第一版最多返回一条。"""
+    peer = get_unique_peer(interface_id, db)
+    return [peer] if peer is not None else []
+
+
+@router.post("/api/wireguard/configs/{interface_id}/refresh-deployed", response_model=schemas.InterfaceRead)
+def refresh_deployed_config(interface_id: PathId, db: Session = Depends(get_db)) -> models.WireGuardInterface:
+    """请求 Agent 读取节点上的当前配置，供下一次部署计划生成真实 diff。"""
+
+    interface = get_wireguard_config_or_404(interface_id, db, writing=True)
+    require_online_node(db, interface.node_id)
+    driver = connection_driver_for_interface(interface)
+    enqueue_interface_task_once(db, interface, driver.tasks.read_config, {"interface_name": active_interface_name(interface)})
+    db.commit()
+    db.refresh(interface)
+    return interface
+
+
+@router.post("/api/wireguard/configs/{interface_id}/refresh-status", response_model=schemas.InterfaceRead)
+def refresh_interface_status(interface_id: PathId, db: Session = Depends(get_db)) -> models.WireGuardInterface:
+    """请求 Agent 刷新 WireGuard 接口运行状态。"""
+
+    interface = get_wireguard_config_or_404(interface_id, db, writing=True)
+    require_online_node(db, interface.node_id)
+    driver = connection_driver_for_interface(interface)
+    enqueue_interface_task_once(db, interface, driver.tasks.status, {"interface_name": active_interface_name(interface)})
+    db.commit()
+    db.refresh(interface)
+    return interface
+
+
+@router.post("/api/wireguard/configs/{interface_id}/start", response_model=schemas.InterfaceRead)
+def start_interface(interface_id: PathId, db: Session = Depends(get_db)) -> models.WireGuardInterface:
+    """创建启动 WireGuard 接口的 Agent 任务。"""
+
+    interface = get_wireguard_config_or_404(interface_id, db, writing=True)
+    node = require_online_node(db, interface.node_id)
+    require_individual_config(interface)
+    require_not_stopping(db, interface)
+    if not interface.deployed_config and not node_uses_openwrt_uci(node):
+        raise HTTPException(status_code=400, detail="wireguard config must be deployed before start")
+    if interface.runtime_status in ["running", "starting"]:
+        return interface
+    driver = connection_driver_for_interface(interface)
+    if enqueue_interface_task_once(db, interface, driver.tasks.start, {"interface_name": active_interface_name(interface)}):
+        interface.runtime_status = "starting"
+    db.commit()
+    db.refresh(interface)
+    return interface
+
+
+@router.post("/api/wireguard/configs/{interface_id}/stop", response_model=schemas.InterfaceRead)
+def stop_interface(interface_id: PathId, db: Session = Depends(get_db)) -> models.WireGuardInterface:
+    """创建关闭 WireGuard 接口的 Agent 任务。"""
+
+    interface = get_wireguard_config_or_404(interface_id, db, writing=True)
+    require_online_node(db, interface.node_id)
+    require_individual_config(interface)
+    queue_interface_stop(db, interface)
+    db.commit()
+    db.refresh(interface)
+    return interface
+
+
+@router.delete("/api/wireguard/configs/{interface_id}")
+def delete_interface(
+    interface_id: PathId,
+    db: Session = Depends(get_db),
+    delete_node_config: bool = False,
+) -> dict[str, str]:
+    """删除 WireGuard 配置；运行中的配置必须先关闭。"""
+
+    interface = get_wireguard_config_or_404(interface_id, db, writing=True)
+    if interface.source == "imported" and not interface.managed:
+        mark_import_candidate_available_for_interface(db, interface)
+        delete_link_monitors_where(db, models.LinkMonitor.interface_id == interface.id)
+        cancel_draft_interface_change_plans(db, interface.id)
+        db.delete(interface)
+        db.commit()
+        return {"status": "deleted"}
+
+    require_individual_config(interface)
+    require_online_node(db, interface.node_id)
+    require_stopped_for_delete(db, interface)
+    cancel_pending_interface_deployment_tasks(db, interface)
+    mark_import_candidate_available_for_interface(db, interface)
+    if delete_node_config and should_delete_node_config_file(interface):
+        driver = connection_driver_for_interface(interface)
+        enqueue_interface_task_once(
+            db, interface, driver.tasks.delete_config, {"interface_name": active_interface_name(interface)},
+        )
+    delete_link_monitors_where(db, models.LinkMonitor.interface_id == interface.id)
+    cancel_draft_interface_change_plans(db, interface.id)
+    db.delete(interface)
+    db.commit()
+    return {"status": "deleted"}

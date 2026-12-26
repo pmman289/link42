@@ -770,9 +770,7 @@ def test_controller_settings_password_requires_six_characters() -> None:
 def test_openwrt_read_config_keeps_deployed_baseline_and_allows_start(monkeypatch) -> None:
     """验证 OpenWrt UCI 后端刷新配置时不会把文件式基线清空，且可继续下发启动任务。"""
 
-    import link42_api.main as api_main
-
-    monkeypatch.setattr(api_main, "verify_token", lambda token, token_hash: token == "token")
+    monkeypatch.setattr("link42_api.node_runtime.verify_token", lambda token, token_hash: token == "token")
 
     engine = create_engine("sqlite:///:memory:")
     Base.metadata.create_all(bind=engine)
@@ -1494,9 +1492,7 @@ def test_delete_node_removes_empty_node_related_tasks_and_candidates() -> None:
 def test_import_scan_result_removes_stale_unimported_candidates(monkeypatch) -> None:
     """验证重新扫描会按当前磁盘文件集合清理旧的未导入候选。"""
 
-    import link42_api.main as api_main
-
-    monkeypatch.setattr(api_main, "verify_token", lambda token, token_hash: token == "token")
+    monkeypatch.setattr("link42_api.node_runtime.verify_token", lambda token, token_hash: token == "token")
 
     engine = create_engine("sqlite:///:memory:")
     Base.metadata.create_all(bind=engine)
@@ -1563,9 +1559,7 @@ def test_import_scan_result_removes_stale_unimported_candidates(monkeypatch) -> 
 def test_import_scan_does_not_reoffer_already_imported_path(monkeypatch) -> None:
     """验证已导入的 wg-quick 路径重新扫描后不会再次出现在可导入候选中。"""
 
-    import link42_api.main as api_main
-
-    monkeypatch.setattr(api_main, "verify_token", lambda token, token_hash: token == "token")
+    monkeypatch.setattr("link42_api.node_runtime.verify_token", lambda token, token_hash: token == "token")
 
     engine = create_engine("sqlite:///:memory:")
     Base.metadata.create_all(bind=engine)
@@ -1615,9 +1609,7 @@ def test_import_scan_does_not_reoffer_already_imported_path(monkeypatch) -> None
 def test_import_scan_does_not_offer_existing_interface_name(monkeypatch) -> None:
     """验证节点已有同名接口时，不再按 wg-quick 文件名重复提供导入。"""
 
-    import link42_api.main as api_main
-
-    monkeypatch.setattr(api_main, "verify_token", lambda token, token_hash: token == "token")
+    monkeypatch.setattr("link42_api.node_runtime.verify_token", lambda token, token_hash: token == "token")
 
     engine = create_engine("sqlite:///:memory:")
     Base.metadata.create_all(bind=engine)
@@ -2008,10 +2000,8 @@ def test_create_managed_link_creates_both_sides_with_generated_keys(monkeypatch)
     private_keys = iter(["local-private", "peer-private"])
     public_keys = iter(["local-public", "peer-public"])
 
-    import link42_api.main as api_main
-
-    monkeypatch.setattr(api_main, "generate_wireguard_keypair", lambda: (next(private_keys), next(public_keys)))
-    monkeypatch.setattr(api_main, "generate_preshared_key", lambda: "shared-key")
+    monkeypatch.setattr("link42_api.routes.managed_links.generate_wireguard_keypair", lambda: (next(private_keys), next(public_keys)))
+    monkeypatch.setattr("link42_api.routes.managed_links.generate_preshared_key", lambda: "shared-key")
 
     engine = create_engine("sqlite:///:memory:")
     Base.metadata.create_all(bind=engine)
@@ -2661,9 +2651,7 @@ def test_create_gre_managed_connection_rejects_ttl_without_pmtu_discovery() -> N
 def test_gre_apply_keeps_previous_name_until_start_cleanup(monkeypatch) -> None:
     """验证 GRE 改名只在启动任务确认旧配置清理后才清除旧接口名。"""
 
-    import link42_api.main as api_main
-
-    monkeypatch.setattr(api_main, "verify_token", lambda token, token_hash: token == "token")
+    monkeypatch.setattr("link42_api.node_runtime.verify_token", lambda token, token_hash: token == "token")
 
     engine = create_engine("sqlite:///:memory:")
     Base.metadata.create_all(bind=engine)
@@ -2757,9 +2745,7 @@ def test_gre_apply_keeps_previous_name_until_start_cleanup(monkeypatch) -> None:
 def test_gre_start_failure_marks_endpoint_and_connection_failed(monkeypatch) -> None:
     """验证 GRE 单端启动失败时端点和连接聚合状态会明确展示失败。"""
 
-    import link42_api.main as api_main
-
-    monkeypatch.setattr(api_main, "verify_token", lambda token, token_hash: token == "token")
+    monkeypatch.setattr("link42_api.node_runtime.verify_token", lambda token, token_hash: token == "token")
 
     engine = create_engine("sqlite:///:memory:")
     Base.metadata.create_all(bind=engine)
@@ -2837,10 +2823,8 @@ def test_create_managed_link_allows_one_side_without_endpoint(monkeypatch) -> No
     private_keys = iter(["local-private", "peer-private"])
     public_keys = iter(["local-public", "peer-public"])
 
-    import link42_api.main as api_main
-
-    monkeypatch.setattr(api_main, "generate_wireguard_keypair", lambda: (next(private_keys), next(public_keys)))
-    monkeypatch.setattr(api_main, "generate_preshared_key", lambda: "shared-key")
+    monkeypatch.setattr("link42_api.routes.managed_links.generate_wireguard_keypair", lambda: (next(private_keys), next(public_keys)))
+    monkeypatch.setattr("link42_api.routes.managed_links.generate_preshared_key", lambda: "shared-key")
 
     engine = create_engine("sqlite:///:memory:")
     Base.metadata.create_all(bind=engine)
@@ -3057,9 +3041,7 @@ def test_delete_managed_link_from_reloaded_peer_side_removes_monitors() -> None:
 def test_agent_register_saves_version_and_poll_filters_unsupported_tasks(monkeypatch) -> None:
     """验证主控保存 Agent 版本能力，并不会把不支持的任务交给旧 Agent。"""
 
-    import link42_api.main as api_main
-
-    monkeypatch.setattr(api_main, "verify_token", lambda token, token_hash: token == "token")
+    monkeypatch.setattr("link42_api.node_runtime.verify_token", lambda token, token_hash: token == "token")
 
     engine = create_engine("sqlite:///:memory:")
     Base.metadata.create_all(bind=engine)
@@ -3296,7 +3278,7 @@ def test_looking_glass_token_last_used_ip_uses_forwarded_header(monkeypatch) -> 
 
     import link42_api.main as api_main
 
-    monkeypatch.setattr(api_main.settings, "trusted_proxy_cidrs", "127.0.0.0/8")
+    monkeypatch.setattr(api_main.settings, "trusted_proxy_cidrs", "127.0.0.0/8,10.0.0.1/32")
 
     engine = create_engine(
         "sqlite://",
@@ -3807,7 +3789,11 @@ def test_looking_glass_agent_result_updates_query_status() -> None:
     Base.metadata.create_all(bind=engine)
     with Session(engine) as session:
         node = models.Node(name="node-a", agent_token_hash=hash_token("token"))
-        session.add(node)
+        api_key = models.IntegrationApiKey(
+            name="lg-report", token_prefix="l42lg_report", token_hash=hash_token("report"), token_hint="hint",
+            scopes=["looking_glass.bird.route"],
+        )
+        session.add_all([node, api_key])
         session.flush()
         task = models.AgentTask(
             node_id=node.id,
@@ -3821,7 +3807,7 @@ def test_looking_glass_agent_result_updates_query_status() -> None:
         session.flush()
         query = models.LookingGlassQuery(
             public_id="lgq_report",
-            api_key_id=1,
+            api_key_id=api_key.id,
             node_id=node.id,
             operation="bird.route_lookup",
             request={"ip": "1.1.1.1", "normalized_ip": "1.1.1.1"},
@@ -3860,9 +3846,7 @@ def test_looking_glass_agent_result_updates_query_status() -> None:
 def test_agent_poll_honors_task_dependencies(monkeypatch) -> None:
     """验证依赖任务失败后，后续 delete/apply 不会继续下发给 Agent。"""
 
-    import link42_api.main as api_main
-
-    monkeypatch.setattr(api_main, "verify_token", lambda token, token_hash: token == "token")
+    monkeypatch.setattr("link42_api.node_runtime.verify_token", lambda token, token_hash: token == "token")
 
     engine = create_engine("sqlite:///:memory:")
     Base.metadata.create_all(bind=engine)
@@ -3977,9 +3961,7 @@ def test_stale_running_agent_tasks_are_expired() -> None:
 def test_apply_result_keeps_previous_name_without_cleanup_evidence(monkeypatch) -> None:
     """验证 apply 成功但没有清理证据时不会过早清除旧接口名标记。"""
 
-    import link42_api.main as api_main
-
-    monkeypatch.setattr(api_main, "verify_token", lambda token, token_hash: token == "token")
+    monkeypatch.setattr("link42_api.node_runtime.verify_token", lambda token, token_hash: token == "token")
 
     engine = create_engine("sqlite:///:memory:")
     Base.metadata.create_all(bind=engine)
@@ -4024,8 +4006,8 @@ def test_link_monitor_agent_poll_and_result_updates_summary(monkeypatch) -> None
 
     import link42_api.main as api_main
 
-    monkeypatch.setattr(api_main, "verify_token", lambda token, token_hash: token == "token")
-    monkeypatch.setattr(api_main, "refresh_node_runtime_status", lambda node: None)
+    monkeypatch.setattr("link42_api.node_runtime.verify_token", lambda token, token_hash: token == "token")
+    monkeypatch.setattr("link42_api.node_runtime.refresh_node_runtime_status", lambda node: None)
 
     engine = create_engine("sqlite:///:memory:")
     Base.metadata.create_all(bind=engine)
@@ -4154,7 +4136,7 @@ def test_link_monitor_samples_are_bounded(monkeypatch) -> None:
 
     import link42_api.main as api_main
 
-    monkeypatch.setattr(api_main, "LINK_MONITOR_SAMPLE_LIMIT", 3)
+    monkeypatch.setattr("link42_api.routes.monitors.LINK_MONITOR_SAMPLE_LIMIT", 3)
     engine = create_engine("sqlite:///:memory:")
     Base.metadata.create_all(bind=engine)
     with Session(engine) as session:
@@ -4279,10 +4261,8 @@ def test_create_managed_link_with_mimic_enqueues_mimic_tasks(monkeypatch) -> Non
     private_keys = iter(["local-private", "peer-private"])
     public_keys = iter(["local-public", "peer-public"])
 
-    import link42_api.main as api_main
-
-    monkeypatch.setattr(api_main, "generate_wireguard_keypair", lambda: (next(private_keys), next(public_keys)))
-    monkeypatch.setattr(api_main, "generate_preshared_key", lambda: "shared-key")
+    monkeypatch.setattr("link42_api.routes.managed_links.generate_wireguard_keypair", lambda: (next(private_keys), next(public_keys)))
+    monkeypatch.setattr("link42_api.routes.managed_links.generate_preshared_key", lambda: "shared-key")
 
     engine = create_engine("sqlite:///:memory:")
     Base.metadata.create_all(bind=engine)
@@ -4352,10 +4332,8 @@ def test_create_managed_link_with_mimic_requires_both_endpoints(monkeypatch) -> 
     private_keys = iter(["local-private", "peer-private"])
     public_keys = iter(["local-public", "peer-public"])
 
-    import link42_api.main as api_main
-
-    monkeypatch.setattr(api_main, "generate_wireguard_keypair", lambda: (next(private_keys), next(public_keys)))
-    monkeypatch.setattr(api_main, "generate_preshared_key", lambda: "shared-key")
+    monkeypatch.setattr("link42_api.routes.managed_links.generate_wireguard_keypair", lambda: (next(private_keys), next(public_keys)))
+    monkeypatch.setattr("link42_api.routes.managed_links.generate_preshared_key", lambda: "shared-key")
 
     engine = create_engine("sqlite:///:memory:")
     Base.metadata.create_all(bind=engine)
@@ -4415,10 +4393,8 @@ def test_update_managed_link_disabling_mimic_enqueues_cleanup_tasks(monkeypatch)
     private_keys = iter(["local-private", "peer-private"])
     public_keys = iter(["local-public", "peer-public"])
 
-    import link42_api.main as api_main
-
-    monkeypatch.setattr(api_main, "generate_wireguard_keypair", lambda: (next(private_keys), next(public_keys)))
-    monkeypatch.setattr(api_main, "generate_preshared_key", lambda: "shared-key")
+    monkeypatch.setattr("link42_api.routes.managed_links.generate_wireguard_keypair", lambda: (next(private_keys), next(public_keys)))
+    monkeypatch.setattr("link42_api.routes.managed_links.generate_preshared_key", lambda: "shared-key")
 
     engine = create_engine("sqlite:///:memory:")
     Base.metadata.create_all(bind=engine)
@@ -4544,9 +4520,7 @@ def test_sqlite_migration_creates_link_monitor_tables(monkeypatch, tmp_path) -> 
 def test_import_scan_request_rejects_openwrt_uci_node(monkeypatch) -> None:
     """验证 OpenWrt UCI 节点不会创建 wg-quick 导入扫描任务。"""
 
-    import link42_api.main as api_main
-
-    monkeypatch.setattr(api_main, "verify_token", lambda token, token_hash: token == "token")
+    monkeypatch.setattr("link42_api.node_runtime.verify_token", lambda token, token_hash: token == "token")
 
     engine = create_engine("sqlite:///:memory:")
     Base.metadata.create_all(bind=engine)
@@ -4779,11 +4753,9 @@ def test_create_managed_link_with_udp2raw_uses_single_direction(monkeypatch) -> 
     private_keys = iter(["local-private", "peer-private"])
     public_keys = iter(["local-public", "peer-public"])
 
-    import link42_api.main as api_main
-
-    monkeypatch.setattr(api_main, "generate_wireguard_keypair", lambda: (next(private_keys), next(public_keys)))
-    monkeypatch.setattr(api_main, "generate_preshared_key", lambda: "shared-key")
-    monkeypatch.setattr(api_main, "generate_token", lambda prefix: f"{prefix}_secret")
+    monkeypatch.setattr("link42_api.routes.managed_links.generate_wireguard_keypair", lambda: (next(private_keys), next(public_keys)))
+    monkeypatch.setattr("link42_api.routes.managed_links.generate_preshared_key", lambda: "shared-key")
+    monkeypatch.setattr("link42_api.wireguard_middleware.generate_token", lambda prefix: f"{prefix}_secret")
 
     engine = create_engine("sqlite:///:memory:")
     Base.metadata.create_all(bind=engine)
@@ -4878,11 +4850,9 @@ def test_update_udp2raw_direction_refreshes_pending_apply_tasks(monkeypatch) -> 
     private_keys = iter(["local-private", "peer-private"])
     public_keys = iter(["local-public", "peer-public"])
 
-    import link42_api.main as api_main
-
-    monkeypatch.setattr(api_main, "generate_wireguard_keypair", lambda: (next(private_keys), next(public_keys)))
-    monkeypatch.setattr(api_main, "generate_preshared_key", lambda: "shared-key")
-    monkeypatch.setattr(api_main, "generate_token", lambda prefix: f"{prefix}_secret")
+    monkeypatch.setattr("link42_api.routes.managed_links.generate_wireguard_keypair", lambda: (next(private_keys), next(public_keys)))
+    monkeypatch.setattr("link42_api.routes.managed_links.generate_preshared_key", lambda: "shared-key")
+    monkeypatch.setattr("link42_api.wireguard_middleware.generate_token", lambda prefix: f"{prefix}_secret")
 
     engine = create_engine("sqlite:///:memory:")
     Base.metadata.create_all(bind=engine)
@@ -4985,11 +4955,9 @@ def test_update_managed_link_rename_queues_previous_interface_cleanup(monkeypatc
     private_keys = iter(["local-private", "peer-private"])
     public_keys = iter(["local-public", "peer-public"])
 
-    import link42_api.main as api_main
-
-    monkeypatch.setattr(api_main, "generate_wireguard_keypair", lambda: (next(private_keys), next(public_keys)))
-    monkeypatch.setattr(api_main, "generate_preshared_key", lambda: "shared-key")
-    monkeypatch.setattr(api_main, "generate_token", lambda prefix: f"{prefix}_secret")
+    monkeypatch.setattr("link42_api.routes.managed_links.generate_wireguard_keypair", lambda: (next(private_keys), next(public_keys)))
+    monkeypatch.setattr("link42_api.routes.managed_links.generate_preshared_key", lambda: "shared-key")
+    monkeypatch.setattr("link42_api.wireguard_middleware.generate_token", lambda prefix: f"{prefix}_secret")
 
     engine = create_engine("sqlite:///:memory:")
     Base.metadata.create_all(bind=engine)
@@ -5075,11 +5043,9 @@ def test_update_managed_link_rename_cancels_stale_pending_apply(monkeypatch) -> 
     private_keys = iter(["local-private", "peer-private"])
     public_keys = iter(["local-public", "peer-public"])
 
-    import link42_api.main as api_main
-
-    monkeypatch.setattr(api_main, "generate_wireguard_keypair", lambda: (next(private_keys), next(public_keys)))
-    monkeypatch.setattr(api_main, "generate_preshared_key", lambda: "shared-key")
-    monkeypatch.setattr(api_main, "generate_token", lambda prefix: f"{prefix}_secret")
+    monkeypatch.setattr("link42_api.routes.managed_links.generate_wireguard_keypair", lambda: (next(private_keys), next(public_keys)))
+    monkeypatch.setattr("link42_api.routes.managed_links.generate_preshared_key", lambda: "shared-key")
+    monkeypatch.setattr("link42_api.wireguard_middleware.generate_token", lambda prefix: f"{prefix}_secret")
 
     engine = create_engine("sqlite:///:memory:")
     Base.metadata.create_all(bind=engine)
@@ -5155,11 +5121,9 @@ def test_update_managed_link_disabling_udp2raw_enqueues_cleanup_tasks(monkeypatc
     private_keys = iter(["local-private", "peer-private"])
     public_keys = iter(["local-public", "peer-public"])
 
-    import link42_api.main as api_main
-
-    monkeypatch.setattr(api_main, "generate_wireguard_keypair", lambda: (next(private_keys), next(public_keys)))
-    monkeypatch.setattr(api_main, "generate_preshared_key", lambda: "shared-key")
-    monkeypatch.setattr(api_main, "generate_token", lambda prefix: f"{prefix}_secret")
+    monkeypatch.setattr("link42_api.routes.managed_links.generate_wireguard_keypair", lambda: (next(private_keys), next(public_keys)))
+    monkeypatch.setattr("link42_api.routes.managed_links.generate_preshared_key", lambda: "shared-key")
+    monkeypatch.setattr("link42_api.wireguard_middleware.generate_token", lambda prefix: f"{prefix}_secret")
 
     engine = create_engine("sqlite:///:memory:")
     Base.metadata.create_all(bind=engine)
@@ -5486,10 +5450,8 @@ def test_udp2raw_raw_socket_mode_allows_shared_numeric_server_port() -> None:
 def test_udp2raw_rejects_domain_as_server_connect_host(monkeypatch) -> None:
     """验证 udp2raw 的 server 连接地址必须是 IP，不能使用域名。"""
 
-    import link42_api.main as api_main
-
-    monkeypatch.setattr(api_main, "generate_wireguard_keypair", lambda: ("private", "public"))
-    monkeypatch.setattr(api_main, "generate_preshared_key", lambda: "shared-key")
+    monkeypatch.setattr("link42_api.routes.managed_links.generate_wireguard_keypair", lambda: ("private", "public"))
+    monkeypatch.setattr("link42_api.routes.managed_links.generate_preshared_key", lambda: "shared-key")
 
     engine = create_engine("sqlite:///:memory:")
     Base.metadata.create_all(bind=engine)
@@ -5553,10 +5515,8 @@ def test_udp2raw_rejects_domain_as_server_connect_host(monkeypatch) -> None:
 def test_udp2raw_icmp_requires_new_agent_capability(monkeypatch) -> None:
     """验证选择 ICMP 时旧 Agent 会被主控拒绝，避免创建后才在节点失败。"""
 
-    import link42_api.main as api_main
-
-    monkeypatch.setattr(api_main, "generate_wireguard_keypair", lambda: ("private", "public"))
-    monkeypatch.setattr(api_main, "generate_preshared_key", lambda: "shared-key")
+    monkeypatch.setattr("link42_api.routes.managed_links.generate_wireguard_keypair", lambda: ("private", "public"))
+    monkeypatch.setattr("link42_api.routes.managed_links.generate_preshared_key", lambda: "shared-key")
 
     engine = create_engine("sqlite:///:memory:")
     Base.metadata.create_all(bind=engine)
@@ -5620,10 +5580,8 @@ def test_udp2raw_icmp_requires_new_agent_capability(monkeypatch) -> None:
 def test_managed_link_rejects_ipv6_tunnel_mtu_below_protocol_minimum(monkeypatch) -> None:
     """验证 IPv6 WireGuard 不接受会让内核移除 IPv6 地址的过小 MTU。"""
 
-    import link42_api.main as api_main
-
-    monkeypatch.setattr(api_main, "generate_wireguard_keypair", lambda: ("private", "public"))
-    monkeypatch.setattr(api_main, "generate_preshared_key", lambda: "shared-key")
+    monkeypatch.setattr("link42_api.routes.managed_links.generate_wireguard_keypair", lambda: ("private", "public"))
+    monkeypatch.setattr("link42_api.routes.managed_links.generate_preshared_key", lambda: "shared-key")
     engine = create_engine("sqlite:///:memory:")
     Base.metadata.create_all(bind=engine)
     capabilities = [
@@ -5745,10 +5703,8 @@ def test_stop_managed_link_queues_both_sides(monkeypatch) -> None:
     private_keys = iter(["local-private", "peer-private"])
     public_keys = iter(["local-public", "peer-public"])
 
-    import link42_api.main as api_main
-
-    monkeypatch.setattr(api_main, "generate_wireguard_keypair", lambda: (next(private_keys), next(public_keys)))
-    monkeypatch.setattr(api_main, "generate_preshared_key", lambda: "shared-key")
+    monkeypatch.setattr("link42_api.routes.managed_links.generate_wireguard_keypair", lambda: (next(private_keys), next(public_keys)))
+    monkeypatch.setattr("link42_api.routes.managed_links.generate_preshared_key", lambda: "shared-key")
 
     engine = create_engine("sqlite:///:memory:")
     Base.metadata.create_all(bind=engine)

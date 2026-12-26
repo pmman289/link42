@@ -5,9 +5,8 @@ from __future__ import annotations
 import ipaddress
 
 from fastapi import HTTPException
-from sqlalchemy.orm import Session
-
 from link42_common.security import generate_token
+from sqlalchemy.orm import Session
 
 from . import models, schemas
 from .task_queue import find_config_task
@@ -255,10 +254,11 @@ def udp2raw_endpoint_payloads(
         server_public_host = local_endpoint
     if server_interface.listen_port is None:
         raise HTTPException(status_code=400, detail="udp2raw server side requires WireGuard listen port")
-    if not server_public_host and not middleware.get("server_connect_host"):
+    endpoint_host = middleware.get("server_connect_host") or server_public_host
+    if not isinstance(endpoint_host, str) or not endpoint_host:
         raise HTTPException(status_code=400, detail="udp2raw server endpoint address is required")
     server_connect_host = require_udp2raw_ip(
-        middleware.get("server_connect_host") or server_public_host,
+        endpoint_host,
         "udp2raw server connect host",
     )
     outer_ip_version = ipaddress.ip_address(server_connect_host).version

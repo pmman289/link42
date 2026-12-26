@@ -110,7 +110,7 @@ def gre_start(payload: dict[str, Any], config: AgentConfig) -> dict[str, Any]:
 def gre_stop(payload: dict[str, Any], config: AgentConfig) -> dict[str, Any]:
     """停止 GRE 接口任务。"""
 
-    return stop_gre_interface(payload, dry_run=_dry_run(config))
+    return stop_gre_interface(payload, dry_run=_dry_run(config), config_dir=config.gre_dir)
 
 
 def gre_delete(payload: dict[str, Any], config: AgentConfig) -> dict[str, Any]:
@@ -161,13 +161,18 @@ def looking_glass_traceroute(payload: dict[str, Any], config: AgentConfig) -> di
     return execute_traceroute(payload)
 
 
+assert WIREGUARD_TASKS.import_scan is not None
 TASK_HANDLERS: dict[str, TaskHandler] = {
     WIREGUARD_TASKS.import_scan: wireguard_import_scan,
     WIREGUARD_TASKS.apply_config: wireguard_apply_config,
     WIREGUARD_TASKS.read_config: wireguard_read_config,
     WIREGUARD_TASKS.status: lambda payload, config: get_wireguard_status(payload),
-    WIREGUARD_TASKS.start: lambda payload, config: start_wireguard_interface(payload, dry_run=_dry_run(config)),
-    WIREGUARD_TASKS.stop: lambda payload, config: stop_wireguard_interface(payload, dry_run=_dry_run(config)),
+    WIREGUARD_TASKS.start: lambda payload, config: start_wireguard_interface(
+        payload, dry_run=_dry_run(config), wireguard_dir=config.wireguard_dir,
+    ),
+    WIREGUARD_TASKS.stop: lambda payload, config: stop_wireguard_interface(
+        payload, dry_run=_dry_run(config), wireguard_dir=config.wireguard_dir,
+    ),
     WIREGUARD_TASKS.delete_config: lambda payload, config: delete_wireguard_config(
         payload,
         config.wireguard_dir,

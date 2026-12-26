@@ -15,7 +15,7 @@ from .openwrt_network import (
     read_network,
     uci_changes,
 )
-from .validation import atomic_write_text
+from .validation import atomic_write_text, managed_child_path, validate_interface_name
 
 
 CommandRunner = Callable[[list[str], bool], dict[str, Any]]
@@ -229,10 +229,17 @@ class DirectWgQuickManager(ServiceManager):
 
     name = "direct"
 
-    def __init__(self, run_command: CommandRunner):
-        """保存命令执行器，便于测试中替换系统命令。"""
+    def __init__(self, run_command: CommandRunner, config_dir: Path | None = None):
+        """默认按接口名调用。自定义目录必须使用受管配置文件的绝对路径。"""
 
         self.run_command = run_command
+        self.config_dir = config_dir
+
+    def _config_argument(self, interface_name: str) -> str:
+        name = validate_interface_name(interface_name)
+        if self.config_dir is None:
+            return name
+        return str(managed_child_path(self.config_dir, f"{name}.conf").absolute())
 
     def state(self, interface_name: str) -> dict[str, Any]:
         """返回 direct 模式下无法持久管理服务的状态。"""
@@ -258,20 +265,17 @@ class DirectWgQuickManager(ServiceManager):
     def restart(self, interface_name: str) -> dict[str, Any]:
         """直接执行 wg-quick down/up 重建接口。"""
 
-        return {
-            "down": self.run_command(["wg-quick", "down", interface_name], True),
-            "up": self.run_command(["wg-quick", "up", interface_name], False),
-        }
+        return {"down": self.stop(interface_name), "up": self.start(interface_name)}
 
     def start(self, interface_name: str) -> dict[str, Any]:
         """直接执行 wg-quick up 启动接口。"""
 
-        return self.run_command(["wg-quick", "up", interface_name], False)
+        return self.run_command(["wg-quick", "up", self._config_argument(interface_name)], False)
 
     def stop(self, interface_name: str) -> dict[str, Any]:
         """直接执行 wg-quick down 停止接口。"""
 
-        return self.run_command(["wg-quick", "down", interface_name], True)
+        return self.run_command(["wg-quick", "down", self._config_argument(interface_name)], True)
 
 
 class OpenWrtUciManager(ServiceManager):
@@ -287,9 +291,15 @@ class OpenWrtUciManager(ServiceManager):
     def state(self, interface_name: str) -> dict[str, Any]:
         """读取 OpenWrt 上接口运行状态和 UCI 配置状态。"""
 
+        interface_name = validate_interface_name(interface_name)
+        if "." in interface_name:
+            raise ValueError("OpenWrt interface section name must not contain dots")
         active_result = self.run_command(["wg", "show", interface_name], True)
         config_result = self.run_command(["uci", "-q", "show", f"network.{interface_name}.proto"], True)
-        managed = config_result["returncode"] == 0 and "wireguard" in config_result["stdout"]
+        managed = (
+            config_result["returncode"] == 0 and not config_result.get("truncated")
+            and network_sections(config_result["stdout"]).get(interface_name, {}).get("proto") == "wireguard"
+        )
         return {
             "manager": self.name,
             "unit": f"network.{interface_name}",

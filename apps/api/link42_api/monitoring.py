@@ -2,23 +2,23 @@
 
 from __future__ import annotations
 
+import logging
 from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from itertools import groupby
-import logging
 from typing import Any, Protocol
 
 from fastapi import HTTPException
-from sqlalchemy import delete, func, or_, select, tuple_, update
-from sqlalchemy.orm import Session
-
+from link42_common.agent_protocol import AGENT_MONITOR_BATCH_LIMIT
 from link42_common.time import utc_now
+from sqlalchemy import ColumnElement, delete, func, or_, select, tuple_, update
+from sqlalchemy.orm import Session
 
 from . import models, schemas
 from .database import ensure_sqlite_transaction
-
+from .database_results import affected_rows
 
 logger = logging.getLogger("link42.api.monitoring")
 # 拓扑和配置列表展示最近一小时的统计。
@@ -59,8 +59,8 @@ def delete_link_monitors_where(db: Session, *criteria: Any) -> tuple[int, int]:
         delete(models.LinkMonitor).where(*criteria),
         execution_options={"synchronize_session": False},
     )
-    sample_count = max(sample_result.rowcount or 0, 0)
-    monitor_count = max(monitor_result.rowcount or 0, 0)
+    sample_count = max(affected_rows(sample_result), 0)
+    monitor_count = max(affected_rows(monitor_result), 0)
     if monitor_count or sample_count:
         logger.info("批量删除链路监测 monitor_count=%d sample_count=%d", monitor_count, sample_count)
     return monitor_count, sample_count
@@ -133,6 +133,13 @@ def summarize_samples(
     )
 
 
+def _current_target_sample() -> ColumnElement[bool]:
+    """先按监测目标变更时间过滤，再排序限量，保证详情与批量摘要使用同一口径。"""
+
+    changed = models.LinkMonitor.target_changed_at
+    return or_(changed.is_(None), models.LinkMonitorSample.checked_at >= changed)
+
+
 def recent_samples(
     db: Session,
     monitor_id: int,
@@ -145,7 +152,8 @@ def recent_samples(
     now = utc_now()
     rows = list(db.scalars(
         select(sample)
-        .where(sample.monitor_id == monitor_id, sample.checked_at.between(now - window, now))
+        .join(models.LinkMonitor, models.LinkMonitor.id == sample.monitor_id)
+        .where(sample.monitor_id == monitor_id, sample.checked_at.between(now - window, now), _current_target_sample())
         .order_by(sample.checked_at.desc(), sample.id.desc())
         .limit(limit)
     ))
@@ -158,6 +166,7 @@ def summarize_monitor(
 ) -> schemas.LinkMonitorSummary:
     """读取一个监测目标的近期摘要。"""
 
+    window = min(window, timedelta(days=monitor.retention_days))
     return summarize_samples(monitor, recent_samples(db, monitor.id, window))
 
 
@@ -183,7 +192,12 @@ def _summarize_batch(
                 order_by=(sample.checked_at.desc(), sample.id.desc()),
             ).label("position"),
         )
-        .where(sample.monitor_id.in_(monitors), sample.checked_at.between(now - MONITOR_SUMMARY_WINDOW, now))
+        .join(models.LinkMonitor, models.LinkMonitor.id == sample.monitor_id)
+        .where(
+            sample.monitor_id.in_(monitors),
+            sample.checked_at.between(now - MONITOR_SUMMARY_WINDOW, now),
+            _current_target_sample(),
+        )
         .subquery()
     )
     query = (
@@ -278,17 +292,21 @@ def configure_monitor(
 ) -> models.LinkMonitor:
     """统一配置两种端点的探测参数，事务由调用的路由提交。"""
 
+    now = utc_now()
     if monitor is None:
         monitor = models.LinkMonitor(
             node_id=node_id, interface_id=interface_id, connection_endpoint_id=endpoint_id,
         )
         db.add(monitor)
+    elif monitor.target_host != payload.target_host:
+        monitor.target_changed_at = now
+        monitor.last_checked_at = None
     monitor.name = (payload.name or "").strip() or default_name
     monitor.target_host = payload.target_host
     monitor.interval_seconds = payload.interval_seconds
     monitor.retention_days = payload.retention_days
     monitor.enabled = payload.enabled
-    monitor.next_due_at = utc_now() if payload.enabled else None
+    monitor.next_due_at = now if payload.enabled else None
     return monitor
 
 
@@ -304,7 +322,7 @@ def claim_due_monitors(db: Session, node_id: int, now: datetime) -> list[schemas
     candidates = db.scalars(
         select(monitor).where(*due)
         .order_by(monitor.next_due_at.is_not(None), monitor.next_due_at, monitor.id)
-        .limit(10)
+        .limit(AGENT_MONITOR_BATCH_LIMIT)
     )
     claimed = []
     for item in candidates:
@@ -317,7 +335,7 @@ def claim_due_monitors(db: Session, node_id: int, now: datetime) -> list[schemas
             .values(next_due_at=now + timedelta(seconds=item.interval_seconds))
             .execution_options(synchronize_session="fetch")
         )
-        if updated.rowcount == 1:
+        if affected_rows(updated) == 1:
             claimed.append(schemas.AgentLinkMonitorRead(
                 id=item.id, target_host=item.target_host,
                 timeout_seconds=max(1.0, min(3.0, item.interval_seconds * 0.8)),
@@ -350,6 +368,11 @@ def record_monitor_results(
         if monitor is None:
             logger.warning("忽略未知链路监测结果 node_id=%s monitor_id=%s", node_id, item.monitor_id)
             continue
+        if not monitor.enabled or (item.target_host is not None and item.target_host != monitor.target_host):
+            continue
+        # 新 Agent 回传原始目标，旧 Agent 至少需要可核对的采样时间。
+        if monitor.target_changed_at is not None and item.target_host is None and item.checked_at is None:
+            continue
         cutoff = now - timedelta(days=monitor.retention_days)
         cutoffs[cutoff].add(monitor.id)
         checked_at = item.checked_at
@@ -359,7 +382,7 @@ def record_monitor_results(
         elif checked_at.tzinfo is not None:
             checked_at = checked_at.astimezone(timezone.utc).replace(tzinfo=None)
         checked_at = min(checked_at, now)
-        if checked_at < cutoff:
+        if checked_at < cutoff or (monitor.target_changed_at is not None and checked_at < monitor.target_changed_at):
             continue
         key = (monitor.id, checked_at)
         if item.checked_at is not None:

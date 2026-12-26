@@ -116,4 +116,4 @@ def parse_semver(value: str | None) -> tuple[int, int, int]:
             parsed.append(0)
     while len(parsed) < 3:
         parsed.append(0)
-    return tuple(parsed)  # type: ignore[return-value]
+    return parsed[0], parsed[1], parsed[2]

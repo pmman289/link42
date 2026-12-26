@@ -2,27 +2,29 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
-from datetime import datetime
 import json
 import logging
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass, field
+from datetime import datetime
 
+from link42_common.agent_protocol import AGENT_MUTATING_TASKS, AGENT_TASK_PAYLOAD_LIMIT
+from link42_common.time import utc_now
 from sqlalchemy import select, tuple_, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, load_only
 
-from link42_common.connection_types import GRE_TASKS, WIREGUARD_TASKS
-from link42_common.time import utc_now
-
 from . import models
 from .database import transaction_savepoint
+from .database_results import affected_rows
+from .looking_glass_permissions import cancel_unauthorized_queries
 from .task_identity import config_identity, task_dependency_id, task_targets
 from .task_lifecycle import fail_active_task, is_task_ready_for_poll, update_change_plan_task_status
-
+from .upgrade_progress import WAITING_FOR_RESTART
 
 logger = logging.getLogger("link42.api.tasks")
 # 单任务最大体积与 Agent 的有界响应读取上限配合。
-MAX_AGENT_TASK_PAYLOAD_BYTES = 2 * 1024 * 1024
+MAX_AGENT_TASK_PAYLOAD_BYTES = AGENT_TASK_PAYLOAD_LIMIT
 # 任务调度共用配置实例类型，不以可重用的数字主键作为唯一身份。
 ConfigTarget = models.WireGuardInterface | models.ConnectionEndpoint
 
@@ -45,7 +47,7 @@ def find_config_task(
             models.AgentTask.payload[field].as_integer() == target.id,
         )
         .order_by(models.AgentTask.id.desc())
-        .execution_options(populate_existing=True)
+        .execution_options(populate_existing=True, yield_per=16)
     )
     return next((task for task in db.scalars(query) if task_targets(task, target)), None)
 
@@ -77,7 +79,7 @@ def cancel_pending_config_tasks(
         plan = db.get(models.ChangePlan, plan_id)
         if plan is not None:
             update_change_plan_task_status(db, plan)
-    return cancelled.rowcount
+    return affected_rows(cancelled)
 
 
 def _refresh_pending(
@@ -99,7 +101,7 @@ def _refresh_pending(
         .values(payload=payload)
         .execution_options(synchronize_session="fetch")
     )
-    if refreshed.rowcount == 1:
+    if affected_rows(refreshed) == 1:
         return True
     db.refresh(pending)
     return False
@@ -191,33 +193,46 @@ def _valid_payload(db: Session, task: models.AgentTask, now: datetime) -> bool:
     return False
 
 
-_WIREGUARD_WRITES = frozenset({
-    WIREGUARD_TASKS.apply_config, WIREGUARD_TASKS.start, WIREGUARD_TASKS.stop, WIREGUARD_TASKS.delete_config,
-    "middleware.install",
-    *(f"middleware.{plugin}.{action}" for plugin in ("udp2raw", "mimic") for action in ("apply", "start", "stop", "delete")),
-})
-_GRE_WRITES = frozenset({GRE_TASKS.apply_config, GRE_TASKS.start, GRE_TASKS.stop, GRE_TASKS.delete_config})
-
-
 def _write_target(task_type: str, interface_id: object, endpoint_id: object) -> tuple[str, int] | None:
     """同一端的服务与设备写入共享顺序，查询、其他协议和无关连接互不阻塞。"""
 
-    if task_type in _WIREGUARD_WRITES and type(interface_id) is int:
+    if task_type not in AGENT_MUTATING_TASKS:
+        return None
+    if task_type.startswith("node_plugin.bird."):
+        # BIRD 校验与应用共用配置目录，不能同时替换文件。
+        return ("bird", 0)
+    if task_type.startswith(("wireguard.", "middleware.")) and type(interface_id) is int:
         return ("wg", interface_id)
-    if task_type in _GRE_WRITES and type(endpoint_id) is int:
+    if task_type.startswith("gre.") and type(endpoint_id) is int:
         return ("gre", endpoint_id)
     return None
 
 
-def _running_writes(db: Session, node_id: int) -> set[tuple[str, int]]:
-    """只读数字键，避免在每次领取时解密所有正在运行的配置。"""
+@dataclass
+class _RunningWork:
+    """节点级自升级独占执行，普通写任务只独占各自的设备或配置目录。"""
+
+    busy: bool = False
+    upgrading: bool = False
+    targets: set[tuple[str, int]] = field(default_factory=set)
+
+
+def _running_work(db: Session, node_id: int) -> _RunningWork:
+    """只读取类型和目标 ID，避免为领取任务解密运行中的配置。"""
 
     task = models.AgentTask
     rows = db.execute(
         select(task.type, task.payload["interface_id"].as_integer(), task.payload["connection_endpoint_id"].as_integer())
-        .where(task.node_id == node_id, task.status == "running", task.type.in_(_WIREGUARD_WRITES | _GRE_WRITES))
+        .where(task.node_id == node_id, task.status == "running")
     )
-    return {key for row in rows if (key := _write_target(*row)) is not None}
+    work = _RunningWork()
+    for row in rows:
+        work.busy = True
+        if row.type == "agent.self_upgrade":
+            work.upgrading = True
+        if key := _write_target(*row):
+            work.targets.add(key)
+    return work
 
 
 def claim_ready_tasks(
@@ -231,14 +246,21 @@ def claim_ready_tasks(
 ) -> list[models.AgentTask]:
     """先筛选能力，再锁定并核对当前快照，只返回本轮真正领取的任务。"""
 
+    if node.agent_update_status in WAITING_FOR_RESTART:
+        return []
     tasks: list[models.AgentTask] = []
-    running: set[tuple[str, int]] | None = None
+    running: _RunningWork | None = None
     for page in _candidate_pages(db, node.id, page_size):
         eligible_ids = [task.id for task in page if supported(node, task.type)]
         if not eligible_ids:
             continue
         # SQLite 在心跳写入后持有写锁。其他数据库通过 FOR UPDATE 保护依赖与领取。
         db.flush()
+        cancel_unauthorized_queries(db, {task.id for task in page if task.queue == "query"}, now)
+        if running is None:
+            running = _running_work(db, node.id)
+            if running.upgrading:
+                return []
         current = db.scalars(
             select(models.AgentTask)
             .where(
@@ -254,12 +276,13 @@ def claim_ready_tasks(
             task = by_id.get(task_id)
             if task is None or not _valid_payload(db, task, now) or not is_task_ready_for_poll(db, task, now):
                 continue
+            upgrade = task.type == "agent.self_upgrade"
+            if upgrade and (tasks or running.busy):
+                # 遇到可升级的任务后停止本轮后续派发，让已领取的工作先排空。
+                return tasks
             key = _write_target(task.type, task.payload.get("interface_id"), task.payload.get("connection_endpoint_id"))
-            if key is not None:
-                if running is None:
-                    running = _running_writes(db, node.id)
-                if key in running:
-                    continue
+            if key is not None and key in running.targets:
+                continue
             claimed = db.execute(
                 update(models.AgentTask)
                 .where(
@@ -270,10 +293,10 @@ def claim_ready_tasks(
                 .values(status="running", started_at=now)
                 .execution_options(synchronize_session="fetch")
             )
-            if claimed.rowcount == 1:
+            if affected_rows(claimed) == 1:
                 tasks.append(task)
-                if key is not None and running is not None:
-                    running.add(key)
-                if len(tasks) == batch_size:
+                if key is not None:
+                    running.targets.add(key)
+                if upgrade or len(tasks) == batch_size:
                     return tasks
     return tasks

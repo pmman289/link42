@@ -35,3 +35,6 @@ output/playwright/
 .ruff_cache/
 .mypy_cache/
 .coverage
+
+# SQLite 并发启动锁。
+.*.startup.lock

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import Counter
 from contextlib import contextmanager
 from http import client as http
 import json
@@ -17,7 +18,9 @@ from link42_common.agent_protocol import AGENT_BODY_LIMIT, validate_agent_result
 from link42_common.diagnostics import scrub_text_for_log
 from link42_common.version import AGENT_PROTOCOL_VERSION, AGENT_VERSION
 
-from .config import AgentConfig
+from .config import AgentConfig, controller_origin
+from .controller_http import controller_opener
+from .protocol import MONITOR_POLL, POLL_LIMITS, TASK_POLL, decode_response, record_id, validate_monitor
 
 
 logger = logging.getLogger("link42.agent.client")
@@ -26,10 +29,6 @@ AGENT_USER_AGENT = f"Link42-Agent/{AGENT_VERSION}"
 # capped at 2 MiB.  Keep enough headroom for JSON framing and task metadata;
 # the limit still bounds an untrusted response before it reaches json.loads.
 MAX_AGENT_RESPONSE_BYTES = 16 * 1024 * 1024
-QUIET_SUCCESS_PATHS = {
-    "/api/agent/tasks/poll",
-    "/api/agent/link-monitors/poll",
-}
 HEARTBEAT_PATHS = {"/api/agent/register", "/api/agent/heartbeat"}
 
 
@@ -61,30 +60,14 @@ class AgentConnectionError(RuntimeError):
         super().__init__(f"无法连接主控 {server_url}：{reason}")
 
 
-def validate_server_url(server_url: str) -> None:
+def validate_server_url(server_url: str) -> str:
     """校验主控地址是否为包含主机名的 HTTP 或 HTTPS URL。"""
 
     try:
-        parsed = urlsplit(server_url)
-        port = parsed.port
+        return controller_origin(server_url)
     except ValueError as exc:
-        raise AgentConnectionError(server_url, "", "主控地址格式无效") from exc
-    # API 路径会直接拼接到该地址；用户信息、路径、查询串和片段既没有
-    # 配置意义，也会导致请求发往与界面显示不同的 URL。禁止它们同时
-    # 避免把凭据意外交给 URL 中的第三方主机。
-    if (
-        parsed.scheme not in {"http", "https"}
-        or not parsed.hostname
-        or parsed.username is not None
-        or parsed.password is not None
-        or parsed.path not in {"", "/"}
-        or parsed.query
-        or parsed.fragment
-        or any(ord(char) < 0x21 or ord(char) == 0x7F for char in server_url)
-    ):
-        raise AgentConnectionError(server_url, "", "主控地址格式无效，请以 http:// 或 https:// 开头")
-    if port is not None and not 1 <= port <= 65535:
-        raise AgentConnectionError(server_url, "", "主控地址端口必须在 1 到 65535 之间")
+        # 无效地址可能包含口令，不能把它带入异常消息和服务日志。
+        raise AgentConnectionError("", "", "主控地址格式无效") from exc
 
 
 def describe_url_error(exc: error.URLError) -> str:
@@ -109,8 +92,7 @@ class AgentClient:
     def __init__(self, config: AgentConfig) -> None:
         """保存配置并创建 HTTP client。"""
 
-        validate_server_url(config.server_url)
-        config.server_url = config.server_url.rstrip("/")
+        config.server_url = validate_server_url(config.server_url)
         self.config = config
         self._origin = urlsplit(config.server_url)
         self._ssl_context = ssl.create_default_context() if self._origin.scheme == "https" else None
@@ -119,6 +101,7 @@ class AgentClient:
         )
         self._idle_connection: http.HTTPConnection | None = None
         self._connection_lock = threading.Lock()
+        self._closed = False
         # 暂时断网时保留未确认结果；后续循环只重传结果，不重复执行本机任务。
         self.pending_task_reports: dict[int, dict[str, Any]] = {}
 
@@ -160,7 +143,7 @@ class AgentClient:
             **self.auth_payload(),
             **self.agent_payload(capabilities, platform),
         }
-        return self._post_json("/api/agent/tasks/poll", payload)["tasks"]
+        return self._post_json(TASK_POLL, payload)["tasks"]
 
     def report_task(self, task_id: int, status: str, result: dict[str, Any]) -> None:
         """上报任务执行结果。"""
@@ -224,7 +207,21 @@ class AgentClient:
         """拉取到期的链路监测目标。"""
 
         payload = {**self.auth_payload(), **self.agent_payload(capabilities, platform)}
-        return self._post_json("/api/agent/link-monitors/poll", payload)["monitors"]
+        rows = self._post_json(MONITOR_POLL, payload)["monitors"]
+        identifiers = Counter(record_id(row) for row in rows)
+        valid = []
+        for row in rows:
+            monitor_id = record_id(row)
+            if monitor_id is None or identifiers[monitor_id] != 1:
+                continue
+            try:
+                validate_monitor(row)
+            except ValueError:
+                continue
+            valid.append(row)
+        if len(valid) != len(rows):
+            logger.warning("跳过主控返回的无效监测记录 count=%d", len(rows) - len(valid))
+        return valid
 
     def report_link_monitor_results(self, results: list[dict[str, Any]]) -> None:
         """上报链路监测结果。"""
@@ -234,6 +231,7 @@ class AgentClient:
     def close(self) -> None:
         """释放缓存的空闲连接。"""
         with self._connection_lock:
+            self._closed = True
             conn, self._idle_connection = self._idle_connection, None
         if conn is not None:
             conn.close()
@@ -241,18 +239,22 @@ class AgentClient:
     @contextmanager
     def _open(self, req: request.Request, timeout: float) -> Iterator[http.HTTPResponse]:
         """直连时复用一个空闲连接，后台心跳与主线程不会同时使用同一连接。"""
+        with self._connection_lock:
+            if self._closed:
+                raise AgentConnectionError(self.config.server_url, req.selector, "客户端已关闭")
+            conn, self._idle_connection = self._idle_connection, None
         if self._use_proxy:
             # 保留 urllib 的系统代理、认证和 CONNECT 行为。
             try:
-                response = request.urlopen(req, timeout=timeout, context=self._ssl_context)
+                response = controller_opener(self._ssl_context).open(req, timeout=timeout)
             except error.HTTPError as exc:
                 response = exc
             with response:
                 yield response
+                if getattr(response, "length", None):
+                    raise http.IncompleteRead(b"", response.length)
             return
 
-        with self._connection_lock:
-            conn, self._idle_connection = self._idle_connection, None
         try:
             # 空闲连接不应有未读数据。发送 POST 前排除已关闭的连接，发送后
             # 即使没收到响应也不能盲目重放，任务可能已经被主控标记为 running。
@@ -278,7 +280,7 @@ class AgentClient:
                 if response.will_close or not response.isclosed() or conn.sock is None:
                     return
             with self._connection_lock:
-                if self._idle_connection is None:
+                if not self._closed and self._idle_connection is None:
                     self._idle_connection, conn = conn, None
         finally:
             if conn is not None:
@@ -309,9 +311,11 @@ class AgentClient:
             with self._open(http_request, timeout=timeout) as response:
                 if not 200 <= response.getcode() < 300:
                     body = self._read_response_body(response, path, errors="replace")
-                    raise AgentHttpError(response.getcode(), path, body)
+                    if self.config.token:
+                        body = body.replace(self.config.token, "***")
+                    raise AgentHttpError(response.getcode(), path, scrub_text_for_log(body, limit=4096))
                 body = self._read_response_body(response, path)
-                if path not in QUIET_SUCCESS_PATHS:
+                if path not in POLL_LIMITS:
                     logger.debug(
                         "Agent API 请求完成 path=%s status=%s duration=%.2fs",
                         path,
@@ -323,41 +327,28 @@ class AgentClient:
                 "Agent API 连接失败 path=%s duration=%.2fs error=%s",
                 path,
                 time.monotonic() - started_at,
-                exc,
+                scrub_text_for_log(exc),
             )
             url_error = exc if isinstance(exc, error.URLError) else error.URLError(exc)
             raise AgentConnectionError(self.config.server_url, path, describe_url_error(url_error)) from exc
-        if not body:
-            return {}
         try:
-            parsed = json.loads(body)
-        except (ValueError, RecursionError) as exc:
-            raise AgentConnectionError(self.config.server_url, path, "主控未返回有效 JSON") from exc
-        if not isinstance(parsed, dict):
-            raise AgentConnectionError(self.config.server_url, path, "主控响应格式错误")
-        return parsed
+            return decode_response(path, body)
+        except ValueError as exc:
+            raise AgentConnectionError(self.config.server_url, path, str(exc)) from exc
 
     def _read_response_body(self, response: Any, path: str, *, errors: str = "strict") -> str:
         """有界读取主控响应，避免异常代理响应耗尽 Agent 内存。"""
 
         chunks: list[bytes] = []
         total = 0
-        single_read = False
         while True:
-            try:
-                chunk = response.read(min(64 * 1024, MAX_AGENT_RESPONSE_BYTES - total + 1))
-            except TypeError:
-                # 兼容最小 HTTP 测试替身；标准 urllib 响应支持 size 参数。
-                chunk = response.read()
-                single_read = True
+            chunk = response.read(min(64 * 1024, MAX_AGENT_RESPONSE_BYTES - total + 1))
             if not chunk:
                 break
             total += len(chunk)
             if total > MAX_AGENT_RESPONSE_BYTES:
                 raise AgentConnectionError(self.config.server_url, path, "主控响应过大")
             chunks.append(chunk)
-            if single_read:
-                break
         try:
             return b"".join(chunks).decode("utf-8", errors=errors)
         except UnicodeDecodeError as exc:

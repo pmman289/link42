@@ -63,7 +63,7 @@ class NodeRetirement:
             name=node.name, last_seen_at=node.last_seen_at,
             revision=hashlib.sha256(json.dumps(snapshot, default=str).encode()).hexdigest(),
             wireguard_count=len(interfaces), gre_count=len(self.connections),
-            unfinished_tasks=len(tasks), peer_nodes=names,
+            unfinished_tasks=len(tasks), peer_nodes=list(names),
         )
 
     def detach(self, db: Session) -> None:
@@ -93,7 +93,7 @@ class NodeRetirement:
                 interface.extras = {k: v for k, v in extras.items() if k not in {"managed_endpoint", "middleware"}}
 
         empty_connections = []
-        local_endpoints = []
+        local_endpoints: list[int] = []
         for connection in self.connections:
             local = [item for item in connection.endpoints if item.node_id == node_id]
             other = [item for item in connection.endpoints if item.node_id != node_id]

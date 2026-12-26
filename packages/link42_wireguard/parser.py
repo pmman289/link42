@@ -34,7 +34,7 @@ class ParsedPeer:
     """解析后的单个 WireGuard Peer 配置。"""
 
     public_key: Optional[str] = None
-    preshared_key: Optional[str] = None
+    preshared_key: Optional[str] = field(default=None, repr=False)
     allowed_ips: list[str] = field(default_factory=list)
     endpoint: Optional[str] = None
     persistent_keepalive: Optional[int] = None
@@ -47,7 +47,7 @@ class ParsedInterface:
     """解析后的 wg-quick Interface 配置及其 Peer 列表。"""
 
     name: str
-    private_key: Optional[str] = None
+    private_key: Optional[str] = field(default=None, repr=False)
     addresses: list[str] = field(default_factory=list)
     listen_port: Optional[int] = None
     dns: list[str] = field(default_factory=list)
@@ -69,13 +69,14 @@ def parse_wg_quick(content: str, name: str = "wg0") -> ParsedInterface:
     section: Optional[str] = None
     current_peer: Optional[ParsedPeer] = None
 
-    for line_no, raw_line in enumerate(content.splitlines(), start=1):
+    for line_no, raw_line in enumerate(content.removeprefix("\ufeff").splitlines(), start=1):
         line = raw_line.strip()
         if not line or line.startswith("#") or line.startswith(";"):
             continue
 
-        if line.startswith("[") and line.endswith("]"):
-            section = line[1:-1].strip().lower()
+        header = line.partition("#")[0].rstrip()
+        if header.startswith("[") and header.endswith("]"):
+            section = header[1:-1].strip().lower()
             if section == "peer":
                 current_peer = ParsedPeer()
                 parsed.peers.append(current_peer)
@@ -92,6 +93,13 @@ def parse_wg_quick(content: str, name: str = "wg0") -> ParsedInterface:
 
         key, value = [part.strip() for part in line.split("=", 1)]
         normalized = key.lower()
+        # 结构化值允许行尾注释。钩子和未知字段保留原文，不能截掉
+        # 引号内的井号或自定义选项。
+        if (section == "peer" and normalized in PEER_FIELDS) or (
+            section == "interface" and normalized in INTERFACE_FIELDS
+            and normalized not in {"preup", "postup", "predown", "postdown"}
+        ):
+            value = value.partition("#")[0].rstrip()
 
         if section == "interface":
             _apply_interface_field(parsed, normalized, key, value, line_no)
@@ -209,9 +217,6 @@ def _apply_peer_field(
     elif normalized == "endpoint":
         peer.endpoint = value
     elif normalized == "persistentkeepalive":
-        peer.persistent_keepalive = _parse_int(
-            value,
-            "PersistentKeepalive",
-            line_no,
-            peer.warnings,
+        peer.persistent_keepalive = (
+            0 if value.lower() == "off" else _parse_int(value, "PersistentKeepalive", line_no, peer.warnings)
         )

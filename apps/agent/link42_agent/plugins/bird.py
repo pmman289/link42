@@ -104,8 +104,9 @@ class BirdAgentPlugin(AgentNodePlugin):
                 dry_run=context.config.dry_run,
             )
         if action == "apply_many":
+            files = payload.get("files")
             return apply_bird_resources(
-                payload.get("files") if isinstance(payload.get("files"), list) else [],
+                files if isinstance(files, list) else [],
                 reload=bool(payload.get("reload", True)),
                 dry_run=context.config.dry_run,
             )

@@ -3,16 +3,14 @@
 from __future__ import annotations
 
 from fastapi import HTTPException
+from link42_common.connection_types import GRE_TASKS, WIREGUARD_TASKS
 from sqlalchemy import select
 from sqlalchemy.orm import Session
-
-from link42_common.connection_types import GRE_TASKS, WIREGUARD_TASKS
 
 from . import models
 from .connection_state import set_extra_value
 from .database import ensure_sqlite_transaction
 from .task_queue import ConfigTarget, find_config_task
-
 
 _DEVICE_WRITES = (
     WIREGUARD_TASKS.apply_config, WIREGUARD_TASKS.start, WIREGUARD_TASKS.stop, WIREGUARD_TASKS.delete_config,
@@ -96,21 +94,28 @@ def require_not_stopping(db: Session, target: ConfigTarget) -> None:
 def record_rename(db: Session, target: ConfigTarget, next_name: str) -> None:
     """连续编辑保留最初的设备名。尚未部署的手动草稿无需删除节点文件。"""
 
-    wireguard = isinstance(target, models.WireGuardInterface)
-    current = target.name if wireguard else target.interface_name
+    if isinstance(target, models.WireGuardInterface):
+        current = target.name
+        tasks = WIREGUARD_TASKS
+        manual = target.source != "managed-node"
+        undeployed = target.source == "created" and not target.deployed_config and target.runtime_status == "stopped"
+    else:
+        current = target.interface_name
+        tasks = GRE_TASKS
+        manual = undeployed = False
     if current == next_name:
         return
     require_not_stopping(db, target)
-    tasks = WIREGUARD_TASKS if wireguard else GRE_TASKS
-    manual = wireguard and target.source != "managed-node"
     statuses = ["pending", "running"] if manual else ["running"]
     previous_name = _previous_name(target.extras)
     # 首次 GRE 改名可直接依赖已领取的旧任务。再次改名则可能同时遗留两个旧名称。
-    if (wireguard or previous_name) and find_config_task(db, target, [tasks.apply_config, tasks.start], statuses):
+    if (isinstance(target, models.WireGuardInterface) or previous_name) and find_config_task(
+        db, target, [tasks.apply_config, tasks.start], statuses,
+    ):
         raise HTTPException(status_code=409, detail="a deployment is already active for this interface")
     if previous_name == next_name:
         set_extra_value(target, "previous_interface_name", None)
     elif not previous_name:
-        if manual and target.source == "created" and not target.deployed_config and target.runtime_status == "stopped":
+        if undeployed:
             return
         set_extra_value(target, "previous_interface_name", current)

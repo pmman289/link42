@@ -15,8 +15,8 @@ MAX_EXISTING_FILE_BYTES = 4 * 1024 * 1024
 def validate_interface_name(value: object, label: str = "interface name") -> str:
     """校验 Linux 接口名，阻止路径分隔符、Unicode 混淆和超长名称。"""
 
-    name = str(value or "").strip()
-    if name in {".", ".."} or not INTERFACE_NAME_PATTERN.fullmatch(name):
+    name = value.strip() if isinstance(value, str) else ""
+    if name in {".", ".."} or name.startswith("-") or not INTERFACE_NAME_PATTERN.fullmatch(name):
         raise ValueError(f"{label} contains unsupported characters or exceeds 15 characters")
     return name
 
@@ -105,9 +105,11 @@ def atomic_write_bytes(path: Path, content: bytes, mode: int = 0o600) -> None:
         raise
 
 
-def read_existing_bytes(path: Path) -> bytes:
+def read_existing_bytes(path: Path, *, max_bytes: int = MAX_EXISTING_FILE_BYTES) -> bytes:
     """读取受管现有文件，并拒绝特殊文件、符号链接和超大内容。"""
 
+    if not 0 < max_bytes <= MAX_EXISTING_FILE_BYTES:
+        raise ValueError("invalid managed file limit")
     _reject_symlink_components(path.parent)
     flags = os.O_RDONLY
     if hasattr(os, "O_NOFOLLOW"):
@@ -120,12 +122,12 @@ def read_existing_bytes(path: Path) -> bytes:
         metadata = os.fstat(descriptor)
         if not stat.S_ISREG(metadata.st_mode):
             raise ValueError("managed file must be a regular file")
-        if metadata.st_size > MAX_EXISTING_FILE_BYTES:
+        if metadata.st_size > max_bytes:
             raise ValueError("managed file is too large")
         with os.fdopen(descriptor, "rb") as source:
             descriptor = -1
-            content = source.read(MAX_EXISTING_FILE_BYTES + 1)
-        if len(content) > MAX_EXISTING_FILE_BYTES:
+            content = source.read(max_bytes + 1)
+        if len(content) > max_bytes:
             raise ValueError("managed file is too large")
         return content
     finally:

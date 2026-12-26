@@ -392,6 +392,8 @@ class AgentTask(TimestampMixin, Base):
 
     __table_args__ = (
         Index("ix_agent_tasks_node_status", "node_id", "status"),
+        Index("ix_agent_tasks_status_id", "status", "id"),
+        Index("ix_agent_tasks_plan", "change_plan_id", "id"),
         Index(
             "uq_agent_tasks_pending_dedup_key",
             "dedup_key",
@@ -483,6 +485,8 @@ class LinkMonitor(TimestampMixin, Base):
     )
     name: Mapped[str] = mapped_column(String(80))
     target_host: Mapped[str] = mapped_column(String(255))
+    # 更改监测目标时保留原始样本，但不混合不同目标的时序和摘要。
+    target_changed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     interval_seconds: Mapped[int] = mapped_column(Integer, default=10)
     retention_days: Mapped[int] = mapped_column(Integer, default=7)
     enabled: Mapped[bool] = mapped_column(Boolean, default=True)

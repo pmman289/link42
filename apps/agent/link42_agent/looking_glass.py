@@ -72,9 +72,11 @@ def normalized_bgp_asn(value: object) -> int:
 def positive_float(value: object, default: float) -> float:
     """读取正数配置项，非法或空值时返回默认值。"""
 
+    if not isinstance(value, (int, float, str)):
+        return default
     try:
         parsed = float(value)
-    except (TypeError, ValueError):
+    except (OverflowError, ValueError):
         return default
     return parsed if math.isfinite(parsed) and parsed > 0 else default
 
@@ -82,9 +84,11 @@ def positive_float(value: object, default: float) -> float:
 def positive_int(value: object, default: int) -> int:
     """读取正整数配置项，非法或空值时返回默认值。"""
 
+    if not isinstance(value, (int, float, str)):
+        return default
     try:
         parsed = int(value)
-    except (TypeError, ValueError):
+    except (OverflowError, ValueError):
         return default
     return parsed if parsed > 0 else default
 

@@ -2,18 +2,18 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
-import inspect
+from functools import partial
 import json
 import logging
 import os
-import random
+import shutil
 import sys
 import threading
 import time
 import traceback
-import shutil
 from typing import Any, Union
 
+from link42_common.agent_protocol import AGENT_MONITOR_BATCH_LIMIT, AGENT_MUTATING_TASKS
 from link42_common.diagnostics import (
     redact_diagnostics,
     scrub_text_for_log,
@@ -24,18 +24,20 @@ from link42_common.time import utc_now
 from link42_common.version import AGENT_VERSION
 
 from .client import AgentClient, AgentConnectionError, AgentHttpError
-from .config import AgentConfig, MIN_POLL_INTERVAL_SECONDS
-from .config import load_config_from_env
+from .config import AgentConfig, load_config_from_env
 from .gre import (
     gre_ipv6_runtime_supported,
     gre_runtime_supported,
     openwrt_gre_ipv6_supported,
     openwrt_gre_supported,
     start_gre_from_config,
+    stop_gre_interface,
 )
 from .link_monitor import probe_latency, sanitize_error
 from .middleware import mimic_official_release_codename_supported
 from .plugins import node_plugin_capabilities
+from .protocol import prepare_tasks
+from .runtime import backoff_seconds, heartbeat_interval_seconds, shutdown_event, sleep_with_jitter
 from .system import (
     get_agent_platform,
     get_hostname,
@@ -43,6 +45,7 @@ from .system import (
     get_service_manager_name,
 )
 from .task_handlers import execute_registered_task
+from .upgrade import read_upgrade_receipt
 
 
 LOGGER_NAME = "link42.agent"
@@ -53,7 +56,6 @@ IDLE_DEBUG_LOG_INTERVAL_SECONDS = 60.0
 # overlap with a slow helper; capabilities are still refreshed after upgrades
 # via reset_snapshot_cache().
 SNAPSHOT_CACHE_TTL_SECONDS = 300.0
-MAX_RETRY_BACKOFF_SECONDS = 30.0
 SNAPSHOT_LOG_PLATFORM_KEYS = [
     "os",
     "arch",
@@ -92,11 +94,9 @@ def build_capabilities(platform_info: dict[str, Any] | None = None) -> list[str]
     if platform_info is None:
         platform_info = get_agent_platform()
     service_manager = str(platform_info.get("service_manager") or get_service_manager_name())
-    capabilities = [
-        "wireguard",
-        "link.monitor",
-        f"service:{service_manager}",
-    ]
+    capabilities = ["link.monitor", f"service:{service_manager}"]
+    if service_manager != "unsupported":
+        capabilities.insert(0, "wireguard")
     if shutil.which("birdc"):
         capabilities.extend([
             "bird",
@@ -108,7 +108,7 @@ def build_capabilities(platform_info: dict[str, Any] | None = None) -> list[str]
         capabilities.append("looking_glass.ping")
     if shutil.which("traceroute"):
         capabilities.append("looking_glass.traceroute")
-    if service_manager != "openwrt-uci":
+    if service_manager not in {"unsupported", "openwrt-uci"} and shutil.which("wg-quick"):
         capabilities.append("wg_quick_import")
     if service_manager == "openwrt-uci" and openwrt_gre_supported():
         capabilities.extend([
@@ -245,7 +245,7 @@ def configure_logging(level_name: str) -> None:
     level = getattr(logging, str(level_name or "INFO").upper(), logging.INFO)
     root_logger = logging.getLogger("link42")
     existing_handler = next(
-        (handler for handler in root_logger.handlers if getattr(handler, "_link42_handler", False)),
+        (handler for handler in root_logger.handlers if handler.name == "link42.agent.stdout"),
         None,
     )
     if isinstance(existing_handler, logging.StreamHandler):
@@ -257,7 +257,7 @@ def configure_logging(level_name: str) -> None:
             existing_handler = None
     if not isinstance(existing_handler, logging.StreamHandler):
         handler = logging.StreamHandler(sys.stdout)
-        handler._link42_handler = True  # type: ignore[attr-defined]
+        handler.set_name("link42.agent.stdout")
         handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
         root_logger.addHandler(handler)
     root_logger.setLevel(level)
@@ -267,10 +267,16 @@ def configure_logging(level_name: str) -> None:
 def run_gre_service_command(argv: list[str]) -> bool:
     """处理 link42-gre@.service 调用的轻量 GRE 子命令。"""
 
-    if len(argv) < 3 or argv[1] != "gre-start":
+    if len(argv) < 2 or argv[1] not in ("gre-start", "gre-stop"):
         return False
+    if len(argv) != 3:
+        raise ValueError("GRE service command requires exactly one interface name")
     configure_logging(os.getenv("LINK42_LOG_LEVEL", "INFO"))
-    result = start_gre_from_config(argv[2], os.getenv("LINK42_GRE_DIR"))
+    config_dir = os.getenv("LINK42_GRE_DIR")
+    if argv[1] == "gre-start":
+        result = start_gre_from_config(argv[2], config_dir)
+    else:
+        result = stop_gre_interface({"interface_name": argv[2]}, use_service=False, config_dir=config_dir)
     print(json.dumps(result, ensure_ascii=False, sort_keys=True))
     return True
 
@@ -324,41 +330,24 @@ def execute_task(task: dict[str, Any], config: AgentConfig) -> dict[str, Any]:
     return execute_registered_task(task_type, payload, config)
 
 
-def method_accepts_args(method: Any, *args: Any) -> bool:
-    """判断方法签名是否能接收指定参数，避免用 TypeError 做兼容分支。"""
+def current_upgrade_snapshot(snapshot: AgentSnapshot) -> AgentSnapshot:
+    """重启脚本在新进程启动数秒后写最终状态，长轮询和心跳都不能复用旧回执。"""
 
-    try:
-        inspect.signature(method).bind(*args)
-    except (TypeError, ValueError):
-        return False
-    return True
+    receipt = read_upgrade_receipt()
+    if receipt == snapshot.platform.get("agent_upgrade"):
+        return snapshot
+    platform = snapshot.platform.copy()
+    if receipt:
+        platform["agent_upgrade"] = receipt
+    else:
+        platform.pop("agent_upgrade", None)
+    return AgentSnapshot(snapshot.capabilities, platform)
 
 
 def send_heartbeat(client: AgentClient, snapshot: AgentSnapshot) -> None:
-    """发送一次心跳，并兼容测试替身的旧签名。"""
+    """空闲或执行长任务时通过同一客户端更新心跳。"""
 
-    heartbeat = client.heartbeat
-    if method_accepts_args(heartbeat, snapshot.capabilities, snapshot.platform):
-        heartbeat(snapshot.capabilities, snapshot.platform)
-        return
-    heartbeat()
-
-
-def poll_tasks(client: AgentClient, snapshot: AgentSnapshot) -> list[dict[str, Any]]:
-    """拉取待执行任务，并兼容测试替身的旧签名。"""
-
-    poll = client.poll_tasks
-    if method_accepts_args(poll, snapshot.capabilities, snapshot.platform):
-        return poll(snapshot.capabilities, snapshot.platform)
-    if method_accepts_args(poll, snapshot.capabilities):
-        return poll(snapshot.capabilities)
-    return poll()
-
-
-def heartbeat_interval_seconds(config: AgentConfig) -> float:
-    """返回长任务期间后台心跳间隔。"""
-
-    return max(float(MIN_POLL_INTERVAL_SECONDS), float(config.poll_interval))
+    client.heartbeat(snapshot.capabilities, current_upgrade_snapshot(snapshot).platform)
 
 
 def start_background_heartbeat(
@@ -385,21 +374,6 @@ def start_background_heartbeat(
     return stop_event, thread
 
 
-def backoff_seconds(poll_interval: int, consecutive_failures: int) -> float:
-    """计算连接失败后的指数退避时间，并限制最大等待。"""
-
-    return min(MAX_RETRY_BACKOFF_SECONDS, max(float(MIN_POLL_INTERVAL_SECONDS), float(poll_interval)) * (2 ** min(consecutive_failures, 6)))
-
-
-def sleep_with_jitter(base_seconds: float, jitter: float) -> float:
-    """在轮询间隔上加入随机抖动，避免多个 Agent 同步冲击代理。"""
-
-    ratio = max(0.0, min(1.0, float(jitter)))
-    delay = max(1.0, base_seconds * (1.0 + random.uniform(-ratio, ratio)))
-    time.sleep(delay)
-    return delay
-
-
 def link_monitor_worker_count(total: int) -> int:
     """计算链路监测并发数，默认最多 8 个探测同时执行。"""
 
@@ -409,14 +383,14 @@ def link_monitor_worker_count(total: int) -> int:
         configured = int(os.getenv("LINK42_LINK_MONITOR_WORKERS", "8"))
     except ValueError:
         configured = 8
-    return max(1, min(total, configured if configured > 0 else 1))
+    return max(1, min(total, configured, AGENT_MONITOR_BATCH_LIMIT))
 
 
 def probe_single_link_monitor(monitor: dict[str, Any]) -> dict[str, Any]:
     """探测单个链路监测目标并带上 monitor_id。"""
 
     probe = probe_latency(monitor["target_host"], float(monitor.get("timeout_seconds") or 2))
-    return {"monitor_id": monitor["id"], **probe}
+    return {**probe, "monitor_id": monitor["id"], "target_host": monitor["target_host"]}
 
 
 def failed_link_monitor_result(monitor: dict[str, Any], exc: BaseException) -> dict[str, Any]:
@@ -424,6 +398,7 @@ def failed_link_monitor_result(monitor: dict[str, Any], exc: BaseException) -> d
 
     return {
         "monitor_id": monitor["id"],
+        "target_host": monitor["target_host"],
         "checked_at": utc_now().isoformat(),
         "success": False,
         "latency_ms": None,
@@ -452,8 +427,18 @@ def probe_link_monitors(monitors: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return [item for item in results if item is not None]
 
 
-def execute_and_report_task(client: AgentClient, config: AgentConfig, task: dict[str, Any]) -> None:
-    """一次只执行一个已领取任务，分开处理执行错误与回报错误。"""
+def submit_result(client: AgentClient, task_id: int, status: str, result: dict[str, Any]) -> None:
+    """传输失败由客户端保留待重传结果，不把本机成功误报为失败。"""
+
+    try:
+        client.report_task(task_id, status, result)
+        logger.debug("任务结果已上报 task_id=%s status=%s", task_id, status)
+    except Exception as exc:
+        logger.warning("任务结果上报失败 task_id=%s status=%s error=%s", task_id, status, scrub_text_for_log(exc))
+
+
+def execute_and_report_task(client: AgentClient, config: AgentConfig, task: dict[str, Any]) -> bool:
+    """顺序执行并单独上报每个任务。已安排升级时返回 True，结束本轮领取。"""
 
     task_id = task["id"]
     task_type = task["type"]
@@ -461,13 +446,23 @@ def execute_and_report_task(client: AgentClient, config: AgentConfig, task: dict
     logger.info("开始执行任务 task_id=%s task_type=%s summary=%s", task_id, task_type, summarize_task(task))
     try:
         result = execute_task(task, config)
-        status = "succeeded"
-        if task_type in {"agent.self_upgrade", "middleware.install"}:
+        if config.dry_run and task_type in AGENT_MUTATING_TASKS:
+            # 旧协议的 succeeded 会放行依赖、把连接标为已部署，甚至完成删除。
+            # 不回传预览中的配置正文、密钥或模拟出来的运行状态。
+            status = "failed"
+            result = {
+                "dry_run": True, "changed": False, "error_code": "dry_run",
+                "error": "节点启用了演练模式，未执行实际变更",
+            }
+        else:
+            status = "succeeded"
+        if status == "succeeded" and task_type in {"agent.self_upgrade", "middleware.install"}:
             reset_snapshot_cache()
         logger.info(
-            "任务执行成功 task_id=%s task_type=%s duration=%.2fs result=%s",
+            "任务执行完成 task_id=%s task_type=%s status=%s duration=%.2fs result=%s",
             task_id,
             task_type,
+            status,
             time.monotonic() - started_at,
             summarize_task_result(result),
         )
@@ -485,13 +480,29 @@ def execute_and_report_task(client: AgentClient, config: AgentConfig, task: dict
             "error": truncate_task_error(exc),
             "traceback": task_traceback(exc),
         }
-    try:
-        # 网络上报失败与本机执行失败是不同事件，不能把已执行成功的
-        # 网络操作改报为失败，也不能因此丢弃同一批已领取的后续任务。
-        client.report_task(task_id, status, result)
-        logger.debug("任务结果已上报 task_id=%s task_type=%s status=%s", task_id, task_type, status)
-    except Exception as report_error:  # noqa: BLE001
-        logger.warning("任务结果上报失败 task_id=%s status=%s error=%s", task_id, status, scrub_text_for_log(report_error))
+    submit_result(client, task_id, status, result)
+    return status == "succeeded" and task_type == "agent.self_upgrade"
+
+
+def run_claimed_tasks(client: AgentClient, config: AgentConfig, tasks: list[dict[str, Any]]) -> bool:
+    """隔离异常条目。兼容旧主控混合批次，回报积压时不能重启节点服务。"""
+
+    batch = prepare_tasks(tasks)
+    if batch.missing_id:
+        logger.warning("无法识别任务 ID，已跳过 count=%d", batch.missing_id)
+    for task_id, issue in batch.rejected.items():
+        logger.warning("拒绝异常任务 task_id=%s reason=%s", task_id, issue)
+        submit_result(client, task_id, "failed", {"error_code": "invalid_task", "error": issue})
+    upgrades = sum(task["type"] == "agent.self_upgrade" for task in batch.accepted)
+    for task in batch.accepted:
+        if task["type"] == "agent.self_upgrade" and (upgrades > 1 or getattr(client, "pending_task_reports", None)):
+            submit_result(client, task["id"], "failed", {
+                "error_code": "upgrade_busy", "error": "本批次存在多个升级任务或尚未确认的任务结果，请稍后重试",
+            })
+            continue
+        if execute_and_report_task(client, config, task):
+            return True
+    return False
 
 
 def run_monitors(client: AgentClient, monitors: list[dict[str, Any]]) -> None:
@@ -516,6 +527,8 @@ def run_once(
     config: Union[AgentConfig, str],
     snapshot: AgentSnapshot | None = None,
     log_state: AgentLogState | None = None,
+    *,
+    stop: threading.Event | None = None,
 ) -> None:
     """轮询时刷新在线状态，长任务期间由后台线程补发心跳。"""
 
@@ -536,18 +549,22 @@ def run_once(
         if getattr(client, "pending_task_reports", None):
             keep_online()
             client.retry_task_reports()
+        if stop is not None and stop.is_set():
+            return
         if getattr(client, "pending_task_reports", None):
             send_heartbeat(client, snapshot)
             tasks = []
         else:
-            tasks = poll_tasks(client, snapshot)
+            tasks = client.poll_tasks(capabilities=snapshot.capabilities, platform=snapshot.platform)
         if tasks:
             keep_online()
-            logger.info("拉取到 %d 个待执行任务 tasks=%s", len(tasks), [summarize_task(task) for task in tasks])
-            for task in tasks:
-                execute_and_report_task(client, config, task)
+            logger.info("拉取到 %d 个待执行任务", len(tasks))
+            if run_claimed_tasks(client, config, tasks):
+                return
         else:
             log_idle_cycle(log_state)
+        if stop is not None and stop.is_set():
+            return
         if hasattr(client, "poll_link_monitors") and hasattr(client, "report_link_monitor_results"):
             monitors = client.poll_link_monitors(snapshot.capabilities, snapshot.platform)
             if monitors:
@@ -557,7 +574,7 @@ def run_once(
         if heartbeat is not None:
             stop_event, thread = heartbeat
             stop_event.set()
-            thread.join(timeout=1)
+            thread.join(timeout=min(10.0, config.heartbeat_timeout + 0.5))
 
 
 def main() -> None:
@@ -582,60 +599,81 @@ def main() -> None:
         config.dry_run,
         config.log_level,
     )
+    with shutdown_event() as stop:
+        run_agent(config, stop)
+
+
+def log_loop_failure(exc: Exception, retry_delay: float) -> None:
+    """区分配置、传输与本机错误；只记录有界脱敏诊断。"""
+
+    if isinstance(exc, AgentConnectionError):
+        logger.error(
+            "%s；请检查 LINK42_SERVER_URL、DNS 和网络连接，Agent 将在 %s 秒后重试",
+            scrub_text_for_log(exc), retry_delay,
+        )
+    elif isinstance(exc, AgentHttpError):
+        if exc.status_code == 401:
+            logger.error(
+                "agent authentication failed: invalid node id or token; "
+                "rotate/copy a fresh deployment command from the controller"
+            )
+        elif exc.status_code == 403:
+            logger.error(
+                "主控或前置 CDN/WAF 拒绝了 Agent 请求（HTTP 403）；"
+                "请检查是否对 /api/agent/* 启用了浏览器质询或访问限制 path=%s response=%s",
+                exc.path, scrub_text_for_log(exc.body, limit=200),
+            )
+        else:
+            logger.warning(
+                "Agent API 请求失败 status=%s path=%s body=%s", exc.status_code, exc.path, scrub_text_for_log(exc.body),
+            )
+    else:
+        logger.error("Agent 主循环异常，等待下一轮重试 error=%s stack=%s", scrub_text_for_log(exc), task_traceback(exc))
+
+
+def run_agent(config: AgentConfig, stop: threading.Event) -> None:
+    """在进程生命周期复用客户端。停止时不再领取，最后重试未确认的任务结果。"""
+
     log_state = AgentLogState()
-    # Keep one client for the lifetime of the process.  AgentClient retains
-    # task results that the controller has not acknowledged yet; recreating it
-    # on every retry would silently lose those reports after a transient
-    # connection failure and could cause the same local task to be executed
-    # again once it expires on the controller.
     client: AgentClient | None = None
     registered: tuple[str, tuple[str, ...]] | None = None
-    consecutive_failures = 0
-    while True:
-        try:
-            if client is None:
-                client = AgentClient(config)
-            snapshot = cached_agent_snapshot()
-            # 两种轮询都携带完整平台信息，只有注册额外上报主机名。
-            hostname = get_hostname()
-            identity = (hostname, tuple(snapshot.capabilities))
-            if registered != identity or consecutive_failures:
-                client.register(hostname, snapshot.capabilities, snapshot.platform)
-                registered = identity
-            log_snapshot_if_changed(snapshot, log_state)
-            run_once(client, config, snapshot, log_state)
-            consecutive_failures = 0
-        except AgentConnectionError as exc:
-            consecutive_failures += 1
-            logger.error(
-                "%s；请检查 LINK42_SERVER_URL、DNS 和网络连接，Agent 将在 %s 秒后重试",
-                scrub_text_for_log(exc),
-                backoff_seconds(config.poll_interval, consecutive_failures),
+    failures = 0
+    try:
+        while not stop.is_set():
+            try:
+                if client is None:
+                    client = AgentClient(config)
+                snapshot = current_upgrade_snapshot(cached_agent_snapshot())
+                hostname = get_hostname()
+                identity = (hostname, tuple(snapshot.capabilities))
+                if registered != identity or failures:
+                    client.register(hostname, snapshot.capabilities, snapshot.platform)
+                    registered = identity
+                log_snapshot_if_changed(snapshot, log_state)
+                run_once(client, config, snapshot, log_state, stop=stop)
+                failures = 0
+            except Exception as exc:
+                failures += 1
+                log_loop_failure(exc, backoff_seconds(config.poll_interval, failures))
+            if stop.is_set():
+                break
+            sleep_with_jitter(
+                backoff_seconds(config.poll_interval, failures),
+                config.poll_jitter,
+                stop=stop,
+                heartbeat=partial(send_heartbeat, client, snapshot) if not failures and client is not None else None,
             )
-        except AgentHttpError as exc:
-            consecutive_failures += 1
-            if exc.status_code == 401:
-                logger.error(
-                    "agent authentication failed: invalid node id or token; "
-                    "rotate/copy a fresh deployment command from the controller"
-                )
-            elif exc.status_code == 403:
-                logger.error(
-                    "主控或前置 CDN/WAF 拒绝了 Agent 请求（HTTP 403）；"
-                    "请检查是否对 /api/agent/* 启用了浏览器质询或访问限制 path=%s response=%s",
-                    exc.path,
-                    scrub_text_for_log(exc.body, limit=200),
-                )
-            else:
-                logger.warning("Agent API 请求失败 status=%s path=%s body=%s", exc.status_code, exc.path, scrub_text_for_log(exc.body))
-        except Exception as exc:  # noqa: BLE001
-            consecutive_failures += 1
-            # 中心 API 重启或网络短暂中断时，Agent 保持运行并在下一轮重试。
-            logger.error("Agent 主循环异常，等待下一轮重试 error=%s stack=%s", scrub_text_for_log(exc), task_traceback(exc))
-        sleep_with_jitter(
-            backoff_seconds(config.poll_interval, consecutive_failures),
-            config.poll_jitter,
-        )
+    finally:
+        if client is not None:
+            try:
+                if stop.is_set() and getattr(client, "pending_task_reports", None):
+                    client.retry_task_reports()
+                    if client.pending_task_reports:
+                        logger.error("Agent 退出时仍有未确认结果 task_ids=%s", list(client.pending_task_reports))
+            finally:
+                close = getattr(client, "close", None)
+                if close:
+                    close()
 
 
 if __name__ == "__main__":

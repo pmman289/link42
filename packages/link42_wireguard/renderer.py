@@ -62,10 +62,13 @@ def _append(lines: list[str], key: str, value: Optional[object]) -> None:
     """追加单值字段，空值不输出。"""
     if value is None or value == "":
         return
-    lines.append(f"{key} = {value}")
+    text = str(value)
+    if "\x00" in text or text.splitlines() != [text]:
+        raise ValueError(f"{key} must be a single line")
+    lines.append(f"{key} = {text}")
 
 
-def _append_csv(lines: list[str], key: str, values: Optional[object]) -> None:
+def _append_csv(lines: list[str], key: str, values: Optional[Iterable[object]]) -> None:
     """追加逗号分隔字段，兼容字符串和列表输入。"""
     if not values:
         return
@@ -74,10 +77,10 @@ def _append_csv(lines: list[str], key: str, values: Optional[object]) -> None:
         return
     values_list = [str(value) for value in values if value]
     if values_list:
-        lines.append(f"{key} = {', '.join(values_list)}")
+        _append(lines, key, ", ".join(values_list))
 
 
-def _append_many(lines: list[str], key: str, values: Optional[object]) -> None:
+def _append_many(lines: list[str], key: str, values: Optional[Iterable[object]]) -> None:
     """追加可重复出现的 wg-quick 字段，例如 PostUp。"""
     if not values:
         return
@@ -91,6 +94,8 @@ def _append_raw(lines: list[str], value: Optional[object]) -> None:
     """追加用户自定义 wg-quick 行，保持原始顺序。"""
     if not value:
         return
+    if "\x00" in str(value):
+        raise ValueError("custom configuration contains NUL")
     for raw_line in str(value).splitlines():
         line = raw_line.rstrip()
         if line:

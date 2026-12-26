@@ -1,9 +1,10 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import math
 import os
 from pathlib import Path
+import re
 from urllib.parse import urlsplit
 
 
@@ -14,10 +15,10 @@ _LOG_LEVELS = {"CRITICAL", "ERROR", "WARNING", "INFO", "DEBUG", "NOTSET"}
 MIN_POLL_INTERVAL_SECONDS = 5
 
 
-def _required_server_url(value: str) -> str:
-    """在进程启动前拒绝无法交给 AgentClient 的主控地址。"""
+def controller_origin(value: str) -> str:
+    """配置、HTTP 客户端与升级来源使用同一主控地址规则。"""
 
-    cleaned = value.strip().rstrip("/")
+    cleaned = value.strip()
     try:
         parsed = urlsplit(cleaned)
         port = parsed.port
@@ -29,14 +30,15 @@ def _required_server_url(value: str) -> str:
         or parsed.username is not None
         or parsed.password is not None
         or parsed.path not in {"", "/"}
-        or parsed.query
-        or parsed.fragment
+        or parsed.netloc.endswith(":")
+        or any(char in cleaned for char in ("?", "#", "\\"))
+        or ("[" in parsed.netloc and not re.fullmatch(r"\[[^]]+\](?::[0-9]+)?", parsed.netloc))
         or any(ord(char) < 0x21 or ord(char) == 0x7F for char in cleaned)
     ):
         raise ValueError("LINK42_SERVER_URL must be a valid http(s) URL without path or credentials")
     if port is not None and not 1 <= port <= 65535:
         raise ValueError("LINK42_SERVER_URL port must be between 1 and 65535")
-    return cleaned
+    return cleaned.rstrip("/")
 
 
 def _required_node_id(value: str) -> int:
@@ -46,7 +48,7 @@ def _required_node_id(value: str) -> int:
         node_id = int(value.strip())
     except (TypeError, ValueError) as exc:
         raise ValueError("LINK42_NODE_ID must be a positive integer") from exc
-    if node_id <= 0:
+    if not value.strip().isascii() or not value.strip().isdecimal() or not 0 < node_id < 2**63:
         raise ValueError("LINK42_NODE_ID must be a positive integer")
     return node_id
 
@@ -55,7 +57,9 @@ def _required_token(value: str) -> str:
     """Token 不得为空或包含会破坏 HTTP/日志边界的控制字符。"""
 
     cleaned = value.strip()
-    if not cleaned or any(ord(char) < 0x21 or ord(char) == 0x7F for char in cleaned):
+    if not cleaned or len(cleaned.encode("utf-8")) > 1024 or any(
+        ord(char) < 0x21 or ord(char) == 0x7F for char in cleaned
+    ):
         raise ValueError("LINK42_AGENT_TOKEN must be a non-empty token without control characters")
     return cleaned
 
@@ -81,7 +85,7 @@ class AgentConfig:
 
     server_url: str
     node_id: int
-    token: str
+    token: str = field(repr=False)
     poll_interval: int = 5
     wireguard_dir: str = "/etc/wireguard"
     gre_dir: str = "/etc/link42/gre"
@@ -115,15 +119,18 @@ def load_config_from_env() -> AgentConfig:
         raise ValueError("LINK42_POLL_JITTER must be a number between 0 and 1") from exc
     if not math.isfinite(poll_jitter) or not 0 <= poll_jitter <= 1:
         raise ValueError("LINK42_POLL_JITTER must be a number between 0 and 1")
+    dry_run = os.environ.get("LINK42_AGENT_DRY_RUN", "0").strip().lower()
+    if dry_run not in {"0", "1", "true", "false"}:
+        raise ValueError("LINK42_AGENT_DRY_RUN must be 0, 1, true or false")
 
     return AgentConfig(
-        server_url=_required_server_url(os.environ["LINK42_SERVER_URL"]),
+        server_url=controller_origin(os.environ["LINK42_SERVER_URL"]),
         node_id=_required_node_id(os.environ["LINK42_NODE_ID"]),
         token=_required_token(os.environ["LINK42_AGENT_TOKEN"]),
         poll_interval=poll_interval,
         wireguard_dir=_managed_directory(os.environ.get("LINK42_WIREGUARD_DIR", "/etc/wireguard"), "LINK42_WIREGUARD_DIR"),
         gre_dir=_managed_directory(os.environ.get("LINK42_GRE_DIR", "/etc/link42/gre"), "LINK42_GRE_DIR"),
-        dry_run=os.environ.get("LINK42_AGENT_DRY_RUN", "0") == "1",
+        dry_run=dry_run in {"1", "true"},
         log_level=_validated_log_level(os.environ.get("LINK42_LOG_LEVEL", "INFO")),
         http_timeout=http_timeout,
         heartbeat_timeout=heartbeat_timeout,

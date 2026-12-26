@@ -23,8 +23,8 @@ def db(monkeypatch):
         connection.exec_driver_sql("PRAGMA foreign_keys = ON")
     Base.metadata.create_all(engine)
     keys = iter([("key-a", "public-a"), ("key-b", "public-b")])
-    monkeypatch.setattr(main, "generate_wireguard_keypair", lambda: next(keys))
-    monkeypatch.setattr(main, "generate_preshared_key", lambda: "psk")
+    monkeypatch.setattr("link42_api.routes.managed_links.generate_wireguard_keypair", lambda: next(keys))
+    monkeypatch.setattr("link42_api.routes.managed_links.generate_preshared_key", lambda: "psk")
     with Session(engine, autoflush=False) as session:
         for index in (1, 2):
             session.add(models.Node(
@@ -251,7 +251,7 @@ def test_new_middleware_instance_is_independent_of_reused_ids(db, monkeypatch):
         item.runtime_status = "stopped"
     db.commit()
     main.delete_managed_link(left, db)
-    monkeypatch.setattr(main, "generate_wireguard_keypair", lambda: ("fresh", "fresh-public"))
+    monkeypatch.setattr("link42_api.routes.managed_links.generate_wireguard_keypair", lambda: ("fresh", "fresh-public"))
     assert create(db, "udp2raw") == (left, right)
     current = queue(db)["middleware.udp2raw.apply"].payload["instance"]
     assert current != original

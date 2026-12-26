@@ -5,6 +5,7 @@ import shutil
 import unicodedata
 from typing import Any
 
+from link42_common.diagnostics import redact_diagnostics
 from link42_common.time import utc_now
 
 from .system import run_command
@@ -16,13 +17,15 @@ PING_TIME_RE = re.compile(r"time[=<]([0-9.]+)\s*ms")
 def sanitize_error(value: object, max_bytes: int = 500) -> str:
     """Convert command output into one-line text accepted by the controller."""
 
-    text = str(value or "")
+    if max_bytes <= 0:
+        return ""
+    text = redact_diagnostics(value or "", max_bytes + 1)
     text = " ".join(text.split())
     text = "".join(char for char in text if ord(char) >= 0x20 and ord(char) != 0x7F and not unicodedata.category(char).startswith("C"))
     encoded = text.encode("utf-8", errors="replace")
     if len(encoded) <= max_bytes:
         return text
-    marker = " ...[truncated]"
+    marker = " ...[truncated]"[:max_bytes]
     head = encoded[: max_bytes - len(marker.encode("utf-8"))].decode("utf-8", errors="ignore")
     return head + marker
 

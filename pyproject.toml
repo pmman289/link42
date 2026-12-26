@@ -32,6 +32,7 @@ pythonpath = [
 ]
 testpaths = ["tests"]
 markers = [
+  "python_helper: trusted inline Python unit test in a timeout-limited child interpreter",
   "runs_artifact: runs an installer, application binary, or script under test and needs an appropriate isolated environment",
 ]
 
@@ -40,3 +41,17 @@ version = {attr = "link42_common.version.CONTROLLER_VERSION"}
 
 [tool.setuptools.packages.find]
 where = ["apps/api", "apps/agent", "packages"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 110
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F"]
+
+[tool.mypy]
+python_version = "3.11"
+check_untyped_defs = true
+warn_unused_ignores = true
+warn_redundant_casts = true
+files = ["apps/api/link42_api", "apps/agent/link42_agent", "packages"]
