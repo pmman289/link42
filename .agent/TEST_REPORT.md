@@ -42,3 +42,4 @@
 - 浏览器套件在交付期间先后运行，各轮检出和构建时点不同。Chromium 69 通过，248.50 秒。Firefox 68 通过，1 项清理焦点失败，298.47 秒。修复后在安装版 Firefox 定向重跑该项通过。WebKit 69 通过，281.64 秒。使用本地 HTTP 和临时库，节点由替身响应。
 - 最终前端 Node 24，Vitest 25 文件 193 通过，tsc、Vite 生产构建通过。Ruff、mypy 138 文件、actionlint、Compose config、git diff --check 通过。性能与负载记录见 docs/performance.md、docs/stability.md。
 - 未获得隔离执行技能和 SYSTEM broker。没有验证完整镜像运行、实机 Agent、安装程序、跨机链路、真实网络写入与升级重启。早期意外外部命令调用见 REVIEW.md。
+- 安装版 Python 3.11 使用独立 wheel 且清空 pytest 源码搜索路径，Firefox 补测 12 项全部通过，80.45 秒。覆盖焦点恢复、令牌编辑版本、连续台账写入、插件、节点地址及空目录初始化和重启。最终 Web 目录与隔离生产构建逐文件一致。
