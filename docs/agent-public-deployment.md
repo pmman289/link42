@@ -9,16 +9,19 @@
 3. 将 `/sh/`、`/res/` 和 `/api/` 直接反代到同一主控。禁止返回登录页、浏览器质询或 SPA 兜底。安装器下载程序和摘要时拒绝重定向。避免单独缓存 latest 文件或摘要。
 4. 正式部署使用节点信任的 HTTPS 证书，私有 CA 需预先导入。HTTP 保留给既有环境，无法保护令牌或安装脚本的传输。资源和摘要由同一主控提供，SHA-256 仅用于核对文件完整性。
 
-源码部署在仓库根目录保留 `deploy/sh/link42-agent.sh`、`udp2raw_sh/udp2raw.sh` 和 `udp2raw_sh/udp2raw_bin/`。准备好编译依赖、Python 环境和主控配置后执行以下命令。
+源码部署在仓库根目录保留 `deploy/sh/link42-agent.sh`、`udp2raw_sh/udp2raw.sh` 和 `udp2raw_sh/udp2raw_bin/`。准备好编译依赖、Python 环境和主控配置。若由主控同时提供面板，先在 `apps/web` 执行 `npm ci && npm run build`，再回到仓库根目录执行以下命令。
 
 ```bash
 scripts/agent/prepare-release-assets.sh
 export LINK42_AGENT_RELEASE_DIR="$PWD/dist/controller-agent-releases"
 export LINK42_INSTALL_ASSET_DIR="$PWD"
+export LINK42_WEB_DIST_DIR="$PWD/apps/web/dist"
 uvicorn link42_api.main:app --host 127.0.0.1 --port 8000 --no-access-log
 ```
 
-该命令只监听回环地址，节点通过同源反向代理访问。主控运行目录、配置及代理设置见[运维手册](operations-notes.md)。
+若静态面板由独立服务器提供，省略 `LINK42_WEB_DIST_DIR`。该命令只监听回环地址，节点通过同源反向代理访问。主控运行目录、配置及代理设置见[运维手册](operations-notes.md)。
+
+使用自定义服务名时，安装目录、环境文件与程序必须属于该实例。升级器核实服务进程及目标路径，失败会保留恢复依据。同机实例仍共享网络接口、路由和服务，实际限制和锁文件见[节点运行说明](agent-runtime.md)。
 
 ## 准备节点
 

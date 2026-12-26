@@ -15,7 +15,7 @@
 | R09 | 拓扑保存与恢复、并行链路、全屏、键盘、故障优先、按状态和协议过滤 | topology*.test、networkOverview.test、browser_workflows |
 | R10 | 双向监测与单端监测、目标、采样、延迟/丢包/抖动、保留时长、历史窗口 | test_monitoring、monitorSeries.test、browser_workflows |
 | R11 | 插件发现、BIRD 文件草稿/校验/应用/状态、端口用途和范围管理 | test_bird_changes、test_port_inventory、birdDrafts.test、portInventoryState.test |
-| R12 | Looking Glass 独立授权、有效期与节点范围、查询幂等、限流、异步结果、撤销 | test_point_to_point_rules、test_audit_regressions |
+| R12 | Looking Glass 独立授权、有效期、节点读取和网络查询权限均覆盖所有现有及新增节点、查询幂等、限流、异步结果、撤销 | test_point_to_point_rules、test_audit_regressions |
 | R13 | Agent 注册心跳、分批领取、回报、能力安全边界、超时、重试、离线重连与升级 | test_agent_transport、test_agent_reporting、test_task_lifecycle、test_upgrade_rollback |
 | R14 | Linux 与 OpenWrt 配置、服务、备份与回滚，保留既有部署入口 | test_agent_system、test_openwrt_network、test_agent_file_safety、隔离用例 |
 | R15 | 旧库备份、主密钥校验、增量迁移、约束与回滚说明 | test_storage_migration、test_audit_regressions、test_schema_revisions |

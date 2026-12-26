@@ -10,11 +10,19 @@ Agent 在注册、心跳和轮询中携带 `agent_version`、`protocol_version`�
 
 主控从 `packages/link42_common/connection_types.py` 的 `TASK_REQUIREMENTS` 读取每类任务要求的最低版本及能力。Agent 的实际能力由节点后端和可用工具决定。新增能力需要同步更新共享要求、节点处理器、主控任务创建及领取校验、协议测试。
 
+旧清单可省略协议版本。显式声明的协议版本必须为整数 1，否则升级计划、任务领取、安装下载和摘要接口都会拒绝该发布。
+
 ## 选择升级方式
+
+主控 0.6.34 随附 Agent 0.6.28。**所有低于 0.7.0 的 systemd Agent 都需手动覆盖安装**，包括默认实例。旧升级器无法核实程序和服务归属。保留节点原配置、服务名与安装路径，自定义实例须按原参数执行。强制请求和已排队任务也须遵守这一限制。
+
+旧版 OpenWrt 节点（Agent 0.6.34 及以前）升级至 0.7.0 或以上时请用安装器覆盖升级。旧版升级目录依赖 `/var`，在常见的符号链接布局下会受路径保护限制，面板会提示手动升级。
+
+由面板登记的节点使用保存的专用主控地址，旧记录或清空后的节点使用系统设置。必须与节点本地配置的协议、主机及端口一致，修改面板记录不会自动切换设备上的连接地址。自定义服务的工作目录按服务名隔离。安装与升级共用路径锁，旧进程和回退后的进程都需要核对，锁及备份处理参见[节点运行说明](agent-runtime.md)。
 
 | 环境 | 当前支持的方式 |
 | --- | --- |
-| 具备 `agent.self_upgrade` 和 `systemd-run` 的 glibc Linux 节点 | 使用与平台匹配的二进制。0.7.0 从本机读取 `LINK42_AGENT_BIN`，默认 `/usr/local/bin/link42-agent`。目标必须是非符号链接的普通文件，打包模式还会核对当前运行的程序。旧版本使用自定义目录时先通过安装器升级。 |
+| 具备 `agent.self_upgrade` 和 `systemd-run` 的 glibc Linux 节点 | 使用与平台匹配的二进制。0.7.0 从本机读取 `LINK42_AGENT_BIN`，默认 `/usr/local/bin/link42-agent`。目标必须是非符号链接的普通文件，打包模式还会核对当前运行的程序。低于 0.7.0 的节点先通过安装器升级。 |
 | 具备 `agent.self_upgrade` 的 OpenWrt UCI/procd 节点 | 使用 `openwrt-source` 源码包，替换安装目录内的 `src`。 |
 | 其他 musl Linux 节点，包括 Alpine x86_64 和 arm64 | 安装器可以使用 `openwrt-source` 源码包执行[手动覆盖安装](agent-public-deployment.md#覆盖升级与回退)，需要 Python 3.9 及以上环境。 |
 | OpenRC、缺少 `systemd-run` 的 systemd 节点、未上报自升级能力的老版本 | 使用安装器执行人工覆盖升级。先核对已有节点配置、目标平台和资产。直接调用 wg-quick 的环境需先配置受支持的服务后端。 |

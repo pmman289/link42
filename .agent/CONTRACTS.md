@@ -11,4 +11,9 @@
 - 插件目录与节点状态用全部动作的最高版本门槛，BIRD 0.5.9、端口台账 0.5.10。扫描响应的 partial 指数据来源未完整读取，truncated 指记录或字节预算不足。缺字段按旧版本处理。
 - WireGuard 主机与端口分栏，IPv6 可带方括号和有效的本地接口作用域。mimic 绑定网卡须非空，link_type 仅接受 eth、none。新设 udp2raw 共享密码单行，最多 999 个 UTF-8 字节，留空继续使用旧值或自动生成。
 - Agent 可宣告 gre.start_with_config。主控为该节点只派发带完整快照的 gre.start_interface。成功回报 config_applied 后更新基线，失败保留上次成功值。未宣告能力的 0.6 节点继续按 apply、start 两步执行，旧版本的两步操作无法提供相同的回退保证。OpenWrt 大批 UCI 任务新增 command_count 和 commands_truncated，仅影响成功命令明细。
-- 节点可宣告 wireguard.rename_with_rollback。主控确认该能力后，手动计划和双端连接的改名在一个 apply_config 内执行，携带 rename_with_rollback。仅在收到匹配旧名的 rename_cleanup.confirmed 后才解除预留。旧节点保留既有三步操作，先停止、再删除、最后部署。升级前请保存原配置。
+- 节点可宣告 wireguard.rename_with_rollback。主控确认该能力后，手动计划和双端连接的改名在一个 apply_config 内执行，携带 rename_with_rollback。仅在收到匹配旧名的 rename_cleanup.confirmed 后才解除预留。0.6.34 主控随附的 0.6.28 Agent 先停止，再通过 previous_interface_name 部署，并核对 rename_cleanup.delete_config.changed。更旧且缺少相应能力的节点保留停止、删除、部署三步。升级前请保存原配置。
+- 管理员 GET /api/connection-cleanups 查看尚未完成的各端清理。POST /api/connection-cleanups/{id}/retry 或 /dismiss 必须带当前 revision 和 interface_name。仅处理失败或取消的任务。新建的 Agent 回执成功或管理员放弃后解除设备名称占用。
+- 支持 WireGuard 文件校验的节点收到 expected_config_sha256 时，按原文摘要或 absent 校验，成功须回报 file_guard_verified。UCI 不使用 wg-quick 文件校验。停止过程和无权操作本地文件的草稿不能借同名设备获得控制权。
+- Web 把 X-Link42-If-Revision 绑定打开时的节点、配置、双端连接、监测、插件、集成令牌或台账条目，主控在写事务中复核，过期返回 412。版本由响应 revision 或 X-Link42-Revision 提供。旧调用方可省略。令牌使用记录不改变授权版本。
+- effective_controller_url 表示当前有效主控地址。LinkMonitorSummary.enabled 与 last_success 区分暂停、缺样本、探测失败和成功但无时延。BIRD 等变更任务在领取时失去必需能力会明确失败。
+- 文件保护适用于部署、启停和删除。OpenWrt 按 uci_ownership 区分 absent、managed、imported，核对 uci_guard_verified 和 deployed_on_uci。切换后端前须核实原配置。

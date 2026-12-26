@@ -4,7 +4,7 @@
   "runs": [
     {
       "round": 1,
-      "commit": "531d8c3",
+      "commit": "8cafc05",
       "controller": "0.7.0",
       "python": "3.12.16",
       "sqlite": "3.55.0",
@@ -22,77 +22,77 @@
       "results": {
         "directory": {
           "n": 40,
-          "median_ms": 4.788,
-          "p95_ms": 5.216,
-          "cpu_median_ms": 5.094,
+          "median_ms": 5.362,
+          "p95_ms": 8.67,
+          "cpu_median_ms": 5.538,
           "sql": 3
         },
         "connections": {
           "n": 40,
-          "median_ms": 10.409,
-          "p95_ms": 11.744,
-          "cpu_median_ms": 10.688,
+          "median_ms": 11.456,
+          "p95_ms": 12.639,
+          "cpu_median_ms": 11.543,
           "sql": 13
         },
         "topology": {
           "n": 40,
-          "median_ms": 8.83,
-          "p95_ms": 9.188,
-          "cpu_median_ms": 9.102,
+          "median_ms": 9.896,
+          "p95_ms": 11.904,
+          "cpu_median_ms": 10.013,
           "sql": 8
         },
         "history": {
           "n": 40,
-          "median_ms": 5.339,
-          "p95_ms": 5.749,
-          "cpu_median_ms": 5.582,
-          "sql": 3
+          "median_ms": 6.462,
+          "p95_ms": 8.403,
+          "cpu_median_ms": 6.529,
+          "sql": 2
         },
         "task": {
           "n": 40,
-          "median_ms": 4.16,
-          "p95_ms": 4.347,
-          "cpu_median_ms": 4.464,
+          "median_ms": 4.296,
+          "p95_ms": 4.83,
+          "cpu_median_ms": 4.519,
           "sql": 2
         },
         "task_page": {
           "n": 40,
-          "median_ms": 4.597,
-          "p95_ms": 4.994,
-          "cpu_median_ms": 4.858,
+          "median_ms": 4.819,
+          "p95_ms": 5.64,
+          "cpu_median_ms": 4.952,
           "sql": 2
         },
         "task_cycle": {
           "n": 40,
-          "median_ms": 19.087,
-          "p95_ms": 20.113,
-          "cpu_median_ms": 20.309,
+          "median_ms": 22.835,
+          "p95_ms": 37.421,
+          "cpu_median_ms": 23.111,
           "sql": 19
         },
         "idle_poll": {
           "n": 40,
-          "median_ms": 4.48,
-          "p95_ms": 5.02,
-          "cpu_median_ms": 4.776,
+          "median_ms": 4.689,
+          "p95_ms": 7.309,
+          "cpu_median_ms": 4.851,
           "sql": 2
         },
         "mixed": {
           "n": 160,
-          "median_ms": 20.321,
-          "p95_ms": 25.655,
-          "requests_per_second": 169.2
+          "median_ms": 21.176,
+          "p95_ms": 25.4,
+          "requests_per_second": 167.3
         },
         "restart": {
           "n": 40,
-          "median_ms": 3.524,
-          "p95_ms": 3.951,
-          "cpu_median_ms": 3.525
+          "median_ms": 5.068,
+          "p95_ms": 6.472,
+          "cpu_median_ms": 5.07
         }
       }
     },
     {
       "round": 1,
-      "commit": "531d8c3",
+      "commit": "8cafc05",
       "controller": "0.7.0",
       "python": "3.12.16",
       "sqlite": "3.55.0",
@@ -110,414 +110,76 @@
       "results": {
         "directory": {
           "n": 40,
-          "median_ms": 5.57,
-          "p95_ms": 5.821,
-          "cpu_median_ms": 5.845,
+          "median_ms": 6.937,
+          "p95_ms": 10.502,
+          "cpu_median_ms": 6.867,
           "sql": 3
         },
         "connections": {
           "n": 40,
-          "median_ms": 27.077,
-          "p95_ms": 28.439,
-          "cpu_median_ms": 27.343,
+          "median_ms": 31.053,
+          "p95_ms": 38.896,
+          "cpu_median_ms": 31.002,
           "sql": 13
         },
         "topology": {
           "n": 40,
-          "median_ms": 25.33,
-          "p95_ms": 26.844,
-          "cpu_median_ms": 25.677,
+          "median_ms": 30.603,
+          "p95_ms": 50.819,
+          "cpu_median_ms": 30.056,
           "sql": 8
         },
         "history": {
           "n": 40,
-          "median_ms": 5.747,
-          "p95_ms": 7.186,
-          "cpu_median_ms": 6.015,
-          "sql": 3
+          "median_ms": 7.551,
+          "p95_ms": 12.148,
+          "cpu_median_ms": 7.334,
+          "sql": 2
         },
         "task": {
           "n": 40,
-          "median_ms": 4.268,
-          "p95_ms": 4.779,
-          "cpu_median_ms": 4.568,
+          "median_ms": 4.856,
+          "p95_ms": 6.712,
+          "cpu_median_ms": 5.104,
           "sql": 2
         },
         "task_page": {
           "n": 40,
-          "median_ms": 4.63,
-          "p95_ms": 4.946,
-          "cpu_median_ms": 4.953,
+          "median_ms": 5.384,
+          "p95_ms": 6.373,
+          "cpu_median_ms": 5.333,
           "sql": 2
         },
         "task_cycle": {
           "n": 40,
-          "median_ms": 20.401,
-          "p95_ms": 25.512,
-          "cpu_median_ms": 21.509,
+          "median_ms": 29.222,
+          "p95_ms": 48.726,
+          "cpu_median_ms": 28.361,
           "sql": 19
         },
         "idle_poll": {
           "n": 40,
-          "median_ms": 4.267,
-          "p95_ms": 4.675,
-          "cpu_median_ms": 4.539,
+          "median_ms": 4.494,
+          "p95_ms": 5.335,
+          "cpu_median_ms": 4.592,
           "sql": 2
         },
         "mixed": {
           "n": 160,
-          "median_ms": 19.846,
-          "p95_ms": 25.253,
-          "requests_per_second": 160.1
+          "median_ms": 19.6,
+          "p95_ms": 32.317,
+          "requests_per_second": 156.4
         },
         "restart": {
           "n": 40,
-          "median_ms": 3.505,
-          "p95_ms": 3.645,
-          "cpu_median_ms": 3.506
+          "median_ms": 5.425,
+          "p95_ms": 8.145,
+          "cpu_median_ms": 5.428
         }
       }
     },
     {
       "round": 1,
-      "commit": "240c450",
-      "controller": "0.6.34",
-      "python": "3.12.16",
-      "sqlite": "3.55.0",
-      "packages": {
-        "fastapi": "0.168.5",
-        "starlette": "1.11.2",
-        "sqlalchemy": "2.1.10",
-        "pydantic": "2.14.4",
-        "httpx": "0.29.0",
-        "httpx2": "2.18.2"
-      },
-      "nodes": 8,
-      "samples_per_direction": 120,
-      "initial_tasks": 1000,
-      "results": {
-        "directory": {
-          "n": 40,
-          "median_ms": 4.57,
-          "p95_ms": 4.954,
-          "cpu_median_ms": 4.845,
-          "sql": 3
-        },
-        "connections": {
-          "n": 40,
-          "median_ms": 13.823,
-          "p95_ms": 15.17,
-          "cpu_median_ms": 14.105,
-          "sql": 13
-        },
-        "topology": {
-          "n": 40,
-          "median_ms": 12.767,
-          "p95_ms": 14.071,
-          "cpu_median_ms": 13.041,
-          "sql": 8
-        },
-        "history": {
-          "n": 40,
-          "median_ms": 5.143,
-          "p95_ms": 5.481,
-          "cpu_median_ms": 5.399,
-          "sql": 3
-        },
-        "task": {
-          "n": 40,
-          "median_ms": 4.041,
-          "p95_ms": 4.275,
-          "cpu_median_ms": 4.34,
-          "sql": 2
-        },
-        "task_cycle": {
-          "n": 40,
-          "median_ms": 18.841,
-          "p95_ms": 20.592,
-          "cpu_median_ms": 19.985,
-          "sql": 19
-        },
-        "idle_poll": {
-          "n": 40,
-          "median_ms": 4.824,
-          "p95_ms": 5.312,
-          "cpu_median_ms": 5.103,
-          "sql": 5
-        },
-        "mixed": {
-          "n": 160,
-          "median_ms": 24.213,
-          "p95_ms": 26.91,
-          "requests_per_second": 150.5
-        },
-        "restart": {
-          "n": 40,
-          "median_ms": 5.048,
-          "p95_ms": 6.318,
-          "cpu_median_ms": 5.05
-        }
-      }
-    },
-    {
-      "round": 1,
-      "commit": "240c450",
-      "controller": "0.6.34",
-      "python": "3.12.16",
-      "sqlite": "3.55.0",
-      "packages": {
-        "fastapi": "0.168.5",
-        "starlette": "1.11.2",
-        "sqlalchemy": "2.1.10",
-        "pydantic": "2.14.4",
-        "httpx": "0.29.0",
-        "httpx2": "2.18.2"
-      },
-      "nodes": 48,
-      "samples_per_direction": 120,
-      "initial_tasks": 1000,
-      "results": {
-        "directory": {
-          "n": 40,
-          "median_ms": 5.72,
-          "p95_ms": 6.316,
-          "cpu_median_ms": 6.014,
-          "sql": 3
-        },
-        "connections": {
-          "n": 40,
-          "median_ms": 49.625,
-          "p95_ms": 89.03,
-          "cpu_median_ms": 49.894,
-          "sql": 13
-        },
-        "topology": {
-          "n": 40,
-          "median_ms": 48.06,
-          "p95_ms": 99.611,
-          "cpu_median_ms": 48.397,
-          "sql": 8
-        },
-        "history": {
-          "n": 40,
-          "median_ms": 5.061,
-          "p95_ms": 5.525,
-          "cpu_median_ms": 5.374,
-          "sql": 3
-        },
-        "task": {
-          "n": 40,
-          "median_ms": 4.135,
-          "p95_ms": 4.625,
-          "cpu_median_ms": 4.375,
-          "sql": 2
-        },
-        "task_cycle": {
-          "n": 40,
-          "median_ms": 19.153,
-          "p95_ms": 21.088,
-          "cpu_median_ms": 20.328,
-          "sql": 19
-        },
-        "idle_poll": {
-          "n": 40,
-          "median_ms": 4.814,
-          "p95_ms": 5.555,
-          "cpu_median_ms": 5.112,
-          "sql": 5
-        },
-        "mixed": {
-          "n": 160,
-          "median_ms": 23.113,
-          "p95_ms": 28.497,
-          "requests_per_second": 139.9
-        },
-        "restart": {
-          "n": 40,
-          "median_ms": 5.454,
-          "p95_ms": 7.587,
-          "cpu_median_ms": 5.456
-        }
-      }
-    },
-    {
-      "round": 2,
-      "commit": "531d8c3",
-      "controller": "0.7.0",
-      "python": "3.12.16",
-      "sqlite": "3.55.0",
-      "packages": {
-        "fastapi": "0.168.5",
-        "starlette": "1.11.2",
-        "sqlalchemy": "2.1.10",
-        "pydantic": "2.14.4",
-        "httpx": "0.29.0",
-        "httpx2": "2.18.2"
-      },
-      "nodes": 8,
-      "samples_per_direction": 120,
-      "initial_tasks": 1000,
-      "results": {
-        "directory": {
-          "n": 40,
-          "median_ms": 4.74,
-          "p95_ms": 5.12,
-          "cpu_median_ms": 5.034,
-          "sql": 3
-        },
-        "connections": {
-          "n": 40,
-          "median_ms": 10.786,
-          "p95_ms": 12.59,
-          "cpu_median_ms": 10.955,
-          "sql": 13
-        },
-        "topology": {
-          "n": 40,
-          "median_ms": 8.775,
-          "p95_ms": 9.299,
-          "cpu_median_ms": 9.059,
-          "sql": 8
-        },
-        "history": {
-          "n": 40,
-          "median_ms": 5.354,
-          "p95_ms": 5.786,
-          "cpu_median_ms": 5.65,
-          "sql": 3
-        },
-        "task": {
-          "n": 40,
-          "median_ms": 4.166,
-          "p95_ms": 4.51,
-          "cpu_median_ms": 4.484,
-          "sql": 2
-        },
-        "task_page": {
-          "n": 40,
-          "median_ms": 4.647,
-          "p95_ms": 5.096,
-          "cpu_median_ms": 4.895,
-          "sql": 2
-        },
-        "task_cycle": {
-          "n": 40,
-          "median_ms": 19.412,
-          "p95_ms": 20.205,
-          "cpu_median_ms": 20.632,
-          "sql": 19
-        },
-        "idle_poll": {
-          "n": 40,
-          "median_ms": 4.266,
-          "p95_ms": 4.771,
-          "cpu_median_ms": 4.567,
-          "sql": 2
-        },
-        "mixed": {
-          "n": 160,
-          "median_ms": 20.018,
-          "p95_ms": 22.937,
-          "requests_per_second": 176.8
-        },
-        "restart": {
-          "n": 40,
-          "median_ms": 3.49,
-          "p95_ms": 3.738,
-          "cpu_median_ms": 3.478
-        }
-      }
-    },
-    {
-      "round": 2,
-      "commit": "531d8c3",
-      "controller": "0.7.0",
-      "python": "3.12.16",
-      "sqlite": "3.55.0",
-      "packages": {
-        "fastapi": "0.168.5",
-        "starlette": "1.11.2",
-        "sqlalchemy": "2.1.10",
-        "pydantic": "2.14.4",
-        "httpx": "0.29.0",
-        "httpx2": "2.18.2"
-      },
-      "nodes": 48,
-      "samples_per_direction": 120,
-      "initial_tasks": 1000,
-      "results": {
-        "directory": {
-          "n": 40,
-          "median_ms": 5.678,
-          "p95_ms": 6.03,
-          "cpu_median_ms": 5.928,
-          "sql": 3
-        },
-        "connections": {
-          "n": 40,
-          "median_ms": 28.873,
-          "p95_ms": 32.899,
-          "cpu_median_ms": 29.203,
-          "sql": 13
-        },
-        "topology": {
-          "n": 40,
-          "median_ms": 25.979,
-          "p95_ms": 31.143,
-          "cpu_median_ms": 26.317,
-          "sql": 8
-        },
-        "history": {
-          "n": 40,
-          "median_ms": 5.414,
-          "p95_ms": 6.052,
-          "cpu_median_ms": 5.715,
-          "sql": 3
-        },
-        "task": {
-          "n": 40,
-          "median_ms": 4.235,
-          "p95_ms": 4.526,
-          "cpu_median_ms": 4.56,
-          "sql": 2
-        },
-        "task_page": {
-          "n": 40,
-          "median_ms": 4.608,
-          "p95_ms": 5.023,
-          "cpu_median_ms": 4.917,
-          "sql": 2
-        },
-        "task_cycle": {
-          "n": 40,
-          "median_ms": 20.043,
-          "p95_ms": 21.468,
-          "cpu_median_ms": 21.125,
-          "sql": 19
-        },
-        "idle_poll": {
-          "n": 40,
-          "median_ms": 4.649,
-          "p95_ms": 5.358,
-          "cpu_median_ms": 5.005,
-          "sql": 2
-        },
-        "mixed": {
-          "n": 160,
-          "median_ms": 19.796,
-          "p95_ms": 25.537,
-          "requests_per_second": 167.9
-        },
-        "restart": {
-          "n": 40,
-          "median_ms": 3.599,
-          "p95_ms": 4.879,
-          "cpu_median_ms": 3.593
-        }
-      }
-    },
-    {
-      "round": 2,
       "commit": "240c450",
       "controller": "0.6.34",
       "python": "3.12.16",
@@ -537,63 +199,401 @@
         "directory": {
           "n": 40,
           "median_ms": 4.847,
-          "p95_ms": 5.396,
-          "cpu_median_ms": 5.014,
+          "p95_ms": 7.963,
+          "cpu_median_ms": 4.021,
           "sql": 3
         },
         "connections": {
           "n": 40,
-          "median_ms": 14.458,
-          "p95_ms": 15.315,
-          "cpu_median_ms": 14.719,
+          "median_ms": 16.79,
+          "p95_ms": 25.908,
+          "cpu_median_ms": 16.081,
           "sql": 13
         },
         "topology": {
           "n": 40,
-          "median_ms": 13.826,
-          "p95_ms": 14.59,
-          "cpu_median_ms": 14.086,
+          "median_ms": 17.448,
+          "p95_ms": 23.509,
+          "cpu_median_ms": 16.263,
           "sql": 8
         },
         "history": {
           "n": 40,
-          "median_ms": 5.37,
-          "p95_ms": 5.606,
-          "cpu_median_ms": 5.643,
+          "median_ms": 6.318,
+          "p95_ms": 10.006,
+          "cpu_median_ms": 5.935,
           "sql": 3
         },
         "task": {
           "n": 40,
-          "median_ms": 4.227,
-          "p95_ms": 4.632,
-          "cpu_median_ms": 4.458,
+          "median_ms": 2.465,
+          "p95_ms": 5.898,
+          "cpu_median_ms": 2.377,
           "sql": 2
         },
         "task_cycle": {
           "n": 40,
-          "median_ms": 20.157,
-          "p95_ms": 22.776,
-          "cpu_median_ms": 21.155,
+          "median_ms": 20.817,
+          "p95_ms": 28.643,
+          "cpu_median_ms": 21.039,
           "sql": 19
         },
         "idle_poll": {
           "n": 40,
-          "median_ms": 5.061,
-          "p95_ms": 5.943,
-          "cpu_median_ms": 5.306,
+          "median_ms": 4.828,
+          "p95_ms": 7.159,
+          "cpu_median_ms": 4.781,
           "sql": 5
         },
         "mixed": {
           "n": 160,
-          "median_ms": 21.937,
-          "p95_ms": 25.423,
-          "requests_per_second": 162.3
+          "median_ms": 20.368,
+          "p95_ms": 29.88,
+          "requests_per_second": 167.0
         },
         "restart": {
           "n": 40,
-          "median_ms": 5.149,
-          "p95_ms": 6.991,
-          "cpu_median_ms": 5.151
+          "median_ms": 6.259,
+          "p95_ms": 8.563,
+          "cpu_median_ms": 6.263
+        }
+      }
+    },
+    {
+      "round": 1,
+      "commit": "240c450",
+      "controller": "0.6.34",
+      "python": "3.12.16",
+      "sqlite": "3.55.0",
+      "packages": {
+        "fastapi": "0.168.5",
+        "starlette": "1.11.2",
+        "sqlalchemy": "2.1.10",
+        "pydantic": "2.14.4",
+        "httpx": "0.29.0",
+        "httpx2": "2.18.2"
+      },
+      "nodes": 48,
+      "samples_per_direction": 120,
+      "initial_tasks": 1000,
+      "results": {
+        "directory": {
+          "n": 40,
+          "median_ms": 6.436,
+          "p95_ms": 9.714,
+          "cpu_median_ms": 6.429,
+          "sql": 3
+        },
+        "connections": {
+          "n": 40,
+          "median_ms": 57.731,
+          "p95_ms": 123.89,
+          "cpu_median_ms": 56.771,
+          "sql": 13
+        },
+        "topology": {
+          "n": 40,
+          "median_ms": 51.643,
+          "p95_ms": 120.346,
+          "cpu_median_ms": 50.152,
+          "sql": 8
+        },
+        "history": {
+          "n": 40,
+          "median_ms": 5.323,
+          "p95_ms": 8.868,
+          "cpu_median_ms": 4.973,
+          "sql": 3
+        },
+        "task": {
+          "n": 40,
+          "median_ms": 4.111,
+          "p95_ms": 8.136,
+          "cpu_median_ms": 3.883,
+          "sql": 2
+        },
+        "task_cycle": {
+          "n": 40,
+          "median_ms": 15.932,
+          "p95_ms": 25.107,
+          "cpu_median_ms": 14.479,
+          "sql": 19
+        },
+        "idle_poll": {
+          "n": 40,
+          "median_ms": 5.003,
+          "p95_ms": 8.694,
+          "cpu_median_ms": 5.042,
+          "sql": 5
+        },
+        "mixed": {
+          "n": 160,
+          "median_ms": 20.145,
+          "p95_ms": 37.504,
+          "requests_per_second": 151.2
+        },
+        "restart": {
+          "n": 40,
+          "median_ms": 5.665,
+          "p95_ms": 8.045,
+          "cpu_median_ms": 5.668
+        }
+      }
+    },
+    {
+      "round": 2,
+      "commit": "8cafc05",
+      "controller": "0.7.0",
+      "python": "3.12.16",
+      "sqlite": "3.55.0",
+      "packages": {
+        "fastapi": "0.168.5",
+        "starlette": "1.11.2",
+        "sqlalchemy": "2.1.10",
+        "pydantic": "2.14.4",
+        "httpx": "0.29.0",
+        "httpx2": "2.18.2"
+      },
+      "nodes": 8,
+      "samples_per_direction": 120,
+      "initial_tasks": 1000,
+      "results": {
+        "directory": {
+          "n": 40,
+          "median_ms": 5.455,
+          "p95_ms": 12.779,
+          "cpu_median_ms": 5.449,
+          "sql": 3
+        },
+        "connections": {
+          "n": 40,
+          "median_ms": 11.531,
+          "p95_ms": 16.201,
+          "cpu_median_ms": 11.171,
+          "sql": 13
+        },
+        "topology": {
+          "n": 40,
+          "median_ms": 10.653,
+          "p95_ms": 13.917,
+          "cpu_median_ms": 10.544,
+          "sql": 8
+        },
+        "history": {
+          "n": 40,
+          "median_ms": 7.187,
+          "p95_ms": 12.062,
+          "cpu_median_ms": 7.111,
+          "sql": 2
+        },
+        "task": {
+          "n": 40,
+          "median_ms": 4.217,
+          "p95_ms": 5.253,
+          "cpu_median_ms": 4.328,
+          "sql": 2
+        },
+        "task_page": {
+          "n": 40,
+          "median_ms": 5.319,
+          "p95_ms": 7.47,
+          "cpu_median_ms": 5.407,
+          "sql": 2
+        },
+        "task_cycle": {
+          "n": 40,
+          "median_ms": 23.52,
+          "p95_ms": 44.162,
+          "cpu_median_ms": 21.815,
+          "sql": 19
+        },
+        "idle_poll": {
+          "n": 40,
+          "median_ms": 5.603,
+          "p95_ms": 11.579,
+          "cpu_median_ms": 5.487,
+          "sql": 2
+        },
+        "mixed": {
+          "n": 160,
+          "median_ms": 17.138,
+          "p95_ms": 31.024,
+          "requests_per_second": 188.8
+        },
+        "restart": {
+          "n": 40,
+          "median_ms": 7.579,
+          "p95_ms": 16.687,
+          "cpu_median_ms": 6.444
+        }
+      }
+    },
+    {
+      "round": 2,
+      "commit": "8cafc05",
+      "controller": "0.7.0",
+      "python": "3.12.16",
+      "sqlite": "3.55.0",
+      "packages": {
+        "fastapi": "0.168.5",
+        "starlette": "1.11.2",
+        "sqlalchemy": "2.1.10",
+        "pydantic": "2.14.4",
+        "httpx": "0.29.0",
+        "httpx2": "2.18.2"
+      },
+      "nodes": 48,
+      "samples_per_direction": 120,
+      "initial_tasks": 1000,
+      "results": {
+        "directory": {
+          "n": 40,
+          "median_ms": 6.698,
+          "p95_ms": 40.948,
+          "cpu_median_ms": 6.043,
+          "sql": 3
+        },
+        "connections": {
+          "n": 40,
+          "median_ms": 33.251,
+          "p95_ms": 70.02,
+          "cpu_median_ms": 31.043,
+          "sql": 13
+        },
+        "topology": {
+          "n": 40,
+          "median_ms": 28.458,
+          "p95_ms": 32.267,
+          "cpu_median_ms": 28.093,
+          "sql": 8
+        },
+        "history": {
+          "n": 40,
+          "median_ms": 7.064,
+          "p95_ms": 10.425,
+          "cpu_median_ms": 7.23,
+          "sql": 2
+        },
+        "task": {
+          "n": 40,
+          "median_ms": 5.307,
+          "p95_ms": 7.742,
+          "cpu_median_ms": 5.352,
+          "sql": 2
+        },
+        "task_page": {
+          "n": 40,
+          "median_ms": 6.278,
+          "p95_ms": 12.454,
+          "cpu_median_ms": 6.279,
+          "sql": 2
+        },
+        "task_cycle": {
+          "n": 40,
+          "median_ms": 22.776,
+          "p95_ms": 42.53,
+          "cpu_median_ms": 22.151,
+          "sql": 19
+        },
+        "idle_poll": {
+          "n": 40,
+          "median_ms": 4.363,
+          "p95_ms": 4.839,
+          "cpu_median_ms": 4.649,
+          "sql": 2
+        },
+        "mixed": {
+          "n": 160,
+          "median_ms": 20.698,
+          "p95_ms": 26.06,
+          "requests_per_second": 164.0
+        },
+        "restart": {
+          "n": 40,
+          "median_ms": 5.041,
+          "p95_ms": 6.015,
+          "cpu_median_ms": 5.043
+        }
+      }
+    },
+    {
+      "round": 2,
+      "commit": "240c450",
+      "controller": "0.6.34",
+      "python": "3.12.16",
+      "sqlite": "3.55.0",
+      "packages": {
+        "fastapi": "0.168.5",
+        "starlette": "1.11.2",
+        "sqlalchemy": "2.1.10",
+        "pydantic": "2.14.4",
+        "httpx": "0.29.0",
+        "httpx2": "2.18.2"
+      },
+      "nodes": 8,
+      "samples_per_direction": 120,
+      "initial_tasks": 1000,
+      "results": {
+        "directory": {
+          "n": 40,
+          "median_ms": 5.046,
+          "p95_ms": 5.515,
+          "cpu_median_ms": 5.29,
+          "sql": 3
+        },
+        "connections": {
+          "n": 40,
+          "median_ms": 16.26,
+          "p95_ms": 20.181,
+          "cpu_median_ms": 16.441,
+          "sql": 13
+        },
+        "topology": {
+          "n": 40,
+          "median_ms": 14.954,
+          "p95_ms": 16.642,
+          "cpu_median_ms": 14.989,
+          "sql": 8
+        },
+        "history": {
+          "n": 40,
+          "median_ms": 5.278,
+          "p95_ms": 5.623,
+          "cpu_median_ms": 5.581,
+          "sql": 3
+        },
+        "task": {
+          "n": 40,
+          "median_ms": 4.192,
+          "p95_ms": 4.419,
+          "cpu_median_ms": 4.477,
+          "sql": 2
+        },
+        "task_cycle": {
+          "n": 40,
+          "median_ms": 21.657,
+          "p95_ms": 24.788,
+          "cpu_median_ms": 22.488,
+          "sql": 19
+        },
+        "idle_poll": {
+          "n": 40,
+          "median_ms": 5.327,
+          "p95_ms": 6.764,
+          "cpu_median_ms": 5.519,
+          "sql": 5
+        },
+        "mixed": {
+          "n": 160,
+          "median_ms": 24.359,
+          "p95_ms": 30.833,
+          "requests_per_second": 141.6
+        },
+        "restart": {
+          "n": 40,
+          "median_ms": 6.481,
+          "p95_ms": 8.644,
+          "cpu_median_ms": 6.485
         }
       }
     },
@@ -617,321 +617,321 @@
       "results": {
         "directory": {
           "n": 40,
-          "median_ms": 5.86,
-          "p95_ms": 7.223,
-          "cpu_median_ms": 6.123,
+          "median_ms": 6.146,
+          "p95_ms": 7.881,
+          "cpu_median_ms": 6.219,
           "sql": 3
         },
         "connections": {
           "n": 40,
-          "median_ms": 53.323,
-          "p95_ms": 113.835,
-          "cpu_median_ms": 52.871,
+          "median_ms": 52.119,
+          "p95_ms": 109.71,
+          "cpu_median_ms": 52.208,
           "sql": 13
         },
         "topology": {
           "n": 40,
-          "median_ms": 49.246,
-          "p95_ms": 102.357,
-          "cpu_median_ms": 49.493,
+          "median_ms": 49.727,
+          "p95_ms": 107.285,
+          "cpu_median_ms": 49.855,
           "sql": 8
         },
         "history": {
           "n": 40,
-          "median_ms": 5.325,
-          "p95_ms": 5.907,
-          "cpu_median_ms": 5.546,
+          "median_ms": 5.675,
+          "p95_ms": 7.474,
+          "cpu_median_ms": 5.821,
           "sql": 3
         },
         "task": {
           "n": 40,
-          "median_ms": 4.138,
-          "p95_ms": 4.536,
-          "cpu_median_ms": 4.404,
+          "median_ms": 5.124,
+          "p95_ms": 8.229,
+          "cpu_median_ms": 5.409,
           "sql": 2
         },
         "task_cycle": {
           "n": 40,
-          "median_ms": 19.823,
-          "p95_ms": 20.951,
-          "cpu_median_ms": 20.875,
+          "median_ms": 22.744,
+          "p95_ms": 33.233,
+          "cpu_median_ms": 23.21,
           "sql": 19
         },
         "idle_poll": {
           "n": 40,
-          "median_ms": 4.985,
-          "p95_ms": 6.355,
-          "cpu_median_ms": 5.229,
+          "median_ms": 5.737,
+          "p95_ms": 9.767,
+          "cpu_median_ms": 5.795,
           "sql": 5
         },
         "mixed": {
           "n": 160,
-          "median_ms": 22.195,
-          "p95_ms": 27.47,
-          "requests_per_second": 146.3
-        },
-        "restart": {
-          "n": 40,
-          "median_ms": 5.016,
-          "p95_ms": 5.685,
-          "cpu_median_ms": 5.015
-        }
-      }
-    },
-    {
-      "round": 3,
-      "commit": "531d8c3",
-      "controller": "0.7.0",
-      "python": "3.12.16",
-      "sqlite": "3.55.0",
-      "packages": {
-        "fastapi": "0.168.5",
-        "starlette": "1.11.2",
-        "sqlalchemy": "2.1.10",
-        "pydantic": "2.14.4",
-        "httpx": "0.29.0",
-        "httpx2": "2.18.2"
-      },
-      "nodes": 8,
-      "samples_per_direction": 120,
-      "initial_tasks": 1000,
-      "results": {
-        "directory": {
-          "n": 40,
-          "median_ms": 4.987,
-          "p95_ms": 5.672,
-          "cpu_median_ms": 5.257,
-          "sql": 3
-        },
-        "connections": {
-          "n": 40,
-          "median_ms": 11.278,
-          "p95_ms": 12.889,
-          "cpu_median_ms": 11.246,
-          "sql": 13
-        },
-        "topology": {
-          "n": 40,
-          "median_ms": 11.098,
-          "p95_ms": 13.191,
-          "cpu_median_ms": 11.43,
-          "sql": 8
-        },
-        "history": {
-          "n": 40,
-          "median_ms": 5.669,
-          "p95_ms": 6.204,
-          "cpu_median_ms": 5.967,
-          "sql": 3
-        },
-        "task": {
-          "n": 40,
-          "median_ms": 4.444,
-          "p95_ms": 5.14,
-          "cpu_median_ms": 4.729,
-          "sql": 2
-        },
-        "task_page": {
-          "n": 40,
-          "median_ms": 5.034,
-          "p95_ms": 5.498,
-          "cpu_median_ms": 5.286,
-          "sql": 2
-        },
-        "task_cycle": {
-          "n": 40,
-          "median_ms": 21.008,
-          "p95_ms": 26.9,
-          "cpu_median_ms": 21.119,
-          "sql": 19
-        },
-        "idle_poll": {
-          "n": 40,
-          "median_ms": 4.262,
-          "p95_ms": 4.56,
-          "cpu_median_ms": 4.571,
-          "sql": 2
-        },
-        "mixed": {
-          "n": 160,
-          "median_ms": 20.475,
-          "p95_ms": 23.182,
-          "requests_per_second": 179.3
-        },
-        "restart": {
-          "n": 40,
-          "median_ms": 3.49,
-          "p95_ms": 3.816,
-          "cpu_median_ms": 3.492
-        }
-      }
-    },
-    {
-      "round": 3,
-      "commit": "531d8c3",
-      "controller": "0.7.0",
-      "python": "3.12.16",
-      "sqlite": "3.55.0",
-      "packages": {
-        "fastapi": "0.168.5",
-        "starlette": "1.11.2",
-        "sqlalchemy": "2.1.10",
-        "pydantic": "2.14.4",
-        "httpx": "0.29.0",
-        "httpx2": "2.18.2"
-      },
-      "nodes": 48,
-      "samples_per_direction": 120,
-      "initial_tasks": 1000,
-      "results": {
-        "directory": {
-          "n": 40,
-          "median_ms": 5.783,
-          "p95_ms": 6.349,
-          "cpu_median_ms": 6.054,
-          "sql": 3
-        },
-        "connections": {
-          "n": 40,
-          "median_ms": 29.376,
-          "p95_ms": 31.512,
-          "cpu_median_ms": 29.613,
-          "sql": 13
-        },
-        "topology": {
-          "n": 40,
-          "median_ms": 26.621,
-          "p95_ms": 28.794,
-          "cpu_median_ms": 26.805,
-          "sql": 8
-        },
-        "history": {
-          "n": 40,
-          "median_ms": 5.585,
-          "p95_ms": 6.139,
-          "cpu_median_ms": 5.873,
-          "sql": 3
-        },
-        "task": {
-          "n": 40,
-          "median_ms": 4.242,
-          "p95_ms": 4.774,
-          "cpu_median_ms": 4.532,
-          "sql": 2
-        },
-        "task_page": {
-          "n": 40,
-          "median_ms": 4.608,
-          "p95_ms": 5.078,
-          "cpu_median_ms": 4.875,
-          "sql": 2
-        },
-        "task_cycle": {
-          "n": 40,
-          "median_ms": 20.52,
-          "p95_ms": 22.94,
-          "cpu_median_ms": 21.456,
-          "sql": 19
-        },
-        "idle_poll": {
-          "n": 40,
-          "median_ms": 4.277,
-          "p95_ms": 4.691,
-          "cpu_median_ms": 4.523,
-          "sql": 2
-        },
-        "mixed": {
-          "n": 160,
-          "median_ms": 23.49,
-          "p95_ms": 29.463,
-          "requests_per_second": 143.6
-        },
-        "restart": {
-          "n": 40,
-          "median_ms": 3.7,
-          "p95_ms": 4.423,
-          "cpu_median_ms": 3.702
-        }
-      }
-    },
-    {
-      "round": 3,
-      "commit": "240c450",
-      "controller": "0.6.34",
-      "python": "3.12.16",
-      "sqlite": "3.55.0",
-      "packages": {
-        "fastapi": "0.168.5",
-        "starlette": "1.11.2",
-        "sqlalchemy": "2.1.10",
-        "pydantic": "2.14.4",
-        "httpx": "0.29.0",
-        "httpx2": "2.18.2"
-      },
-      "nodes": 8,
-      "samples_per_direction": 120,
-      "initial_tasks": 1000,
-      "results": {
-        "directory": {
-          "n": 40,
-          "median_ms": 4.662,
-          "p95_ms": 5.101,
-          "cpu_median_ms": 4.925,
-          "sql": 3
-        },
-        "connections": {
-          "n": 40,
-          "median_ms": 14.42,
-          "p95_ms": 17.342,
-          "cpu_median_ms": 14.658,
-          "sql": 13
-        },
-        "topology": {
-          "n": 40,
-          "median_ms": 14.478,
-          "p95_ms": 16.211,
-          "cpu_median_ms": 14.804,
-          "sql": 8
-        },
-        "history": {
-          "n": 40,
-          "median_ms": 5.631,
-          "p95_ms": 5.934,
-          "cpu_median_ms": 5.893,
-          "sql": 3
-        },
-        "task": {
-          "n": 40,
-          "median_ms": 4.269,
-          "p95_ms": 4.814,
-          "cpu_median_ms": 4.574,
-          "sql": 2
-        },
-        "task_cycle": {
-          "n": 40,
-          "median_ms": 21.096,
-          "p95_ms": 23.06,
-          "cpu_median_ms": 22.273,
-          "sql": 19
-        },
-        "idle_poll": {
-          "n": 40,
-          "median_ms": 5.054,
-          "p95_ms": 5.745,
-          "cpu_median_ms": 5.372,
-          "sql": 5
-        },
-        "mixed": {
-          "n": 160,
-          "median_ms": 22.995,
-          "p95_ms": 26.525,
+          "median_ms": 21.61,
+          "p95_ms": 29.995,
           "requests_per_second": 155.3
         },
         "restart": {
           "n": 40,
-          "median_ms": 5.096,
-          "p95_ms": 7.567,
-          "cpu_median_ms": 5.095
+          "median_ms": 5.21,
+          "p95_ms": 6.47,
+          "cpu_median_ms": 5.212
+        }
+      }
+    },
+    {
+      "round": 3,
+      "commit": "8cafc05",
+      "controller": "0.7.0",
+      "python": "3.12.16",
+      "sqlite": "3.55.0",
+      "packages": {
+        "fastapi": "0.168.5",
+        "starlette": "1.11.2",
+        "sqlalchemy": "2.1.10",
+        "pydantic": "2.14.4",
+        "httpx": "0.29.0",
+        "httpx2": "2.18.2"
+      },
+      "nodes": 8,
+      "samples_per_direction": 120,
+      "initial_tasks": 1000,
+      "results": {
+        "directory": {
+          "n": 40,
+          "median_ms": 5.614,
+          "p95_ms": 9.068,
+          "cpu_median_ms": 5.292,
+          "sql": 3
+        },
+        "connections": {
+          "n": 40,
+          "median_ms": 12.414,
+          "p95_ms": 18.396,
+          "cpu_median_ms": 11.804,
+          "sql": 13
+        },
+        "topology": {
+          "n": 40,
+          "median_ms": 10.836,
+          "p95_ms": 14.278,
+          "cpu_median_ms": 10.739,
+          "sql": 8
+        },
+        "history": {
+          "n": 40,
+          "median_ms": 7.299,
+          "p95_ms": 12.899,
+          "cpu_median_ms": 6.514,
+          "sql": 2
+        },
+        "task": {
+          "n": 40,
+          "median_ms": 4.561,
+          "p95_ms": 9.204,
+          "cpu_median_ms": 4.633,
+          "sql": 2
+        },
+        "task_page": {
+          "n": 40,
+          "median_ms": 4.827,
+          "p95_ms": 7.277,
+          "cpu_median_ms": 4.904,
+          "sql": 2
+        },
+        "task_cycle": {
+          "n": 40,
+          "median_ms": 22.625,
+          "p95_ms": 33.365,
+          "cpu_median_ms": 21.507,
+          "sql": 19
+        },
+        "idle_poll": {
+          "n": 40,
+          "median_ms": 4.447,
+          "p95_ms": 6.686,
+          "cpu_median_ms": 4.389,
+          "sql": 2
+        },
+        "mixed": {
+          "n": 160,
+          "median_ms": 15.661,
+          "p95_ms": 23.807,
+          "requests_per_second": 237.2
+        },
+        "restart": {
+          "n": 40,
+          "median_ms": 5.786,
+          "p95_ms": 10.057,
+          "cpu_median_ms": 5.722
+        }
+      }
+    },
+    {
+      "round": 3,
+      "commit": "8cafc05",
+      "controller": "0.7.0",
+      "python": "3.12.16",
+      "sqlite": "3.55.0",
+      "packages": {
+        "fastapi": "0.168.5",
+        "starlette": "1.11.2",
+        "sqlalchemy": "2.1.10",
+        "pydantic": "2.14.4",
+        "httpx": "0.29.0",
+        "httpx2": "2.18.2"
+      },
+      "nodes": 48,
+      "samples_per_direction": 120,
+      "initial_tasks": 1000,
+      "results": {
+        "directory": {
+          "n": 40,
+          "median_ms": 8.092,
+          "p95_ms": 15.664,
+          "cpu_median_ms": 8.089,
+          "sql": 3
+        },
+        "connections": {
+          "n": 40,
+          "median_ms": 31.227,
+          "p95_ms": 36.93,
+          "cpu_median_ms": 31.352,
+          "sql": 13
+        },
+        "topology": {
+          "n": 40,
+          "median_ms": 26.688,
+          "p95_ms": 28.429,
+          "cpu_median_ms": 26.881,
+          "sql": 8
+        },
+        "history": {
+          "n": 40,
+          "median_ms": 6.352,
+          "p95_ms": 7.797,
+          "cpu_median_ms": 6.501,
+          "sql": 2
+        },
+        "task": {
+          "n": 40,
+          "median_ms": 4.784,
+          "p95_ms": 7.055,
+          "cpu_median_ms": 4.851,
+          "sql": 2
+        },
+        "task_page": {
+          "n": 40,
+          "median_ms": 4.881,
+          "p95_ms": 5.97,
+          "cpu_median_ms": 5.001,
+          "sql": 2
+        },
+        "task_cycle": {
+          "n": 40,
+          "median_ms": 22.846,
+          "p95_ms": 34.186,
+          "cpu_median_ms": 23.112,
+          "sql": 19
+        },
+        "idle_poll": {
+          "n": 40,
+          "median_ms": 4.893,
+          "p95_ms": 6.174,
+          "cpu_median_ms": 5.161,
+          "sql": 2
+        },
+        "mixed": {
+          "n": 160,
+          "median_ms": 21.805,
+          "p95_ms": 30.464,
+          "requests_per_second": 142.5
+        },
+        "restart": {
+          "n": 40,
+          "median_ms": 6.139,
+          "p95_ms": 10.14,
+          "cpu_median_ms": 6.138
+        }
+      }
+    },
+    {
+      "round": 3,
+      "commit": "240c450",
+      "controller": "0.6.34",
+      "python": "3.12.16",
+      "sqlite": "3.55.0",
+      "packages": {
+        "fastapi": "0.168.5",
+        "starlette": "1.11.2",
+        "sqlalchemy": "2.1.10",
+        "pydantic": "2.14.4",
+        "httpx": "0.29.0",
+        "httpx2": "2.18.2"
+      },
+      "nodes": 8,
+      "samples_per_direction": 120,
+      "initial_tasks": 1000,
+      "results": {
+        "directory": {
+          "n": 40,
+          "median_ms": 5.136,
+          "p95_ms": 6.586,
+          "cpu_median_ms": 5.3,
+          "sql": 3
+        },
+        "connections": {
+          "n": 40,
+          "median_ms": 15.774,
+          "p95_ms": 18.36,
+          "cpu_median_ms": 16.001,
+          "sql": 13
+        },
+        "topology": {
+          "n": 40,
+          "median_ms": 14.716,
+          "p95_ms": 18.095,
+          "cpu_median_ms": 14.825,
+          "sql": 8
+        },
+        "history": {
+          "n": 40,
+          "median_ms": 5.616,
+          "p95_ms": 7.513,
+          "cpu_median_ms": 5.803,
+          "sql": 3
+        },
+        "task": {
+          "n": 40,
+          "median_ms": 4.472,
+          "p95_ms": 5.551,
+          "cpu_median_ms": 4.594,
+          "sql": 2
+        },
+        "task_cycle": {
+          "n": 40,
+          "median_ms": 21.979,
+          "p95_ms": 32.564,
+          "cpu_median_ms": 22.744,
+          "sql": 19
+        },
+        "idle_poll": {
+          "n": 40,
+          "median_ms": 4.322,
+          "p95_ms": 9.274,
+          "cpu_median_ms": 4.148,
+          "sql": 5
+        },
+        "mixed": {
+          "n": 160,
+          "median_ms": 18.635,
+          "p95_ms": 30.913,
+          "requests_per_second": 174.7
+        },
+        "restart": {
+          "n": 40,
+          "median_ms": 5.784,
+          "p95_ms": 7.173,
+          "cpu_median_ms": 5.725
         }
       }
     },
@@ -955,70 +955,70 @@
       "results": {
         "directory": {
           "n": 40,
-          "median_ms": 5.797,
-          "p95_ms": 6.479,
-          "cpu_median_ms": 6.062,
+          "median_ms": 6.295,
+          "p95_ms": 13.972,
+          "cpu_median_ms": 5.238,
           "sql": 3
         },
         "connections": {
           "n": 40,
-          "median_ms": 57.063,
-          "p95_ms": 122.093,
-          "cpu_median_ms": 57.341,
+          "median_ms": 61.585,
+          "p95_ms": 166.936,
+          "cpu_median_ms": 55.781,
           "sql": 13
         },
         "topology": {
           "n": 40,
-          "median_ms": 50.24,
-          "p95_ms": 107.433,
-          "cpu_median_ms": 50.534,
+          "median_ms": 57.067,
+          "p95_ms": 120.726,
+          "cpu_median_ms": 53.055,
           "sql": 8
         },
         "history": {
           "n": 40,
-          "median_ms": 5.728,
-          "p95_ms": 6.18,
-          "cpu_median_ms": 5.958,
+          "median_ms": 6.185,
+          "p95_ms": 7.281,
+          "cpu_median_ms": 6.405,
           "sql": 3
         },
         "task": {
           "n": 40,
-          "median_ms": 4.676,
-          "p95_ms": 5.36,
-          "cpu_median_ms": 4.971,
+          "median_ms": 4.394,
+          "p95_ms": 6.443,
+          "cpu_median_ms": 4.125,
           "sql": 2
         },
         "task_cycle": {
           "n": 40,
-          "median_ms": 22.299,
-          "p95_ms": 25.306,
-          "cpu_median_ms": 23.288,
+          "median_ms": 22.166,
+          "p95_ms": 34.024,
+          "cpu_median_ms": 21.708,
           "sql": 19
         },
         "idle_poll": {
           "n": 40,
-          "median_ms": 5.494,
-          "p95_ms": 6.877,
-          "cpu_median_ms": 5.817,
+          "median_ms": 5.359,
+          "p95_ms": 6.448,
+          "cpu_median_ms": 5.504,
           "sql": 5
         },
         "mixed": {
           "n": 160,
-          "median_ms": 20.083,
-          "p95_ms": 27.356,
-          "requests_per_second": 164.5
+          "median_ms": 23.401,
+          "p95_ms": 28.767,
+          "requests_per_second": 140.1
         },
         "restart": {
           "n": 40,
-          "median_ms": 5.487,
-          "p95_ms": 8.011,
-          "cpu_median_ms": 5.489
+          "median_ms": 4.917,
+          "p95_ms": 5.252,
+          "cpu_median_ms": 4.918
         }
       }
     },
     {
       "round": 4,
-      "commit": "531d8c3",
+      "commit": "8cafc05",
       "controller": "0.7.0",
       "python": "3.12.16",
       "sqlite": "3.55.0",
@@ -1036,77 +1036,77 @@
       "results": {
         "directory": {
           "n": 40,
-          "median_ms": 4.942,
-          "p95_ms": 8.679,
-          "cpu_median_ms": 5.002,
+          "median_ms": 4.914,
+          "p95_ms": 6.511,
+          "cpu_median_ms": 5.125,
           "sql": 3
         },
         "connections": {
           "n": 40,
-          "median_ms": 11.304,
-          "p95_ms": 13.459,
-          "cpu_median_ms": 11.565,
+          "median_ms": 10.866,
+          "p95_ms": 16.06,
+          "cpu_median_ms": 10.891,
           "sql": 13
         },
         "topology": {
           "n": 40,
-          "median_ms": 10.577,
-          "p95_ms": 13.62,
-          "cpu_median_ms": 10.784,
+          "median_ms": 9.828,
+          "p95_ms": 12.621,
+          "cpu_median_ms": 9.757,
           "sql": 8
         },
         "history": {
           "n": 40,
-          "median_ms": 6.107,
-          "p95_ms": 6.863,
-          "cpu_median_ms": 6.379,
-          "sql": 3
+          "median_ms": 6.228,
+          "p95_ms": 8.257,
+          "cpu_median_ms": 6.103,
+          "sql": 2
         },
         "task": {
           "n": 40,
-          "median_ms": 4.578,
-          "p95_ms": 5.063,
-          "cpu_median_ms": 4.821,
+          "median_ms": 2.812,
+          "p95_ms": 4.801,
+          "cpu_median_ms": 2.452,
           "sql": 2
         },
         "task_page": {
           "n": 40,
-          "median_ms": 4.84,
-          "p95_ms": 5.613,
-          "cpu_median_ms": 5.101,
+          "median_ms": 4.877,
+          "p95_ms": 5.836,
+          "cpu_median_ms": 4.93,
           "sql": 2
         },
         "task_cycle": {
           "n": 40,
-          "median_ms": 21.74,
-          "p95_ms": 23.475,
-          "cpu_median_ms": 22.905,
+          "median_ms": 22.852,
+          "p95_ms": 36.943,
+          "cpu_median_ms": 22.452,
           "sql": 19
         },
         "idle_poll": {
           "n": 40,
-          "median_ms": 4.569,
-          "p95_ms": 4.978,
-          "cpu_median_ms": 4.855,
+          "median_ms": 4.34,
+          "p95_ms": 5.089,
+          "cpu_median_ms": 4.607,
           "sql": 2
         },
         "mixed": {
           "n": 160,
-          "median_ms": 20.859,
-          "p95_ms": 24.342,
-          "requests_per_second": 172.8
+          "median_ms": 19.116,
+          "p95_ms": 24.553,
+          "requests_per_second": 187.4
         },
         "restart": {
           "n": 40,
-          "median_ms": 3.541,
-          "p95_ms": 4.043,
-          "cpu_median_ms": 3.541
+          "median_ms": 4.951,
+          "p95_ms": 5.655,
+          "cpu_median_ms": 4.953
         }
       }
     },
     {
       "round": 4,
-      "commit": "531d8c3",
+      "commit": "8cafc05",
       "controller": "0.7.0",
       "python": "3.12.16",
       "sqlite": "3.55.0",
@@ -1124,327 +1124,327 @@
       "results": {
         "directory": {
           "n": 40,
-          "median_ms": 5.781,
-          "p95_ms": 6.242,
-          "cpu_median_ms": 6.072,
+          "median_ms": 7.807,
+          "p95_ms": 10.804,
+          "cpu_median_ms": 7.873,
           "sql": 3
         },
         "connections": {
           "n": 40,
-          "median_ms": 29.363,
-          "p95_ms": 35.796,
-          "cpu_median_ms": 29.671,
+          "median_ms": 31.504,
+          "p95_ms": 38.404,
+          "cpu_median_ms": 31.087,
           "sql": 13
         },
         "topology": {
           "n": 40,
-          "median_ms": 27.04,
-          "p95_ms": 32.148,
-          "cpu_median_ms": 27.368,
+          "median_ms": 30.365,
+          "p95_ms": 40.112,
+          "cpu_median_ms": 29.253,
           "sql": 8
         },
         "history": {
           "n": 40,
-          "median_ms": 5.6,
-          "p95_ms": 5.987,
-          "cpu_median_ms": 5.913,
-          "sql": 3
+          "median_ms": 7.268,
+          "p95_ms": 11.914,
+          "cpu_median_ms": 6.879,
+          "sql": 2
         },
         "task": {
-          "n": 40,
-          "median_ms": 4.212,
-          "p95_ms": 4.624,
-          "cpu_median_ms": 4.474,
-          "sql": 2
-        },
-        "task_page": {
-          "n": 40,
-          "median_ms": 4.561,
-          "p95_ms": 5.104,
-          "cpu_median_ms": 4.803,
-          "sql": 2
-        },
-        "task_cycle": {
-          "n": 40,
-          "median_ms": 19.958,
-          "p95_ms": 27.887,
-          "cpu_median_ms": 19.73,
-          "sql": 19
-        },
-        "idle_poll": {
-          "n": 40,
-          "median_ms": 3.271,
-          "p95_ms": 6.868,
-          "cpu_median_ms": 3.054,
-          "sql": 2
-        },
-        "mixed": {
-          "n": 160,
-          "median_ms": 19.355,
-          "p95_ms": 34.335,
-          "requests_per_second": 163.2
-        },
-        "restart": {
-          "n": 40,
-          "median_ms": 4.534,
-          "p95_ms": 5.705,
-          "cpu_median_ms": 4.52
-        }
-      }
-    },
-    {
-      "round": 4,
-      "commit": "240c450",
-      "controller": "0.6.34",
-      "python": "3.12.16",
-      "sqlite": "3.55.0",
-      "packages": {
-        "fastapi": "0.168.5",
-        "starlette": "1.11.2",
-        "sqlalchemy": "2.1.10",
-        "pydantic": "2.14.4",
-        "httpx": "0.29.0",
-        "httpx2": "2.18.2"
-      },
-      "nodes": 8,
-      "samples_per_direction": 120,
-      "initial_tasks": 1000,
-      "results": {
-        "directory": {
-          "n": 40,
-          "median_ms": 4.519,
-          "p95_ms": 4.77,
-          "cpu_median_ms": 4.814,
-          "sql": 3
-        },
-        "connections": {
-          "n": 40,
-          "median_ms": 14.538,
-          "p95_ms": 15.479,
-          "cpu_median_ms": 14.842,
-          "sql": 13
-        },
-        "topology": {
-          "n": 40,
-          "median_ms": 14.023,
-          "p95_ms": 14.754,
-          "cpu_median_ms": 14.312,
-          "sql": 8
-        },
-        "history": {
-          "n": 40,
-          "median_ms": 5.954,
-          "p95_ms": 7.393,
-          "cpu_median_ms": 6.207,
-          "sql": 3
-        },
-        "task": {
-          "n": 40,
-          "median_ms": 4.91,
-          "p95_ms": 5.675,
-          "cpu_median_ms": 5.179,
-          "sql": 2
-        },
-        "task_cycle": {
-          "n": 40,
-          "median_ms": 21.524,
-          "p95_ms": 26.404,
-          "cpu_median_ms": 22.288,
-          "sql": 19
-        },
-        "idle_poll": {
-          "n": 40,
-          "median_ms": 4.906,
-          "p95_ms": 5.323,
-          "cpu_median_ms": 5.152,
-          "sql": 5
-        },
-        "mixed": {
-          "n": 160,
-          "median_ms": 23.334,
-          "p95_ms": 26.176,
-          "requests_per_second": 153.9
-        },
-        "restart": {
-          "n": 40,
-          "median_ms": 4.961,
-          "p95_ms": 5.708,
-          "cpu_median_ms": 4.959
-        }
-      }
-    },
-    {
-      "round": 4,
-      "commit": "240c450",
-      "controller": "0.6.34",
-      "python": "3.12.16",
-      "sqlite": "3.55.0",
-      "packages": {
-        "fastapi": "0.168.5",
-        "starlette": "1.11.2",
-        "sqlalchemy": "2.1.10",
-        "pydantic": "2.14.4",
-        "httpx": "0.29.0",
-        "httpx2": "2.18.2"
-      },
-      "nodes": 48,
-      "samples_per_direction": 120,
-      "initial_tasks": 1000,
-      "results": {
-        "directory": {
-          "n": 40,
-          "median_ms": 6.113,
-          "p95_ms": 7.255,
-          "cpu_median_ms": 6.41,
-          "sql": 3
-        },
-        "connections": {
-          "n": 40,
-          "median_ms": 52.067,
-          "p95_ms": 111.802,
-          "cpu_median_ms": 52.379,
-          "sql": 13
-        },
-        "topology": {
-          "n": 40,
-          "median_ms": 51.917,
-          "p95_ms": 107.944,
-          "cpu_median_ms": 52.195,
-          "sql": 8
-        },
-        "history": {
-          "n": 40,
-          "median_ms": 5.426,
-          "p95_ms": 6.436,
-          "cpu_median_ms": 5.679,
-          "sql": 3
-        },
-        "task": {
-          "n": 40,
-          "median_ms": 4.133,
-          "p95_ms": 4.647,
-          "cpu_median_ms": 4.42,
-          "sql": 2
-        },
-        "task_cycle": {
-          "n": 40,
-          "median_ms": 20.438,
-          "p95_ms": 23.172,
-          "cpu_median_ms": 21.445,
-          "sql": 19
-        },
-        "idle_poll": {
-          "n": 40,
-          "median_ms": 4.85,
-          "p95_ms": 5.491,
-          "cpu_median_ms": 5.088,
-          "sql": 5
-        },
-        "mixed": {
-          "n": 160,
-          "median_ms": 21.864,
-          "p95_ms": 29.482,
-          "requests_per_second": 145.9
-        },
-        "restart": {
-          "n": 40,
-          "median_ms": 5.755,
-          "p95_ms": 7.496,
-          "cpu_median_ms": 5.757
-        }
-      }
-    },
-    {
-      "round": 5,
-      "commit": "531d8c3",
-      "controller": "0.7.0",
-      "python": "3.12.16",
-      "sqlite": "3.55.0",
-      "packages": {
-        "fastapi": "0.168.5",
-        "starlette": "1.11.2",
-        "sqlalchemy": "2.1.10",
-        "pydantic": "2.14.4",
-        "httpx": "0.29.0",
-        "httpx2": "2.18.2"
-      },
-      "nodes": 8,
-      "samples_per_direction": 120,
-      "initial_tasks": 1000,
-      "results": {
-        "directory": {
-          "n": 40,
-          "median_ms": 3.868,
-          "p95_ms": 8.878,
-          "cpu_median_ms": 3.278,
-          "sql": 3
-        },
-        "connections": {
-          "n": 40,
-          "median_ms": 10.467,
-          "p95_ms": 12.393,
-          "cpu_median_ms": 10.66,
-          "sql": 13
-        },
-        "topology": {
-          "n": 40,
-          "median_ms": 9.505,
-          "p95_ms": 12.229,
-          "cpu_median_ms": 9.194,
-          "sql": 8
-        },
-        "history": {
-          "n": 40,
-          "median_ms": 3.934,
-          "p95_ms": 6.765,
-          "cpu_median_ms": 4.026,
-          "sql": 3
-        },
-        "task": {
-          "n": 40,
-          "median_ms": 3.693,
-          "p95_ms": 5.34,
-          "cpu_median_ms": 3.053,
-          "sql": 2
-        },
-        "task_page": {
-          "n": 40,
-          "median_ms": 5.005,
-          "p95_ms": 6.922,
-          "cpu_median_ms": 4.815,
-          "sql": 2
-        },
-        "task_cycle": {
-          "n": 40,
-          "median_ms": 20.679,
-          "p95_ms": 30.406,
-          "cpu_median_ms": 18.228,
-          "sql": 19
-        },
-        "idle_poll": {
-          "n": 40,
-          "median_ms": 2.485,
-          "p95_ms": 6.224,
-          "cpu_median_ms": 2.487,
-          "sql": 2
-        },
-        "mixed": {
-          "n": 160,
-          "median_ms": 20.223,
-          "p95_ms": 24.612,
-          "requests_per_second": 164.5
-        },
-        "restart": {
           "n": 40,
           "median_ms": 3.892,
-          "p95_ms": 4.935,
-          "cpu_median_ms": 3.895
+          "p95_ms": 7.193,
+          "cpu_median_ms": 3.409,
+          "sql": 2
+        },
+        "task_page": {
+          "n": 40,
+          "median_ms": 4.444,
+          "p95_ms": 7.647,
+          "cpu_median_ms": 3.908,
+          "sql": 2
+        },
+        "task_cycle": {
+          "n": 40,
+          "median_ms": 24.102,
+          "p95_ms": 30.408,
+          "cpu_median_ms": 23.158,
+          "sql": 19
+        },
+        "idle_poll": {
+          "n": 40,
+          "median_ms": 5.59,
+          "p95_ms": 9.469,
+          "cpu_median_ms": 5.469,
+          "sql": 2
+        },
+        "mixed": {
+          "n": 160,
+          "median_ms": 20.791,
+          "p95_ms": 33.233,
+          "requests_per_second": 149.0
+        },
+        "restart": {
+          "n": 40,
+          "median_ms": 6.554,
+          "p95_ms": 8.108,
+          "cpu_median_ms": 6.475
+        }
+      }
+    },
+    {
+      "round": 4,
+      "commit": "240c450",
+      "controller": "0.6.34",
+      "python": "3.12.16",
+      "sqlite": "3.55.0",
+      "packages": {
+        "fastapi": "0.168.5",
+        "starlette": "1.11.2",
+        "sqlalchemy": "2.1.10",
+        "pydantic": "2.14.4",
+        "httpx": "0.29.0",
+        "httpx2": "2.18.2"
+      },
+      "nodes": 8,
+      "samples_per_direction": 120,
+      "initial_tasks": 1000,
+      "results": {
+        "directory": {
+          "n": 40,
+          "median_ms": 3.165,
+          "p95_ms": 7.693,
+          "cpu_median_ms": 3.153,
+          "sql": 3
+        },
+        "connections": {
+          "n": 40,
+          "median_ms": 15.791,
+          "p95_ms": 28.663,
+          "cpu_median_ms": 14.928,
+          "sql": 13
+        },
+        "topology": {
+          "n": 40,
+          "median_ms": 16.478,
+          "p95_ms": 23.419,
+          "cpu_median_ms": 15.166,
+          "sql": 8
+        },
+        "history": {
+          "n": 40,
+          "median_ms": 4.201,
+          "p95_ms": 10.806,
+          "cpu_median_ms": 4.167,
+          "sql": 3
+        },
+        "task": {
+          "n": 40,
+          "median_ms": 4.028,
+          "p95_ms": 12.31,
+          "cpu_median_ms": 3.05,
+          "sql": 2
+        },
+        "task_cycle": {
+          "n": 40,
+          "median_ms": 24.276,
+          "p95_ms": 33.504,
+          "cpu_median_ms": 21.386,
+          "sql": 19
+        },
+        "idle_poll": {
+          "n": 40,
+          "median_ms": 6.439,
+          "p95_ms": 8.939,
+          "cpu_median_ms": 5.686,
+          "sql": 5
+        },
+        "mixed": {
+          "n": 160,
+          "median_ms": 22.828,
+          "p95_ms": 26.209,
+          "requests_per_second": 153.5
+        },
+        "restart": {
+          "n": 40,
+          "median_ms": 5.228,
+          "p95_ms": 5.887,
+          "cpu_median_ms": 5.23
+        }
+      }
+    },
+    {
+      "round": 4,
+      "commit": "240c450",
+      "controller": "0.6.34",
+      "python": "3.12.16",
+      "sqlite": "3.55.0",
+      "packages": {
+        "fastapi": "0.168.5",
+        "starlette": "1.11.2",
+        "sqlalchemy": "2.1.10",
+        "pydantic": "2.14.4",
+        "httpx": "0.29.0",
+        "httpx2": "2.18.2"
+      },
+      "nodes": 48,
+      "samples_per_direction": 120,
+      "initial_tasks": 1000,
+      "results": {
+        "directory": {
+          "n": 40,
+          "median_ms": 5.996,
+          "p95_ms": 7.723,
+          "cpu_median_ms": 6.17,
+          "sql": 3
+        },
+        "connections": {
+          "n": 40,
+          "median_ms": 60.379,
+          "p95_ms": 133.218,
+          "cpu_median_ms": 59.99,
+          "sql": 13
+        },
+        "topology": {
+          "n": 40,
+          "median_ms": 53.035,
+          "p95_ms": 112.37,
+          "cpu_median_ms": 52.534,
+          "sql": 8
+        },
+        "history": {
+          "n": 40,
+          "median_ms": 5.556,
+          "p95_ms": 7.532,
+          "cpu_median_ms": 5.477,
+          "sql": 3
+        },
+        "task": {
+          "n": 40,
+          "median_ms": 4.648,
+          "p95_ms": 6.286,
+          "cpu_median_ms": 4.74,
+          "sql": 2
+        },
+        "task_cycle": {
+          "n": 40,
+          "median_ms": 21.839,
+          "p95_ms": 30.072,
+          "cpu_median_ms": 22.267,
+          "sql": 19
+        },
+        "idle_poll": {
+          "n": 40,
+          "median_ms": 5.174,
+          "p95_ms": 5.68,
+          "cpu_median_ms": 5.373,
+          "sql": 5
+        },
+        "mixed": {
+          "n": 160,
+          "median_ms": 22.409,
+          "p95_ms": 28.553,
+          "requests_per_second": 149.4
+        },
+        "restart": {
+          "n": 40,
+          "median_ms": 5.535,
+          "p95_ms": 6.173,
+          "cpu_median_ms": 5.511
         }
       }
     },
     {
       "round": 5,
-      "commit": "531d8c3",
+      "commit": "8cafc05",
+      "controller": "0.7.0",
+      "python": "3.12.16",
+      "sqlite": "3.55.0",
+      "packages": {
+        "fastapi": "0.168.5",
+        "starlette": "1.11.2",
+        "sqlalchemy": "2.1.10",
+        "pydantic": "2.14.4",
+        "httpx": "0.29.0",
+        "httpx2": "2.18.2"
+      },
+      "nodes": 8,
+      "samples_per_direction": 120,
+      "initial_tasks": 1000,
+      "results": {
+        "directory": {
+          "n": 40,
+          "median_ms": 5.294,
+          "p95_ms": 8.055,
+          "cpu_median_ms": 5.218,
+          "sql": 3
+        },
+        "connections": {
+          "n": 40,
+          "median_ms": 12.193,
+          "p95_ms": 16.225,
+          "cpu_median_ms": 12.142,
+          "sql": 13
+        },
+        "topology": {
+          "n": 40,
+          "median_ms": 12.221,
+          "p95_ms": 16.974,
+          "cpu_median_ms": 11.3,
+          "sql": 8
+        },
+        "history": {
+          "n": 40,
+          "median_ms": 8.023,
+          "p95_ms": 12.928,
+          "cpu_median_ms": 7.366,
+          "sql": 2
+        },
+        "task": {
+          "n": 40,
+          "median_ms": 4.949,
+          "p95_ms": 10.288,
+          "cpu_median_ms": 4.602,
+          "sql": 2
+        },
+        "task_page": {
+          "n": 40,
+          "median_ms": 6.118,
+          "p95_ms": 13.347,
+          "cpu_median_ms": 5.709,
+          "sql": 2
+        },
+        "task_cycle": {
+          "n": 40,
+          "median_ms": 22.425,
+          "p95_ms": 43.068,
+          "cpu_median_ms": 17.677,
+          "sql": 19
+        },
+        "idle_poll": {
+          "n": 40,
+          "median_ms": 3.731,
+          "p95_ms": 8.539,
+          "cpu_median_ms": 3.576,
+          "sql": 2
+        },
+        "mixed": {
+          "n": 160,
+          "median_ms": 18.621,
+          "p95_ms": 36.935,
+          "requests_per_second": 175.8
+        },
+        "restart": {
+          "n": 40,
+          "median_ms": 7.134,
+          "p95_ms": 12.062,
+          "cpu_median_ms": 6.97
+        }
+      }
+    },
+    {
+      "round": 5,
+      "commit": "8cafc05",
       "controller": "0.7.0",
       "python": "3.12.16",
       "sqlite": "3.55.0",
@@ -1462,71 +1462,71 @@
       "results": {
         "directory": {
           "n": 40,
-          "median_ms": 6.527,
-          "p95_ms": 7.418,
-          "cpu_median_ms": 6.775,
+          "median_ms": 9.356,
+          "p95_ms": 14.167,
+          "cpu_median_ms": 6.82,
           "sql": 3
         },
         "connections": {
           "n": 40,
-          "median_ms": 28.696,
-          "p95_ms": 33.305,
-          "cpu_median_ms": 28.923,
+          "median_ms": 36.082,
+          "p95_ms": 59.327,
+          "cpu_median_ms": 33.272,
           "sql": 13
         },
         "topology": {
           "n": 40,
-          "median_ms": 26.641,
-          "p95_ms": 29.889,
-          "cpu_median_ms": 26.846,
+          "median_ms": 31.188,
+          "p95_ms": 54.379,
+          "cpu_median_ms": 28.619,
           "sql": 8
         },
         "history": {
           "n": 40,
-          "median_ms": 5.43,
-          "p95_ms": 7.891,
-          "cpu_median_ms": 5.252,
-          "sql": 3
+          "median_ms": 5.746,
+          "p95_ms": 8.877,
+          "cpu_median_ms": 5.668,
+          "sql": 2
         },
         "task": {
           "n": 40,
-          "median_ms": 4.417,
-          "p95_ms": 5.545,
-          "cpu_median_ms": 4.663,
+          "median_ms": 2.954,
+          "p95_ms": 4.806,
+          "cpu_median_ms": 2.863,
           "sql": 2
         },
         "task_page": {
           "n": 40,
-          "median_ms": 4.756,
-          "p95_ms": 6.239,
-          "cpu_median_ms": 4.978,
+          "median_ms": 4.918,
+          "p95_ms": 8.574,
+          "cpu_median_ms": 3.736,
           "sql": 2
         },
         "task_cycle": {
           "n": 40,
-          "median_ms": 20.887,
-          "p95_ms": 25.243,
-          "cpu_median_ms": 22.014,
+          "median_ms": 22.603,
+          "p95_ms": 37.316,
+          "cpu_median_ms": 18.103,
           "sql": 19
         },
         "idle_poll": {
           "n": 40,
-          "median_ms": 4.779,
-          "p95_ms": 5.061,
-          "cpu_median_ms": 5.044,
+          "median_ms": 3.222,
+          "p95_ms": 10.27,
+          "cpu_median_ms": 3.225,
           "sql": 2
         },
         "mixed": {
           "n": 160,
-          "median_ms": 21.481,
-          "p95_ms": 27.057,
-          "requests_per_second": 153.0
+          "median_ms": 18.24,
+          "p95_ms": 28.915,
+          "requests_per_second": 196.5
         },
         "restart": {
           "n": 40,
-          "median_ms": 3.437,
-          "p95_ms": 4.132,
-          "cpu_median_ms": 3.439
+          "median_ms": 6.69,
+          "p95_ms": 11.007,
+          "cpu_median_ms": 6.337
         }
       }
     },
@@ -1550,64 +1550,64 @@
       "results": {
         "directory": {
           "n": 40,
-          "median_ms": 4.554,
-          "p95_ms": 5.058,
-          "cpu_median_ms": 4.783,
+          "median_ms": 3.251,
+          "p95_ms": 6.217,
+          "cpu_median_ms": 3.118,
           "sql": 3
         },
         "connections": {
           "n": 40,
-          "median_ms": 13.673,
-          "p95_ms": 15.415,
-          "cpu_median_ms": 13.895,
+          "median_ms": 15.143,
+          "p95_ms": 22.056,
+          "cpu_median_ms": 14.821,
           "sql": 13
         },
         "topology": {
           "n": 40,
-          "median_ms": 13.358,
-          "p95_ms": 14.014,
-          "cpu_median_ms": 13.596,
+          "median_ms": 18.943,
+          "p95_ms": 37.065,
+          "cpu_median_ms": 16.415,
           "sql": 8
         },
         "history": {
           "n": 40,
-          "median_ms": 5.45,
-          "p95_ms": 5.971,
-          "cpu_median_ms": 5.672,
+          "median_ms": 7.352,
+          "p95_ms": 13.965,
+          "cpu_median_ms": 6.342,
           "sql": 3
         },
         "task": {
           "n": 40,
-          "median_ms": 4.197,
-          "p95_ms": 4.447,
-          "cpu_median_ms": 4.473,
+          "median_ms": 4.641,
+          "p95_ms": 14.757,
+          "cpu_median_ms": 3.979,
           "sql": 2
         },
         "task_cycle": {
           "n": 40,
-          "median_ms": 20.571,
-          "p95_ms": 22.552,
-          "cpu_median_ms": 21.74,
+          "median_ms": 24.835,
+          "p95_ms": 34.49,
+          "cpu_median_ms": 19.484,
           "sql": 19
         },
         "idle_poll": {
           "n": 40,
-          "median_ms": 5.085,
-          "p95_ms": 5.754,
-          "cpu_median_ms": 5.365,
+          "median_ms": 5.684,
+          "p95_ms": 8.85,
+          "cpu_median_ms": 4.818,
           "sql": 5
         },
         "mixed": {
           "n": 160,
-          "median_ms": 23.69,
-          "p95_ms": 27.227,
-          "requests_per_second": 150.6
+          "median_ms": 20.914,
+          "p95_ms": 34.297,
+          "requests_per_second": 159.4
         },
         "restart": {
           "n": 40,
-          "median_ms": 4.882,
-          "p95_ms": 5.604,
-          "cpu_median_ms": 4.883
+          "median_ms": 7.396,
+          "p95_ms": 9.308,
+          "cpu_median_ms": 7.295
         }
       }
     },
@@ -1631,64 +1631,64 @@
       "results": {
         "directory": {
           "n": 40,
-          "median_ms": 5.71,
-          "p95_ms": 6.139,
-          "cpu_median_ms": 5.984,
+          "median_ms": 6.175,
+          "p95_ms": 9.163,
+          "cpu_median_ms": 6.386,
           "sql": 3
         },
         "connections": {
           "n": 40,
-          "median_ms": 49.957,
-          "p95_ms": 90.409,
-          "cpu_median_ms": 50.227,
+          "median_ms": 54.637,
+          "p95_ms": 123.57,
+          "cpu_median_ms": 54.219,
           "sql": 13
         },
         "topology": {
           "n": 40,
-          "median_ms": 48.114,
-          "p95_ms": 87.836,
-          "cpu_median_ms": 48.464,
+          "median_ms": 65.81,
+          "p95_ms": 183.098,
+          "cpu_median_ms": 55.632,
           "sql": 8
         },
         "history": {
           "n": 40,
-          "median_ms": 5.959,
-          "p95_ms": 6.813,
-          "cpu_median_ms": 6.234,
+          "median_ms": 5.772,
+          "p95_ms": 10.552,
+          "cpu_median_ms": 5.334,
           "sql": 3
         },
         "task": {
           "n": 40,
-          "median_ms": 4.273,
-          "p95_ms": 4.588,
-          "cpu_median_ms": 4.589,
+          "median_ms": 2.444,
+          "p95_ms": 5.114,
+          "cpu_median_ms": 2.396,
           "sql": 2
         },
         "task_cycle": {
           "n": 40,
-          "median_ms": 19.956,
-          "p95_ms": 21.078,
-          "cpu_median_ms": 21.225,
+          "median_ms": 22.938,
+          "p95_ms": 33.096,
+          "cpu_median_ms": 19.342,
           "sql": 19
         },
         "idle_poll": {
           "n": 40,
-          "median_ms": 5.062,
-          "p95_ms": 6.195,
-          "cpu_median_ms": 5.405,
+          "median_ms": 5.725,
+          "p95_ms": 15.37,
+          "cpu_median_ms": 5.169,
           "sql": 5
         },
         "mixed": {
           "n": 160,
-          "median_ms": 23.352,
-          "p95_ms": 28.676,
-          "requests_per_second": 138.9
+          "median_ms": 21.034,
+          "p95_ms": 39.318,
+          "requests_per_second": 153.4
         },
         "restart": {
           "n": 40,
-          "median_ms": 4.811,
-          "p95_ms": 5.513,
-          "cpu_median_ms": 4.812
+          "median_ms": 8.401,
+          "p95_ms": 16.599,
+          "cpu_median_ms": 7.762
         }
       }
     }

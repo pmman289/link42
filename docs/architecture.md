@@ -1,827 +1,97 @@
-# Link42 架构与开发状态
+# Link42 架构与数据流
 
-本文用于恢复项目上下文、辅助后续开发和 bug 修复。当前产品描述统一为：
+Link42 用一个主控协调多个 Linux 或 OpenWrt 节点。主控保存配置、任务和观测记录。节点上的 Agent 主动连接主控，调用本机网络工具。WireGuard 和 GRE 的报文直接在节点之间传输。主控失联时，已有隧道可继续运行，新的部署、状态刷新和监测上报会受到影响。
 
-> Link42 是 WireGuard 点对点链路管理面板，偏向 DN42、家庭网络和小型内网场景。
-
-## 1. 当前开发进度
-
-截至当前提交，Link42 已从最初的“节点 + WireGuard 配置管理”推进到以下阶段：
-
-- 主控可用 Docker 部署，同端口托管 FastAPI API 和 React/Vite 构建产物。
-- Web 面板已实现单用户登录、节点管理、节点地域、节点入口地址、拓扑展示地址和主控访问地址设置。
-- 节点 Agent 已支持 Linux systemd、OpenRC 和 OpenWrt UCI/procd 后端。
-- WireGuard 按点对点虚拟网线建模：一个受管配置最多一个 Peer，受管双向链路由两端配置组成。
-- 已支持导入现有 `wg-quick` 配置、手动连接、受管双向连接、保留节点文件删除、受管配置双端启动/停止/删除。
-- 已支持连接中间层插件：
-  - `udp2raw`：Linux systemd 与 OpenWrt/procd 路径，单向 client -> server 封装。
-  - `mimic`：非 OpenWrt Linux、kernel > 6.1、GitHub latest release 安装，透明中间层。
-- 已支持链路延迟监测：Agent 定期探测，主控记录样本，前端展示当前延迟、丢包率、稳定度和历史曲线。
-- 已支持首页拓扑图：根据节点和受管链路自动渲染，节点可拖动保存位置，可一键还原自动布局。
-- 当前重点仍在前端拓扑/节点交互细节、真实系统兼容、mimic/udp2raw 边界和测试回归。
-
-## 2. 产品边界
-
-当前已覆盖：
-
-- 添加、编辑、删除节点。
-- 管理点对点 WireGuard 链路配置。
-- 通过节点 Agent 部署、启动、停止、读取、删除 WireGuard 配置。
-- 导入现有 `wg-quick` 配置，并防止重复导入已接管接口。
-- 创建完全受管的节点间 WireGuard 双向链路。
-- 对链路启用 udp2raw 或 mimic 中间层。
-- 对指定对端 IP 做延迟、丢包率和稳定度监测。
-- 在首页展示节点拓扑和链路状态。
-
-当前不覆盖或暂不建议扩展：
-
-- GRE/IPIP/VXLAN 等非 WireGuard 连接方式的完整实现。
-- 多租户、RBAC、企业级权限体系。
-- Redis、消息队列、Prometheus、分布式调度。
-- Kubernetes 部署。
-- 多 Peer hub-spoke 作为受管配置直接管理。
-
-产品模型约束：
-
-- Link42 把一个 WireGuard 配置视为一根虚拟网线的一端。
-- 一根受管虚拟网线只连接两个端点。
-- 一个节点可以拥有多根虚拟网线，因此节点详情页展示多个 WireGuard 配置。
-- 受管 WireGuard 配置应含 exactly one `[Peer]`；草稿阶段允许暂时没有 Peer。
-- 多 Peer `wg-quick` 配置可以导入为观察记录，但不应直接作为受管配置部署。
-- 手动配置连接非 Link42 对端，使用 Change Plan + diff 确认。
-- Link42 受管节点间链路拥有两端配置，编辑、启动、停止、删除必须尽量保持双端一致。
-
-## 2. Architecture
-
-Link42 uses a central API plus per-node agent model.
-
-```text
-Browser
-  |
-  v
-Web Panel
-  |
-  v
-FastAPI Server + SQLite
-  |
-  | Agent polling
-  v
-Python Node Agent
-  |
-  v
-wg-quick / wg / ip / systemd
+```mermaid
+flowchart LR
+    W[浏览器] -->|同源 Web 与管理 API| C[FastAPI 主控]
+    L[第三方] -->|Looking Glass 查询| C
+    A[节点 A] -->|Agent 出站轮询| C
+    B[节点 B] -->|Agent 出站轮询| C
+    C --- D[(本地 SQLite)]
+    A <-->|WireGuard 或 GRE| B
 ```
 
-The API does not need direct SSH access to managed nodes. Each node runs an
-agent that polls the API for tasks and reports results. This keeps deployment
-simple and works even when nodes are behind NAT, as long as they can reach the
-central API.
+本页描述 0.7.0 的业务与故障边界。安装和恢复见[运维手册](operations-notes.md)，修改代码可从[目录索引](project-structure.md)和[设计决策](project-decisions.md)开始。
 
-## 3. Technology Choices
+## 入口与权限
 
-### 3.1 Backend
+单进程 ASGI 入口是 [`link42_api.main:app`](../apps/api/link42_api/main.py)。主控先注册业务路由，配置 Web 构建目录后再挂载静态面板。反向代理应把站点、API、品牌资源和下载路径转到同一服务。鉴权、请求大小限制和错误处理按实际路由路径生效。只有[显式信任的代理](operations-notes.md#https-与受信代理)才可提供来源与协议。
 
-- Language: Python
-- Framework: FastAPI
-- ORM: SQLAlchemy
-- Migration: Alembic
-- Default database: SQLite
-- Optional later database: MySQL
+| 调用者 | 身份与访问范围 |
+| --- | --- |
+| 浏览器或管理客户端 | 单管理员会话。Cookie 为 HttpOnly、SameSite=Strict，使用 Cookie 的写请求带 `X-Link42-CSRF: 1`。登录、公开品牌和健康探针可在登录前访问。 |
+| 节点 Agent | 节点 ID 和独立令牌。注册、心跳、领取、回报与监测均限定在该节点。创建节点和轮换令牌时分别只返回一次明文。安装命令与令牌分开交付。 |
+| 第三方调用方 | [Looking Glass](looking-glass-api.md) 使用独立令牌。读取节点与网络查询分别授权，均覆盖所有现有及后续新增的节点。外部查询编号与内部任务编号分离。查询进入 `query` 队列，领取与回报时复核授权。 |
 
-SQLite is the default for minimal deployment. Database access must go through
-SQLAlchemy so that switching to MySQL later remains practical.
+主控保存管理员密码哈希和令牌摘要。运行时仍需取回的 WireGuard 密钥、部署快照和任务敏感字段由[存储层](../apps/api/link42_api/secret_store.py)使用主密钥保护。主控能向节点下发影响网络与服务的配置。尤其要复核 `wg-quick` 的启停钩子，它们可能以节点服务的权限执行命令。
 
-### 3.2 Agent
+Web 使用 React、TypeScript 和 Vite。浏览器导航记录工作区位置，主题偏好可保存在本机。表单、一次性凭据和请求状态留在当前会话。切换节点、关闭对话框或退出后，界面忽略已过期的请求结果。支持[版本校验](../apps/api/link42_api/revisions.py)的资源在读取时返回 `X-Link42-Revision`，写入时可用 `X-Link42-If-Revision` 绑定该版本。收到 412 应重新读取并核对改动。旧客户端省略版本头时沿用兼容行为。
 
-- Language: Python
-- Runtime mode: systemd service
-- Communication: HTTPS polling
-- Local operations:
-  - Read existing `wg-quick` files.
-  - Write managed WireGuard config files.
-  - Run `wg`, `wg-quick`, `ip`, and related commands.
+## 连接与配置
 
-The agent is node-local and should not contain global topology logic. It only
-executes tasks for the node on which it runs.
+[数据模型](../apps/api/link42_api/models.py)区分期望配置、已部署基线和运行状态。`deployed_config` 保存已知的配置快照，可来自导入原文、成功的写入或有效读回。`runtime_status` 反映启停过程和最近一次有效的状态回报。主控按配置实例和任务顺序分别更新两者，后续停止不会抹掉已落盘的配置。节点在线、接口运行、链路可达需要分别判断。
 
-### 3.3 Frontend
+| 管理方式 | 数据归属与提交效果 |
+| --- | --- |
+| 手动 WireGuard | 一条 `WireGuardInterface` 对应至多一个 `WireGuardPeer`，允许先保存草稿。部署时必须恰好有一个启用的对端。 |
+| 双端 WireGuard | 两台不同的在线节点各有一条接口和一条互相引用的 Peer。创建时生成两套密钥对及一份预共享密钥。创建或编辑确认后，主控直接安排两端部署。 |
+| 单端或双端 GRE | 一条 `Connection` 关联一个或两个 `ConnectionEndpoint`。每端独立保存外层地址、隧道地址、路由及运行状态。创建和编辑都会排队部署并启动。GRE 本身不加密。 |
 
-- React
-- TypeScript
-- Vite
+`GET /api/nodes/{node_id}/connections` 汇总两种协议。WireGuard 写入保留 `configs` 和旧的 `interfaces` 路径，设置 `configs/{id}/peer` 会替换唯一对端。GRE 使用通用连接路由。两种协议在同一节点共享设备名称，尚未完成改名或清理的名称也会被保留。
 
-The frontend should focus on operational clarity:
+### 手动部署与导入
 
-- Show nodes.
-- Show each node's WireGuard configs.
-- Show the single remote peer inside the selected config.
-- Preview config changes before deployment.
-- Require explicit user confirmation before sending deployment tasks.
+1. 保存手动配置后，用 `plan-apply` 创建草稿。主控用[同一渲染器](../packages/link42_wireguard/renderer.py)生成部署快照和相对基线的差异。改名也算变更，界面隐藏密钥值。节点上有手工改动时，先用 `refresh-deployed` 请求读回配置，等待回报后再生成计划。
+2. 管理员确认后，主控在写事务内检查计划仍为草稿、差异非空、配置实例和内容仍与预览一致，再创建任务。若已被另一个窗口修改，重新查看差异。计划状态随相关任务汇总。
+3. 导入已有 `wg-quick` 时，Agent 扫描候选，主控保存原文、解析结果和警告。未知选项作为导入资料保留，重新渲染前需核对。选中导入后先进入「仅观察」。多 Peer 文件仅将首个对端载入表单，需在节点拆分后重新导入才可接管或转双端。OpenWrt UCI 不走此流程。
+4. 明确接管时，[接管接口](../apps/api/link42_api/routes/imports.py)复核导入快照和唯一对端。有完整原文时只切换管理权，记录成功的空差异计划，保留原文件。缺原文的旧记录需要可渲染的部署草稿和确认。转为双端受管则会替换观察记录和监测历史，使用新密钥部署，操作前应先备份。
 
-## 4. Repository Layout
+### 双端地址和端口
 
-Target layout:
+入口地址描述其他节点如何访问这一端，隧道地址用于链路内部，拓扑展示地址只用于地图。WireGuard 的本端入口写到**另一端**的 Peer。对外映射端口优先，其次取该入口所在节点的实际监听端口。只有入口主机与端口齐全时，主控才为对应 Peer 写入结构化 Endpoint。仅主动拨出的一端可使用动态源端口。
 
-```text
-link42/
-  apps/
-    web/                      # React management panel
-    api/                      # FastAPI backend
-    agent/                    # Python node agent
+直连要求至少一端提供入口。双方都缺少完整拨入目标且 Peer 高级选项没有有效 Endpoint 时，主控才为填写入口的节点[补全监听端口](../apps/api/link42_api/managed_deployment.py)。编辑或替换时优先复用未冲突的原端口，再在各自台账范围内循环查找。默认范围为 1024 至 65535，范围包含 51820 时从该端口开始，否则从下限开始。候选排除已登记的 UDP 端口、其他 WireGuard 监听和入口映射，以及已知的 udp2raw 本机 UDP 占用。耗尽时返回 409。
 
-  packages/
-    link42_common/            # Shared schemas and protocol helpers
-    link42_wireguard/         # WireGuard parsing, rendering, validation
+分配只依据主控已知信息，不探测网络，也不代配 NAT 或防火墙。启用 [udp2raw 或 mimic](connection-middleware-plugins.md) 后使用插件各自的端口规则。两端的 Interface 和 Peer 高级配置分别保存。MTU、路由表策略及保活设置由双端表单共用。普通 WireGuard 的默认 MTU 为 1420，隧道包含 IPv6 时不得低于 1280。`Table = off` 表示由用户或路由协议维护路由。
 
-  docs/
-    architecture.md           # This document
+## 节点守护与任务执行
 
-  deploy/
-    docker-compose.yml        # API + web for central server
-    systemd/
-      link42-api.service
-      link42-agent.service
-```
+1. **注册与保活。** [Agent 主循环](../apps/agent/link42_agent/main.py)在启动、主机名或能力变化、错误恢复时注册。轮询同时更新心跳。执行长任务或长时间空闲时补发心跳，通信失败后退避重试。主控以最近心跳判断在线状态。
+2. **入队与领取。** 业务变更和任务在同一数据库事务内提交。主控按节点、配置实例和动作识别重复工作。轮询先验证令牌，再在写锁内复查身份、队列、状态、依赖、最低版本和能力。每批最多领取 5 个任务。成功领取才从 `pending` 变为 `running`。
+3. **执行顺序。** Agent 顺序执行普通任务。主控避免同时派发写同一接口、BIRD 目录、中间层服务或 OpenWrt 网络配置的动作。一般部署要求前序成功，明确允许的停止或清理步骤可在前序失败后继续。两个节点独立执行，单侧失败不会自动撤销另一侧。
+4. **结果确认。** 主控核对节点、任务状态、时限以及动作所需的确认字段，再写入终态和关联资源。相同终态的重传只返回确认。结果发送失败时，Agent 在进程内保留报告，先重传，再领取普通任务。正常退出前会再尝试发送，断电或强制退出仍可能丢失回执。超时后先核对节点现场。
+5. **演练。** 读操作仍可返回真实状态。变更预览以 `failed` 和 `error_code=dry_run` 回报，后继部署不会据此继续。协议 1 的批次、容量和退出规则见[节点运行说明](agent-runtime.md)。
 
-For the very first implementation, shared packages may be kept simple. If the
-project starts faster with duplicated schemas in `apps/api` and `apps/agent`,
-that is acceptable, but WireGuard parsing and rendering should be centralized
-early because both import and deployment depend on it.
+### 节点上的写入保护
 
-## 5. Core Domain Model
+- **WireGuard 文件。** 默认使用 `/etc/wireguard`。支持 `wireguard.file_guard` 的节点收到 `expected_config_sha256` 后，按原始字节核对摘要。`absent` 表示首次部署时目标应不存在。替换前把旧文件备份为同目录下的 `<接口名>.conf.link42-backup`。带校验条件的写入、启动、停止及删除必须回报 `file_guard_verified`。文件被外部修改后应先比对，避免盲目重试。未部署的草稿不会因同名取得已有设备的控制权。
+- **WireGuard 改名。** 支持 `wireguard.rename_with_rollback` 时，单次 `wireguard.apply_config` 包含改名及失败恢复。与旧名匹配的 `rename_cleanup.confirmed` 才能确认清理。主控 0.6.34 随附的 Agent 0.6.28 先停旧名，随后部署新名，检查旧名删除回执。其他缺少能力的旧节点可能分步停止、删除和部署。升级前应保存原配置。
+- **GRE。** 支持 `gre.start_with_config` 的节点通过 `gre.start_interface` 接收完整快照，确认 `config_applied` 后才更新部署基线。旧节点分步应用和启动，前一步写入可能在启动失败后保留。Linux 还会核对设备类型和本机归属记录。
+- **OpenWrt。** 两种协议共用 UCI 网络配置，变更前检查未提交内容和受影响接口状态。失败后尝试恢复文件、重载网络并核对原运行状态。支持 `wireguard.uci_guard` 的节点使用归属标记和接口、对端快照代替 `wg-quick` 文件摘要。服务管理器、备份和恢复限制见[配置文件与服务](agent-runtime.md#配置文件与服务)。
 
-The first release models each WireGuard configuration as one point-to-point
-link. In Link42, WireGuard is treated as a virtual cable: one local node, one
-remote node, and exactly one peer in the generated `wg-quick` config.
+### 删除与退役
 
-A node may have many WireGuard configurations, because a server can have many
-virtual cables. However, each configuration should connect to only one remote
-endpoint.
+删除 WireGuard 前先停止受管接口，双端连接要求双方在线并已停止。默认仅移除主控记录及关联监测，明确选择同步清理才安排删除有权管理的节点配置。删除 GRE 时按端排入停止和清理。主控返回 `deleted` 表示记录已移除，节点侧可能仍在执行。
 
-The first release must not model hub-spoke or mesh by putting many peers into
-one WireGuard interface. If a node needs to connect to three other nodes,
-Link42 should create or import three separate WireGuard configs.
+「任务中心」的历史列表只读。「待清理的连接」单独展示各端尚未确认的删除。接口名与关联旧名保留到成功回执或管理员明确放弃。失败或取消后，核对节点、接口名及任务编号，再作决定。
 
-### 5.1 Node
+- **重试清理**要求节点在线。主控复核原配置实例、后端、能力和名称，只重建未完成的停止或删除步骤，跳过已成功的前缀。
+- **放弃清理**释放名称，不再向节点发任务。节点可能还保留文件或运行服务，再次使用名称前应先核实。
 
-A node represents a managed server.
+[清理接口](../apps/api/link42_api/connection_cleanup.py)通过 `GET /api/connection-cleanups` 返回摘要。`POST /api/connection-cleanups/{id}/{action}` 的动作可选 `retry` 或 `dismiss`，均需提交当前 `revision` 和 `interface_name`。确认已过期返回 412，任务仍在执行时返回 409。
 
-Important fields:
+普通删除节点要求先清空连接和待清理项。永久离线的节点可先预览[退役影响](../apps/api/link42_api/node_retirement.py)，再按节点名和预览版本确认。退役会放弃该节点上的任务，保留端转为单端管理。失联主机上的程序和配置仍需另行处理。
 
-```text
-id
-name
-hostname
-management_ip
-public_ip
-endpoint_ips            # JSON array of selectable endpoint addresses
-status
-agent_token_hash
-last_seen_at
-created_at
-updated_at
-```
+## 拓扑、监测与诊断
 
-Node status examples:
+- [拓扑](../apps/api/link42_api/topology.py)只为互相引用的双端 WireGuard 和有两个端点的 GRE 画边。每条边分别携带两端状态和方向性监测摘要。前端拖动时预览坐标，保存后由主控持久化。还原布局会清空自定义位置。
+- [链路监测](../apps/api/link42_api/monitoring.py)按接口或 GRE 端点独立调度。每次最多返回 10 个到期目标。主控按归属、启用状态、目标和时间边界接收样本，按保留期清理。换址后旧目标的样本不进入新摘要。列表默认统计最近一小时，按目标取有界样本再按时间正序计算，详见[性能说明](performance.md)。
+- [节点插件](node-plugin-architecture.md)处理 BIRD 文件校验、部署和端口台账。台账扫描读取本机监听信息，需选择后才登记。数据源缺失或结果截断时不能据此认定端口空闲。
+- `GET /api/health` 检查进程响应，`GET /api/ready` 检查能否从数据库读到当前主控版本。管理员可通过 `GET /api/metrics` 查看本进程请求统计，通过 `GET /api/tasks` 分页查看任务元数据。列表不读取配置正文。排障时保留任务编号、节点与 `X-Request-ID`，勿公开任务详情中的原始数据。
 
-```text
-pending
-online
-offline
-disabled
-```
+## 升级与恢复
 
-### 5.2 WireGuard Link Config
+**先升级主控。** 停写并备份原数据库、配置目录和实际主密钥。主控在启动锁内先只读识别现有 SQLite 库及版本，检查密钥与约束。需要升级时轮换本地快照，然后在一个事务中迁移并记录结构、存储和主控版本。[结构修订](../apps/api/link42_api/migrations/__init__.py)依次处理历史表、监测目标与任务索引、缺失时间戳、连接清理。修订 4 创建 `connection_cleanups`，不会根据历史任务补发删除。修订 5 `node_controller_url` 新增可空的 `nodes.agent_controller_url`，旧节点默认沿用系统主控地址。回退时恢复原版和整套离线副本，详见[数据库兼容性](database-compatibility.md)。
 
-A WireGuard link config is a node-local `wg-quick` configuration file that
-represents one virtual cable to one remote endpoint.
-
-Important fields:
-
-```text
-id
-node_id
-name                    # wg0, wg1, or another interface/config name
-tunnel_ips              # JSON array, for example ["10.42.0.1/24"]
-listen_port
-private_key_ref
-public_key
-peer_node_id
-peer_config_id
-peer_name
-peer_public_key
-preshared_key_ref
-endpoint_host
-endpoint_port
-allowed_ips             # JSON array
-persistent_keepalive
-mtu
-fwmark
-table_name
-interface_custom_config # text inserted after [Interface]
-pre_up
-post_up
-pre_down
-post_down
-source                  # created, imported
-managed                 # true/false
-enabled
-created_at
-updated_at
-```
-
-The implementation may still keep a separate peer table internally, because
-`wg-quick` itself has a `[Peer]` section. The product rule is stricter than the
-file format: every managed WireGuard config must have zero or one peer while it
-is being drafted, and exactly one peer before deployment.
-
-`private_key_ref` should be an abstraction even if the first version stores the
-encrypted or protected value locally. Avoid scattering raw private keys through
-business logic.
-
-`source = imported` means the interface originally came from an existing
-`wg-quick` file.
-
-`managed = true` means Link42 is allowed to deploy changes for this config.
-
-### 5.3 WireGuard Peer
-
-A peer is the remote end of one WireGuard link config. First-release business
-logic must allow only one peer per config.
-
-Important fields:
-
-```text
-id
-interface_id
-peer_node_id
-peer_interface_id
-name
-public_key
-preshared_key_ref
-endpoint_host
-endpoint_port
-allowed_ips             # JSON array
-persistent_keepalive
-peer_custom_config      # text inserted after [Peer]
-source                  # created, imported
-enabled
-created_at
-updated_at
-```
-
-`peer_node_id` and `peer_interface_id` may be null for imported peers that have
-not yet been matched to another managed node.
-
-Imported configs containing multiple `[Peer]` sections must be marked with a
-warning. They may be imported for observation, but they should not become
-managed until the user splits them into separate point-to-point configs or
-explicitly removes extra peers.
-
-### 5.4 Change Plan
-
-All deployment-affecting changes go through a change plan.
-
-Important fields:
-
-```text
-id
-title
-status
-summary
-affected_node_ids       # JSON array
-diff
-created_by
-confirmed_by
-created_at
-confirmed_at
-```
-
-Status values:
-
-```text
-draft
-confirmed
-dispatching
-running
-succeeded
-failed
-cancelled
-```
-
-A change plan is created when the user edits WireGuard state. The frontend shows
-the plan summary and rendered config diff. Only after confirmation should the
-API create agent tasks.
-
-### 5.5 Agent Task
-
-Tasks are the API-to-agent execution mechanism.
-
-Important fields:
-
-```text
-id
-node_id
-change_plan_id
-type
-payload
-status
-result
-created_at
-started_at
-finished_at
-```
-
-Task types for the first release:
-
-```text
-wireguard.import_scan
-wireguard.apply_config
-wireguard.read_config
-wireguard.start_interface
-wireguard.stop_interface
-wireguard.delete_config
-wireguard.status
-```
-
-## 6. WireGuard Configuration Management
-
-### 6.1 Managed Config Location
-
-The agent should keep Link42-managed configuration under:
-
-```text
-/etc/link42/wireguard/
-```
-
-Example:
-
-```text
-/etc/link42/wireguard/wg0.conf
-```
-
-The system may then either:
-
-- Use `wg-quick` directly with this config path.
-- Or create a controlled symlink/copy into `/etc/wireguard/`.
-
-The first release should choose the simplest reliable method per platform. On
-most Linux hosts, using `/etc/wireguard/<name>.conf` with `wg-quick@<name>` is
-the most familiar operational model.
-
-### 6.2 Do Not Silently Overwrite Existing Config
-
-When importing an existing config, Link42 must not silently overwrite the
-original file.
-
-Recommended import behavior:
-
-1. Agent scans known locations:
-   - `/etc/wireguard/*.conf`
-   - Optional later: user-provided paths.
-2. Agent parses candidate `wg-quick` files.
-3. API presents import candidates in the frontend.
-4. User selects which configs to import.
-5. Link42 stores parsed state in the database.
-6. Link42 marks imported configs as `managed = false` by default.
-7. User explicitly chooses "Take over management".
-8. API creates a change plan showing the exact resulting config.
-9. After confirmation, Agent writes a backup and then writes managed config.
-
-Backup format:
-
-```text
-/etc/wireguard/wg0.conf.link42-backup-YYYYMMDDHHMMSS
-```
-
-### 6.3 Import Parser Requirements
-
-The WireGuard parser must support common `wg-quick` fields:
-
-```ini
-[Interface]
-PrivateKey =
-Address =
-ListenPort =
-DNS =
-MTU =
-Table =
-FwMark =
-PreUp =
-PostUp =
-PreDown =
-PostDown =
-
-[Peer]
-PublicKey =
-PresharedKey =
-AllowedIPs =
-Endpoint =
-PersistentKeepalive =
-```
-
-Unknown fields should not be discarded silently. They should be preserved in an
-`extras` structure and shown in the import preview.
-
-Unsupported fields must make the import candidate visible but flagged with a
-warning. The user should be able to import as "observed only" even if Link42
-cannot safely manage every field yet.
-
-### 6.4 Config Rendering
-
-Rendered WireGuard config must be deterministic:
-
-- Stable field order.
-- Stable peer order.
-- No unnecessary whitespace churn.
-- Explicit warnings for fields Link42 does not manage.
-
-Deterministic rendering is important because the frontend will show config diffs
-before deployment.
-
-## 7. User Flows
-
-### 7.1 Add Node
-
-```text
-User creates node in web panel
-  -> API creates node and one-time agent token
-  -> User installs agent on server
-  -> Agent registers with API
-  -> API marks node online
-```
-
-The panel should show the install command or config snippet after node creation.
-
-### 7.2 Create New WireGuard Link Config
-
-```text
-User selects node
-  -> Chooses manual connection to a non-managed peer
-  -> Creates config/interface name, addresses, listen port
-  -> Adds exactly one remote peer
-  -> API validates state
-  -> API generates change plan
-  -> Frontend shows config preview and diff
-  -> User confirms
-  -> API creates agent task
-  -> Agent applies config
-  -> Agent reports result
-```
-
-### 7.2.1 Create Managed Node-To-Node Link
-
-```text
-User selects node
-  -> Chooses connect to another Link42 node
-  -> Selects peer node
-  -> Enters interface name, both side addresses, both listen ports
-  -> Selects both endpoint addresses from node endpoint address lists
-  -> Optionally sets MTU, Table policy, and per-side advanced config
-  -> API generates both key pairs and preshared key
-  -> API creates both configs and peers
-  -> API directly dispatches apply/start/enable tasks for both nodes
-  -> UI shows the pair as one managed link
-```
-
-Managed node-to-node links do not use the manual change-plan confirmation
-model. Link42 owns both sides and must keep them consistent. Edit, start, stop,
-and delete actions operate on both endpoint configs as one logical link.
-
-### 7.3 Edit Peer on Existing Link Config
-
-```text
-User opens link config
-  -> Edits the single peer data
-  -> API validates duplicate keys, duplicate AllowedIPs, endpoint format
-  -> API generates change plan
-  -> User confirms
-  -> Agent deploys updated config
-```
-
-### 7.4 Import Existing wg-quick Config
-
-```text
-User opens node detail
-  -> Clicks scan wg-quick configs
-  -> API creates wireguard.import_scan task
-  -> Agent scans /etc/wireguard/*.conf
-  -> Agent returns parsed candidates
-  -> Frontend shows candidates, warnings, and raw file path
-  -> User imports selected candidate
-  -> API stores the config and its single peer as source=imported, managed=false
-  -> User may later choose take over management
-  -> API creates change plan and requires confirmation before writing files
-```
-
-### 7.5 Take Over Imported Config
-
-```text
-User clicks take over management
-  -> API renders Link42 version of the config
-  -> Frontend shows diff against imported original
-  -> User confirms
-  -> Agent backs up original file
-  -> Agent writes managed config
-  -> Agent reloads or restarts the WireGuard interface according to user choice
-```
-
-The takeover action must be explicit because it changes ownership of a live
-network configuration.
-
-## 8. API Outline
-
-Initial API routes:
-
-```text
-POST   /api/auth/login
-POST   /api/auth/logout
-GET    /api/me
-
-GET    /api/nodes
-POST   /api/nodes
-GET    /api/nodes/{node_id}
-PATCH  /api/nodes/{node_id}
-DELETE /api/nodes/{node_id}
-POST   /api/nodes/{node_id}/rotate-agent-token
-
-GET    /api/nodes/{node_id}/wireguard/configs
-POST   /api/nodes/{node_id}/wireguard/configs
-POST   /api/nodes/{node_id}/wireguard/managed-links
-GET    /api/wireguard/configs/{config_id}
-PATCH  /api/wireguard/configs/{config_id}
-DELETE /api/wireguard/configs/{config_id}
-
-GET    /api/wireguard/configs/{config_id}/managed-link
-PATCH  /api/wireguard/configs/{config_id}/managed-link
-POST   /api/wireguard/configs/{config_id}/managed-link/start
-POST   /api/wireguard/configs/{config_id}/managed-link/stop
-DELETE /api/wireguard/configs/{config_id}/managed-link
-
-PUT    /api/wireguard/configs/{config_id}/peer
-GET    /api/wireguard/configs/{config_id}/peer
-DELETE /api/wireguard/configs/{config_id}/peer
-
-POST   /api/nodes/{node_id}/wireguard/import-scan
-GET    /api/nodes/{node_id}/wireguard/import-candidates
-POST   /api/nodes/{node_id}/wireguard/import
-POST   /api/wireguard/configs/{config_id}/take-over
-
-POST   /api/change-plans
-GET    /api/change-plans/{plan_id}
-POST   /api/change-plans/{plan_id}/confirm
-POST   /api/change-plans/{plan_id}/cancel
-
-POST   /api/agent/register
-POST   /api/agent/heartbeat
-POST   /api/agent/tasks/poll
-POST   /api/agent/tasks/{task_id}/result
-```
-
-The exact route shapes may change during implementation, but the separation
-between user-facing APIs and agent APIs should remain.
-
-## 9. Agent Protocol
-
-The agent polls for work:
-
-```text
-POST /api/agent/tasks/poll
-```
-
-Request:
-
-```json
-{
-  "node_id": "node_123",
-  "agent_version": "0.1.0",
-  "protocol_version": 1,
-  "capabilities": ["wireguard", "wg_quick_import", "service:systemd"]
-}
-```
-
-Response:
-
-```json
-{
-  "tasks": [
-    {
-      "id": "task_123",
-      "type": "wireguard.apply_config",
-      "payload": {}
-    }
-  ]
-}
-```
-
-The agent reports completion:
-
-```text
-POST /api/agent/tasks/{task_id}/result
-```
-
-Result:
-
-```json
-{
-  "status": "succeeded",
-  "result": {
-    "stdout": "",
-    "stderr": "",
-    "changed": true
-  }
-}
-```
-
-Failed tasks should include enough information for the UI to show a useful
-message, but secrets must be redacted.
-
-Agent versioning is part of this protocol. New task types, such as connection
-middleware and udp2raw installation, must declare their minimum Agent version
-and required capabilities before the API creates tasks for a node. See
-`docs/agent-versioning-and-upgrade.md` for the version, capability, and upgrade
-design.
-
-## 10. Security Rules
-
-First release security requirements:
-
-- Agent tokens must be random and stored hashed on the API side; the cleartext
-  token is returned only by node creation or explicit rotation and cannot be
-  recovered from the node detail API.
-- Agent endpoints must require node identity plus token authentication.
-- Private keys and preshared keys must not appear in frontend logs.
-- Task results must redact private keys before persistence.
-- Config previews may show private keys for trusted administrators, but logs and
-  task errors should still avoid unnecessary secret exposure.
-- Any manual config action that writes or reloads WireGuard config requires user
-  confirmation. Link42-managed node-to-node links are the exception: the create,
-  edit, start, stop, or delete operation is itself the confirmation to apply
-  both sides.
-
-For small internal use, a single admin user is acceptable in the first release,
-but authentication should still exist from the start.
-
-## 11. Validation Rules
-
-Minimum validation:
-
-- Node names must be unique.
-- WireGuard interface names must be valid Linux interface names.
-- Interface names must be unique per node.
-- Public keys must have valid WireGuard key format.
-- Listen ports must be valid UDP ports.
-- Endpoint ports must be valid UDP ports.
-- Allowed IPs must be valid CIDR values.
-- Tunnel IPs must be valid CIDR values.
-- MTU must be a valid positive interface MTU.
-- `Table = off` means wg-quick should not automatically create routes.
-- A managed WireGuard config must have at most one peer.
-- A deployable WireGuard config must have exactly one peer.
-- Imported configs with multiple peers should be flagged as observation-only
-  until the user splits or simplifies them.
-- Duplicate interface addresses should produce a warning or error.
-
-Some topology conflicts should start as warnings rather than hard errors,
-because imported environments may already contain unusual but working configs.
-
-## 12. First Release Milestones
-
-### Milestone 1: Skeleton
-
-- Create app structure.
-- Add FastAPI backend.
-- Add SQLite database setup.
-- Add first Alembic migration.
-- Add basic frontend shell.
-- Add Python agent skeleton.
-
-### Milestone 2: Nodes
-
-- Add node CRUD.
-- Generate agent token.
-- Add agent registration.
-- Add heartbeat.
-- Show online/offline status in UI.
-
-### Milestone 3: WireGuard Model
-
-- Add WireGuard link config and single-peer data model.
-- Add API endpoints for configs and their one remote peer.
-- Add validation.
-- Add deterministic config renderer.
-
-### Milestone 4: Change Plans
-
-- Generate config preview and diff.
-- Show affected nodes and configs.
-- Require user confirmation.
-- Create agent deployment tasks only after confirmation.
-
-### Milestone 5: Agent Deployment
-
-- Implement `wireguard.apply_config`.
-- Write backup before replacing an existing config.
-- Apply config using `wg-quick`.
-- Report task result to API.
-
-### Milestone 6: Import Existing wg-quick
-
-- Agent scans `/etc/wireguard/*.conf`.
-- Parser extracts interface and peer data.
-- API stores import candidates.
-- Frontend shows candidates and warnings.
-- User imports selected configs as unmanaged.
-- User can explicitly take over management.
-
-## 13. Design Decisions To Preserve
-
-- Keep deployment lightweight.
-- Prefer readable Python over clever abstraction.
-- Use SQLite by default.
-- Do not introduce Redis or a queue system in the first release.
-- Keep Agent polling simple.
-- Require frontend confirmation before config deployment.
-- Treat imported configs carefully and never overwrite without backup.
-- Model each WireGuard config as one point-to-point virtual cable.
-- Allow one node to own many WireGuard configs.
-- Do not support multiple managed peers inside one WireGuard config in the first release.
-- Preserve unknown imported fields where possible.
-
-## 14. Code Documentation Rules
-
-代码需要方便运维人员和项目维护者直接审阅。所有实现代码必须遵守以下注释规范：
-
-- 每个函数必须包含中文 docstring，或在函数旁提供中文注释说明职责。
-- 每个模块级常量必须包含中文注释，说明它的用途。
-- 注释应解释设计意图、安全边界和运行行为。
-- 避免只重复语法本身的无意义注释。
-- Agent 认证、私钥处理、配置导入、配置备份、配置部署等安全敏感路径，
-  必须用注释说明对应的安全决策。
-- 代码标识符可以继续使用英文，以保持工程一致性；但注释和 docstring
-  应使用中文。
-
-## 13. 当前开发交接说明（2026-07-02）
-
-本轮开发集中在首页拓扑图、节点展示字段和交互修复，目的是让后续协作者清楚当前做到哪里、为什么这样做。
-
-### 已完成的拓扑相关能力
-
-- 后端 `nodes` 表新增：
-  - `region`：节点地域，用于拓扑节点卡片展示。
-  - `topology_endpoint`：拓扑图展示地址，由用户在节点设置中选择或输入。
-  - `topology_x` / `topology_y` / `topology_locked`：保存用户拖动后的拓扑位置。
-- 后端新增/调整接口：
-  - `GET /api/topology`：返回拓扑节点和受管链路。
-  - `PATCH /api/nodes/{node_id}/topology-position`：保存节点拖动坐标。
-  - `POST /api/topology/layout/reset`：清空所有自定义坐标，恢复自动布局。
-- 前端首页新增拓扑面板：
-  - 根据节点和受管 WireGuard 双向链路自动渲染。
-  - 节点卡片仅显示节点名称、节点地域和拓扑展示地址。
-  - 链路标签仅显示当前延迟和丢包率；稳定度通过线条颜色表达。
-  - 节点可以拖动并保存位置。
-  - 提供“还原拓扑”按钮，清空自定义位置。
-  - 隐藏 React Flow 迷你地图、控制按钮和 attribution，避免右下角空白/干扰。
-- 点击拓扑节点会展开对应节点卡片并滚动到节点位置。
-- 点击拓扑链路会展开本端节点并滚动到对应 WireGuard 配置行。
-
-### 拓扑实现取舍
-
-曾尝试根据节点相对方位动态计算上下左右连接点，并用直角线连接；实测视觉效果较差，且容易因 React Flow handle 细节导致连线消失。因此当前实现恢复为 React Flow 默认曲线边，只保留链路状态颜色、动画和标签。
-
-后续如果继续优化连线，应优先用 React Flow 官方自定义 edge/node 组件实现，并配合真实浏览器截图验证，避免只靠 TypeScript 构建通过。
-
-### 当前已知状态
-
-- 拓扑图仍属于第一版可用状态，不是最终视觉设计。
-- 节点位置保存依赖前端本地草稿 + 后端坐标持久化：拖动中使用草稿坐标预览，保存成功后由 `/api/topology` 返回的坐标接管。
-- 右上角刷新按钮会刷新：节点、拓扑、当前展开节点配置、当前配置 peer/受管连接详情、打开中的链路监测弹窗。
-- 节点拓扑展示地址使用统一 `EndpointSelect` 组件，选项主文本应显示真实地址，来源标签显示“节点地址 / 当前配置 / 原始 Endpoint”。
-
-### 最近验证命令
-
-本轮变更完成后已执行：
-
-```bash
-npm run build --prefix apps/web
-.venv/bin/pytest -q tests/test_point_to_point_rules.py
-.venv/bin/pytest -q
-git diff --check
-```
-
-测试结果以当前工作区全量回归命令输出为准；示例文档不固定记录测试数量。
-
-### 当前开发主控验收方式
-
-可用临时演示库 `/tmp/link42-topology-demo.db` 启动开发主控：
-
-```bash
-PYTHONPATH=apps/api:apps/agent:packages \
-LINK42_DATABASE_URL=sqlite:////tmp/link42-topology-demo.db \
-LINK42_WEB_DIST_DIR=/root/repo/link42/apps/web/dist \
-LINK42_AGENT_OFFLINE_AFTER_SECONDS=3600 \
-.venv/bin/uvicorn link42_api.main:app --host 0.0.0.0 --port 8000 --no-access-log
-```
-
-演示库首次启动时会生成随机管理员密码，密码写入配置目录下的
-`initial-admin-password`（权限 `0600`），不要在文档或长期日志中固定记录密码。
+**再分批升级节点。** 主控按平台、C 库、服务管理器与发布清单选包，领取时复核。升级任务独占该节点。Agent 从配置的主控下载，检查大小、摘要和目标版本，安排后台替换及重启。任务成功只表示已调度。主控按本次 `upgrade_id`、目标版本和运行版本核实最终回执。旧节点可通过实际版本切换确认，同版本重装需要匹配回执。核对服务和原有链路后再升级下一批。支持的平台与回退入口见 [Agent 版本与升级](agent-versioning-and-upgrade.md)。
