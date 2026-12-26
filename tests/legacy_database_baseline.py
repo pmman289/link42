@@ -300,6 +300,9 @@ def business_state(db, now: datetime, monkeypatch) -> dict:
         if name == "system_settings":
             query = query.where(table.c.key != "controller_version")
         rows = [dict(row) for row in db.execute(query).mappings()]
+        if name == "nodes" and "agent_controller_url" in table.c:
+            for row in rows:
+                assert row.pop("agent_controller_url") is None, "旧节点必须沿用全局地址"
         if name == "connection_cleanups":
             assert rows == [], "新结构不能将历史任务转为可重试的清理"
             continue

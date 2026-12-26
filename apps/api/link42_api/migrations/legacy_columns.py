@@ -16,6 +16,7 @@ COLUMNS: dict[str, dict[str, str]] = {
         "status": "VARCHAR(32) DEFAULT 'offline'",
         "agent_token_hash": "VARCHAR(128) DEFAULT ''",
         "agent_version": "VARCHAR(32)",
+        "agent_controller_url": "VARCHAR(255)",
         "agent_protocol_version": "INTEGER",
         "agent_capabilities": "JSON DEFAULT '[]'",
         "agent_platform": "JSON DEFAULT '{}'",

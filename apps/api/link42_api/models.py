@@ -55,6 +55,7 @@ class Node(TimestampMixin, Base):
     status: Mapped[str] = mapped_column(String(32), default="pending")
     agent_token_hash: Mapped[str] = mapped_column(String(128))
     agent_version: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    agent_controller_url: Mapped[str | None] = mapped_column(String(255), nullable=True)
     agent_protocol_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
     agent_capabilities: Mapped[list[str]] = mapped_column(JSON, default=list)
     agent_platform: Mapped[dict] = mapped_column(JSON, default=dict)

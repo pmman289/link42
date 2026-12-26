@@ -7,6 +7,9 @@ services:
       dockerfile: Dockerfile.controller
       args:
         LINK42_AGENT_ASSETS: ${LINK42_AGENT_ASSETS:-agent-build}
+        LINK42_AGENT_BUILD_MODE: ${LINK42_AGENT_BUILD_MODE:-docker}
+        LINK42_AGENT_BUILD_IMAGE: ${LINK42_AGENT_BUILD_IMAGE:-python:3.11-slim-bullseye}
+        LINK42_AGENT_PLATFORM: ${LINK42_AGENT_PLATFORM:-linux-x64-glibc2.31}
     restart: unless-stopped
     stop_grace_period: 40s
     read_only: true

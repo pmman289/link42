@@ -47,7 +47,7 @@ def node_revision(node: models.Node) -> str:
     return resource_revision(
         "node", node.id, node.created_at, node.agent_token_hash, node.name, node.hostname,
         node.region, node.management_ip, node.public_ip, node.endpoint_ips, node.topology_endpoint,
-        node.github_proxy_url, sorted(node.internal_ipv4s),
+        node.github_proxy_url, node.agent_controller_url, sorted(node.internal_ipv4s),
     )
 
 
@@ -63,7 +63,11 @@ def _configuration(
     if isinstance(item.extras, dict):
         data["extras"] = {
             key: value for key, value in item.extras.items()
-            if key not in {"previous_interface_name", "previous_outer_ip_version", "node_config_owned", "last_error", "replacing_import"}
+            if key not in {
+                "previous_interface_name", "previous_outer_ip_version", "node_config_owned", "last_error",
+                "replacing_import", "legacy_replacement", "deployed_on_uci", "uci_managed", "file_guarded",
+                "middleware_cleanup_id",
+            }
         }
     return data
 

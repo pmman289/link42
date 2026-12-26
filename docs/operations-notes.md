@@ -386,7 +386,7 @@ runuser -u link42 -- sh -ec '
 
 1. 检查启动日志中的版本和存储路径。0.7.0 会先检查数据库、迁移历史和已有密文。升级时生成同目录 `link42.previous-version.db`，随后按顺序执行迁移。结构修订、敏感存储标记和主控版本在同一 SQLite 事务提交。自动快照会转换部分历史明文，下一次升级可能轮换它。**回退使用停机时保存的原版归档。**
 2. 检查 `/api/health`、`/api/ready`、首页、静态资源和受限接口。用原账号登录，核对站点标题、Logo、主控地址、节点 ID、双端连接、端口台账、任务历史及监测样本。检查已有配置能够正常读取，无须触发部署。
-3. 需要离线核查时，再从已停写的新版数据制作独立检查副本，重做完整性、外键和业务数量核对。用 `SELECT revision, name FROM link42_schema_revisions ORDER BY revision` 核对 `1 legacy_schema`、`2 monitor_targets_and_tasks` 和 `3 legacy_timestamps`。旧表有重复项时，检查日志中的归档计数及按需创建的 `link42_legacy_conflicts`。多出的 Peer 等冲突行会加密归档，同名接口可能增加 `-legacy-` 后缀。不要直接把归档写回活动表。
+3. 需要离线核查时，再从已停写的新版数据制作独立检查副本，重做完整性、外键和业务数量核对。用 `SELECT revision, name FROM link42_schema_revisions ORDER BY revision` 核对 `1 legacy_schema`、`2 monitor_targets_and_tasks`、`3 legacy_timestamps`、`4 connection_cleanups` 和 `5 node_controller_url`。旧表有重复项时，检查日志中的归档计数及按需创建的 `link42_legacy_conflicts`。多出的 Peer 等冲突行会加密归档，同名接口可能增加 `-legacy-` 后缀。不要直接把归档写回活动表。
 4. 先恢复受控的节点访问，观察既有节点认证、心跳、任务回执及两端状态。Agent 协议仍为 1，升级主控无需统一重装节点或轮换令牌。确认状态后再恢复管理员写入和第三方访问。新 Agent 的分批升级另见[升级说明](agent-versioning-and-upgrade.md)。
 
 ### 在隔离环境演练回退

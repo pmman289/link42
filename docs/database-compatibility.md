@@ -19,10 +19,11 @@
 | --- | --- |
 | `PRAGMA integrity_check` | 仅返回 `ok` |
 | `PRAGMA foreign_key_check` | 无行 |
-| `SELECT revision, name FROM link42_schema_revisions ORDER BY revision` | 依次为 `1 legacy_schema`、`2 monitor_targets_and_tasks`、`3 legacy_timestamps` 和 `4 connection_cleanups` |
+| `SELECT revision, name FROM link42_schema_revisions ORDER BY revision` | 依次为 `1 legacy_schema`、`2 monitor_targets_and_tasks`、`3 legacy_timestamps`、`4 connection_cleanups` 和 `5 node_controller_url` |
 | `SELECT value FROM system_settings WHERE key='controller_version'` | `0.7.0` |
 | 旧链路的 `link_monitors.target_changed_at` | 初始为 `NULL`，保留原监测历史。更换目标后汇总按新边界计算 |
 | 任务索引 | 包含 `ix_agent_tasks_status_id` 和 `ix_agent_tasks_plan` |
+| `nodes.agent_controller_url` | 旧节点均为 NULL，沿用主控全局地址。若部署时曾单独指定其他地址，按节点实际配置补录，避免升级指向错误的源 |
 | `connection_cleanups` | 升级后初始为空。新版同步删除的任务仅在未完成期间保留引用，历史任务不会自动重放 |
 
 再核对站点设置、既有管理员登录、节点 ID、连接两端、计划状态、未完成任务和监测历史。更早版本的库可能带有重复记录。迁移遇到需要合并或移除的冲突行时会创建 `link42_legacy_conflicts`，其中包含原表、原行号、原因和加密的原始记录。遇到冲突时先核对实际生效的配置，避免盲目重放任务。

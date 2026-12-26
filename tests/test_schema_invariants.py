@@ -32,7 +32,7 @@ def test_revision_four_is_additive_and_never_restores_unconfirmed_deletion_inten
     migrations.migrate(engine, METADATA)
     with engine.begin() as connection:
         connection.exec_driver_sql("DROP TABLE connection_cleanups")
-        connection.exec_driver_sql("DELETE FROM link42_schema_revisions WHERE revision = 4")
+        connection.exec_driver_sql("DELETE FROM link42_schema_revisions WHERE revision >= 4")
         connection.execute(METADATA.tables["nodes"].insert().values(name="old", agent_token_hash="old"))
         connection.exec_driver_sql(
             "INSERT INTO agent_tasks(node_id, type, payload, queue, priority, status) "
@@ -47,6 +47,21 @@ def test_revision_four_is_additive_and_never_restores_unconfirmed_deletion_inten
         )
         connection.exec_driver_sql("DROP TABLE connection_cleanups")
         with pytest.raises(RuntimeError, match="missing Link42 schema fields in connection_cleanups"):
+            migrations.verify_existing_schema(migrations.sqlite_connection(connection), METADATA)
+
+
+def test_revision_five_inherits_the_controller_origin_and_checks_existing_schemas(engine):
+    migrations.migrate(engine, METADATA)
+    with engine.begin() as connection:
+        connection.execute(METADATA.tables["nodes"].insert().values(name="existing", agent_token_hash="old"))
+        connection.exec_driver_sql("DELETE FROM link42_schema_revisions WHERE revision = 5")
+        connection.exec_driver_sql("ALTER TABLE nodes DROP COLUMN agent_controller_url")
+        migrations.verify_existing_schema(migrations.sqlite_connection(connection), METADATA)
+    migrations.migrate(engine, METADATA)
+    with engine.begin() as connection:
+        assert connection.exec_driver_sql("SELECT name, agent_controller_url FROM nodes").one() == ("existing", None)
+        connection.exec_driver_sql("ALTER TABLE nodes DROP COLUMN agent_controller_url")
+        with pytest.raises(RuntimeError, match="missing Link42 schema fields in nodes: agent_controller_url"):
             migrations.verify_existing_schema(migrations.sqlite_connection(connection), METADATA)
 
 
@@ -105,6 +120,7 @@ def test_old_and_new_rows_serialize_after_timestamp_upgrade(engine, monkeypatch,
         ).all() == [
             (1, "legacy_schema"), (2, "monitor_targets_and_tasks"), (3, "legacy_timestamps"),
             (4, "connection_cleanups"),
+            (5, "node_controller_url"),
         ]
 
     with Session(engine) as db:
