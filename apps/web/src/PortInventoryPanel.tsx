@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { Check, ListChecks, Plus, Radar, RefreshCw, SlidersHorizontal, Trash2 } from "lucide-react";
-import { api, authRequests } from "./api";
+import { api, authRequests, revisionHeaders } from "./api";
 import { formatUserError } from "./errors";
 import { Field } from "./Fields";
 import { portInventoryEntryFormRule } from "./formRules";
@@ -12,6 +12,7 @@ import type { AgentTaskStatus, PortInventory, PortInventoryEntry, PortInventoryS
 
 type Props = {
   nodeId: number;
+  nodeRevision?: string | null;
   available: boolean;
   writes: LatestWrites<string>;
   saving: boolean;
@@ -26,7 +27,7 @@ const PAGE_SIZE = 10;
 type InventoryField = "range" | "create" | number | `delete:${number}` | `add:${string}`;
 
 export default function PortInventoryPanel({
-  nodeId, available, writes, saving, onDirtyChange, execute, notify, runAction, actionPending,
+  nodeId, nodeRevision, available, writes, saving, onDirtyChange, execute, notify, runAction, actionPending,
 }: Props) {
   const base = `/api/nodes/${nodeId}/port-inventory`;
   const active = useRef(false);
@@ -36,6 +37,8 @@ export default function PortInventoryPanel({
   const [editingId, setEditingId] = useState<number>();
   const [deleteId, setDeleteId] = useState<number>();
   const [drafts, setDrafts] = useState<Record<number, string>>({});
+  // 同一行的连续编辑按队列串行提交，后一次使用上一次实际保存的版本。
+  const revisions = useRef(new Map<number, string | null | undefined>());
   const submitted = useRef(new Map<number, { purpose: string }>());
   const [failures, setFailures] = useState<Partial<Record<InventoryField, string>>>({});
   const [savedRange, setSavedRange] = useState({ start: "", end: "" });
@@ -64,6 +67,7 @@ export default function PortInventoryPanel({
       if (cancelled) return;
       const data = await api<PortInventory>(base);
       if (cancelled) return;
+      revisions.current.clear();
       setEntries(data.entries);
       acceptRange(data.setting);
     }
@@ -131,7 +135,7 @@ export default function PortInventoryPanel({
   async function saveRange() {
     const range = parsePortRange(rangeDraft.start, rangeDraft.end);
     await writeInventory("range", `${base}/range`, "保存端口范围", async () => {
-      const saved = await api<PortInventorySetting>(`${base}/range`, { method: "PUT", body: JSON.stringify(range) });
+      const saved = await api<PortInventorySetting>(`${base}/range`, { method: "PUT", headers: revisionHeaders(nodeRevision), body: JSON.stringify(range) });
       if (active.current) acceptRange(saved);
     });
     if (!active.current) return;
@@ -156,7 +160,7 @@ export default function PortInventoryPanel({
     const label = manual ? "添加端口条目" : `登记 ${entry.protocol} ${entry.port} 记录`;
     await writeInventory(manual ? "create" : `add:${portKey(entry)}`, url, label, async () => {
       const created = await api<PortInventoryEntry>(`${base}/entries`, {
-        method: "POST",
+        method: "POST", headers: revisionHeaders(nodeRevision),
         body: JSON.stringify({
           protocol: entry.protocol, port: entry.port, purpose: entry.purpose || "", source: entry.source || "manual",
           detected_process: entry.detected_process, detected_pid: entry.detected_pid, detected_source: entry.detected_source,
@@ -199,7 +203,9 @@ export default function PortInventoryPanel({
     const version = { purpose };
     submitted.current.set(entry.id, version);
     void runAction(() => writeInventory(entry.id, url, `保存 ${entry.protocol} ${entry.port} 用途`, async () => {
-      const updated = await api<PortInventoryEntry>(url, { method: "PATCH", body: JSON.stringify({ purpose }) });
+      const headers = revisionHeaders(revisions.current.get(entry.id) ?? entry.revision);
+      const updated = await api<PortInventoryEntry>(url, { method: "PATCH", headers, body: JSON.stringify({ purpose }) });
+      revisions.current.set(entry.id, updated.revision);
       setEntries((current) => current?.map((item) => item.id === entry.id ? updated : item) ?? null);
       if (submitted.current.get(entry.id) === version) {
         setDrafts((current) => acknowledgePurpose(current, entry.id, purpose));
@@ -209,12 +215,13 @@ export default function PortInventoryPanel({
     });
   }
 
-  function deleteEntry({ id, protocol, port }: PortInventoryEntry) {
+  function deleteEntry({ id, protocol, port, revision }: PortInventoryEntry) {
     const url = `${base}/entries/${id}`;
     if (writes.has(url)) return;
     const key = `delete:${id}` as const;
     run(key, () => writeInventory(key, url, `删除 ${protocol} ${port} 记录`, async () => {
-      await api(url, { method: "DELETE" });
+      await api(url, { method: "DELETE", headers: revisionHeaders(revisions.current.get(id) ?? revision) });
+      revisions.current.delete(id);
       if (!active.current) return;
       setDeleteId(undefined);
       clearFailure(id);

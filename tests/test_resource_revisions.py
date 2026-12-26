@@ -227,3 +227,59 @@ def test_cross_origin_console_can_read_revisions_and_send_conditional_writes(bro
             **headers, **bound(snapshot), "X-Link42-CSRF": "1",
         })
         assert bound(result) != bound(snapshot)
+
+
+def test_token_revision_ignores_use_but_pins_all_mutations_and_recycled_ids(browser):
+    path = "/api/integrations/looking-glass/tokens"
+    payload = {"name": "reader", "scopes": ["looking_glass.nodes.read"]}
+    first = browser.post(path, json=payload).raise_for_status().json()
+    item = f"{path}/{first['id']}"
+    version = {INPUT: first["revision"]}
+    assert len(first["revision"]) == 64
+    with database.SessionLocal.begin() as db:
+        key = db.get(models.IntegrationApiKey, first["id"])
+        key.last_used_ip = "192.0.2.5"
+        key.last_used_at = utc_now()
+    assert browser.get(path).json()["items"][0]["revision"] == first["revision"]
+    rotated = browser.post(item + "/rotate", headers=version).raise_for_status().json()
+    assert rotated["revision"] != first["revision"]
+    stale(browser.patch(item, headers=version, json={"enabled": False}))
+    stale(browser.post(item + "/rotate", headers=version))
+    stale(browser.post(item + "/revoke", headers=version))
+    stale(browser.delete(item, headers=version))
+    new_version = {INPUT: rotated["revision"]}
+    browser.delete(item, headers=new_version).raise_for_status()
+    second = browser.post(path, json=payload).raise_for_status().json()
+    assert first["id"] == second["id"] and second["revision"] != rotated["revision"]
+    stale(browser.delete(item, headers=new_version))
+    assert browser.get(path).json()["items"][0]["enabled"]
+
+
+def test_plugin_action_checks_the_node_that_opened_the_editor(browser):
+    register(browser, capabilities=("node_plugin.bird",))
+    original = browser.get(NODE).json()["revision"]
+    browser.delete(NODE).raise_for_status()
+    register(browser, capabilities=("node_plugin.bird",))
+    assert browser.get(NODE).json()["revision"] != original
+    payload = {"files": [{"resource_key": "/etc/bird/bird.conf", "content": "router id 192.0.2.1;"}]}
+    stale(browser.post(NODE + "/plugins/bird/apply_many", json={"payload": payload}, headers={INPUT: original}))
+    with database.SessionLocal() as db:
+        assert db.scalar(select(func.count()).select_from(models.AgentTask)) == 0
+    browser.post(NODE + "/plugins/bird/apply_many", json={"payload": payload}).raise_for_status()
+
+
+def test_port_revision_protects_reused_entry_ids_and_other_editors(browser):
+    register(browser)
+    path = NODE + "/port-inventory/entries"
+    body = {"protocol": "TCP", "port": 5000}
+    original = browser.post(path, json=body).raise_for_status().json()
+    item = f"{path}/{original['id']}"
+    version = {INPUT: original["revision"]}
+    updated = browser.patch(item, json={"purpose": "first"}, headers=version).raise_for_status().json()
+    stale(browser.patch(item, json={"purpose": "second"}, headers=version))
+    latest = {INPUT: updated["revision"]}
+    browser.delete(item, headers=latest).raise_for_status()
+    replacement = browser.post(path, json=body).raise_for_status().json()
+    assert replacement["id"] == original["id"]
+    stale(browser.delete(item, headers=latest))
+    assert browser.get(NODE + "/port-inventory").json()["entries"] == [replacement]

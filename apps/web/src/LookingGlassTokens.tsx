@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Check, Copy, KeyRound, Pencil, Plus, RefreshCw, Trash2, X } from "lucide-react";
-import { api } from "./api";
+import { api, revisionHeaders } from "./api";
 import { useResource } from "./console/useResource";
 import { formatDateTime, parseApiDate } from "./dateTime";
 import { Field } from "./Fields";
@@ -134,7 +134,7 @@ export default function LookingGlassTokens({ active, pending, submit, notify }: 
     submit(async () => {
       const body = JSON.stringify(tokenSettings(values, editing));
       if (editing) {
-        const updated = await api<Token>(`${path}/${editing.id}`, { method: "PATCH", body });
+        const updated = await api<Token>(`${path}/${editing.id}`, { method: "PATCH", body, headers: revisionHeaders(editing.revision) });
         accept(updated);
         if (revealed?.id === updated.id) setRevealed({ ...revealed, name: updated.name });
         edit(undefined);
@@ -150,16 +150,17 @@ export default function LookingGlassTokens({ active, pending, submit, notify }: 
   async function apply() {
     if (!confirm) return;
     const { token, action } = confirm;
+    const headers = revisionHeaders(token.revision);
     const url = `${path}/${token.id}`;
     if (action === "rotate") {
       const status = tokenStatus(token);
       if (status.expired || status.invalid) throw new Error("请先编辑令牌并设置有效的过期时间。");
-      reveal(await api<LookingGlassApiTokenCreateResult>(url + "/rotate", { method: "POST" }));
+      reveal(await api<LookingGlassApiTokenCreateResult>(url + "/rotate", { method: "POST", headers }));
     } else {
       if (action === "delete") {
-        await api(url, { method: "DELETE" });
+        await api(url, { method: "DELETE", headers });
         tokens.patch(({ items }) => ({ items: items.filter((item) => item.id !== token.id) }));
-      } else accept(await api<Token>(url + "/revoke", { method: "POST" }));
+      } else accept(await api<Token>(url + "/revoke", { method: "POST", headers }));
       if (revealed?.id === token.id) setRevealed(null);
     }
     setConfirm(null);

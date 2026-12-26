@@ -70,17 +70,12 @@ export function clearSubmittedKey(form: HTMLFormElement, submitted: FormData, na
 }
 
 // 从表单中读取并组装 udp2raw 配置。
-function readUdp2RawForm(
-  form: FormData,
-  localListenPort?: number | null,
-  peerListenPort?: number | null,
-): Record<string, unknown> | null {
+function readUdp2RawForm(form: FormData): Record<string, unknown> | null {
   const enabled = form.get("udp2raw_enabled") === "on" || form.get("udp2raw_enabled_state") === "on";
   if (!enabled) return null;
   const serverSide = String(form.get("udp2raw_server_side") || "peer");
-  const serverForwardPort =
-    optionalInt(form.get("udp2raw_server_forward_port"), "udp2raw 服务端转发目的端口") ??
-    (serverSide === "local" ? localListenPort ?? null : peerListenPort ?? null);
+  // 空值跟随服务端监听端口。仅显式填写时才固定转发端口。
+  const serverForwardPort = optionalInt(form.get("udp2raw_server_forward_port"), "udp2raw 服务端转发目的端口");
   return {
     enabled: true,
     server_side: serverSide,
@@ -141,7 +136,7 @@ export function managedInterfacePayload(form: FormData, middleware: "udp2raw" | 
     local_peer_custom_config: formText(form, "local_peer_custom_config") || null,
     peer_interface_custom_config: formText(form, "peer_interface_custom_config") || null,
     peer_peer_custom_config: formText(form, "peer_peer_custom_config") || null,
-    udp2raw: middleware === "udp2raw" ? readUdp2RawForm(form, localPort, peerPort) : null,
+    udp2raw: middleware === "udp2raw" ? readUdp2RawForm(form) : null,
     mimic: middleware === "mimic" ? readMimicForm(form) : null,
   };
 }

@@ -123,8 +123,12 @@ describe("双端 WireGuard 表单", () => {
       local_interface_name: "wg-l", peer_interface_name: "wg-r", persistent_keepalive: 0,
       local_endpoint_host: "192.0.2.1", peer_endpoint_host: "192.0.2.2",
       local_endpoint_port: 61001, peer_endpoint_port: 61002,
-      udp2raw: { password: null, server_connect_host: "203.0.113.5", server_forward_port: 51820 }, mimic: null,
+      udp2raw: { password: null, server_connect_host: "203.0.113.5", server_forward_port: null }, mimic: null,
     });
+    values.set("peer_listen_port", "51000");
+    expect(managedInterfacePayload(values, "udp2raw").udp2raw).toMatchObject({ server_forward_port: null });
+    values.set("udp2raw_server_forward_port", "51820");
+    expect(managedInterfacePayload(values, "udp2raw").udp2raw).toMatchObject({ server_forward_port: 51820 });
     expect(managedInterfacePayload(values, "none").udp2raw).toBeNull();
   });
 

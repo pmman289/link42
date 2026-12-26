@@ -353,8 +353,7 @@ def claim_ready_tasks(
             item.id: (item.type, item.queue, item.priority)
             for item in page if (
                 supported_types[item.type] or item.type in {"agent.self_upgrade", "middleware.install"}
-                or (item.bound and item.type in AGENT_MUTATING_TASKS
-                    and item.type.startswith(("wireguard.", "gre.", "middleware.")))
+                or (item.bound and item.type in AGENT_MUTATING_TASKS)
             )
         }
         if not eligible:

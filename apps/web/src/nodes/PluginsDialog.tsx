@@ -1,6 +1,6 @@
 import { lazy, useEffect, useMemo, useState, useSyncExternalStore, type KeyboardEvent } from "react";
 import { Plug, X } from "lucide-react";
-import { api } from "../api";
+import { api, revisionHeaders } from "../api";
 import { AsyncPanel } from "../AsyncPanel";
 import { Modal } from "../console/Modal";
 import { useNetwork } from "../console/useNetwork";
@@ -19,6 +19,7 @@ export default function PluginsDialog({ node, plugins, theme, close }: Props) {
   const notify = useNotify();
   const { run, pending } = useOperations(true);
   const requests = useMemo(() => new RequestGeneration(), []);
+  const [revision] = useState(node.revision);
   const [error, showError] = useState("");
   const [dirty, setDirty] = useState(false);
   const savingPorts = useSyncExternalStore(portWrites.subscribe, portWrites.size) > 0;
@@ -42,7 +43,7 @@ export default function PluginsDialog({ node, plugins, theme, close }: Props) {
     try {
       return await requests.run(async (current) => {
         const result = await api<NodePluginActionResult>(`/api/nodes/${node.id}/plugins/${active.type}/${action}`, {
-          method: "POST", body: JSON.stringify({ payload }),
+          method: "POST", headers: revisionHeaders(revision), body: JSON.stringify({ payload }),
         });
         current();
         const task = await pollAgentTask(result.task_id, current, { immediate: true });
@@ -123,7 +124,7 @@ export default function PluginsDialog({ node, plugins, theme, close }: Props) {
         )}
         {tab === "port-inventory" && (
           <AsyncPanel name="端口台账">
-            <PortInventoryPanel nodeId={node.id} writes={portWrites} available={available}
+            <PortInventoryPanel nodeId={node.id} nodeRevision={revision} writes={portWrites} available={available}
               saving={savingPorts} onDirtyChange={setDirty}
               execute={(payload) => execute("scan", payload)} notify={notify}
               runAction={(operation, key) => run(key, operation)} actionPending={pending} />

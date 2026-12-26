@@ -93,6 +93,7 @@ class PortInventoryEntryRead(PortInventoryEntryBase):
     """端口台账条目响应。"""
 
     id: int
+    revision: str | None = None
     node_id: int
     created_at: datetime
     updated_at: datetime

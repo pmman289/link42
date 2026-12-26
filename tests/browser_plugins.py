@@ -129,12 +129,18 @@ def test_managed_icmp_link_preserves_ipv6_server_and_secret(panel, axe_script):
     expect(button(dialog, "保存并下发双方配置")).to_be_enabled()
     expect(password).to_have_value("")
     expect(mode).to_have_value("icmp")
-    expect(dialog.locator("[name=udp2raw_server_forward_port]")).to_have_value("51002")
+    expect(dialog.locator("[name=udp2raw_server_forward_port]")).to_have_value("")
+    assert created.value.request.post_data_json["udp2raw"]["server_forward_port"] is None
+    with main.SessionLocal() as db:
+        initial = db.query(models.AgentTask).filter_by(node_id=2, type="middleware.udp2raw.apply").one()
+        assert initial.payload["remote_port"] == 51002
+    dialog.locator("[name=peer_listen_port]").fill("51003")
     dialog.locator("[name=udp2raw_client_listen_port]").fill("23002")
     path = f"/api/wireguard/configs/{created.value.json()['local_interface']['id']}/managed-link"
     with page.expect_response(write_to(path, "PATCH")) as saved:
         button(dialog, "保存并下发双方配置").click()
     assert saved.value.request.post_data_json["udp2raw"]["password"] is None
+    assert saved.value.request.post_data_json["udp2raw"]["server_forward_port"] is None
     data = saved.value.json()
     assert data["middleware"]["has_password"] and "password" not in data["middleware"]
     assert data["local_peer"]["endpoint_host"] == "127.0.0.1"
@@ -152,6 +158,7 @@ def test_managed_icmp_link_preserves_ipv6_server_and_secret(panel, axe_script):
         assert client.payload["listen_port"] == 23002
         assert client.payload["remote_host"] == listener.payload["listen_host"] == server
         assert client.payload["remote_port"] == listener.payload["listen_port"] == 51002
+        assert listener.payload["remote_port"] == 51003
     page.reload()
     select_node(page, "上海")
     page.locator(".connectionOpen", has_text="wg-hz").click()

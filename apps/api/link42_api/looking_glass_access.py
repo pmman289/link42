@@ -17,6 +17,7 @@ from .database_results import affected_rows
 from .looking_glass_permissions import LOOKING_GLASS_BIRD_ROUTE_SCOPE as LOOKING_GLASS_BIRD_ROUTE_SCOPE
 from .looking_glass_permissions import LOOKING_GLASS_NODE_READ_SCOPE as LOOKING_GLASS_NODE_READ_SCOPE
 from .looking_glass_permissions import key_active
+from .revisions import token_revision
 from .web_access import request_source_ip
 from .web_sessions import bearer_token_from_request
 
@@ -83,8 +84,14 @@ def require_looking_glass_scope(api_key: models.IntegrationApiKey, scope: str) -
         raise api_error(403, "permission_denied", "API Token 缺少访问权限")
 
 
+def token_metadata(api_key: models.IntegrationApiKey) -> schemas.IntegrationApiTokenRead:
+    result = schemas.IntegrationApiTokenRead.model_validate(api_key)
+    result.revision = token_revision(api_key)
+    return result
+
+
 def token_read_with_plaintext(api_key: models.IntegrationApiKey, token: str) -> schemas.IntegrationApiTokenCreateResult:
     """生成包含一次性明文 Token 的管理端响应。"""
 
-    base = schemas.IntegrationApiTokenRead.model_validate(api_key).model_dump()
+    base = token_metadata(api_key).model_dump()
     return schemas.IntegrationApiTokenCreateResult(**base, token=token)

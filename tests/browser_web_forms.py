@@ -68,6 +68,7 @@ def test_settings_and_token_lifecycle(panel):
     dialog.get_by_label("启用令牌", exact=True).uncheck()
     with page.expect_response(write_to(path, "PATCH")) as updated:
         button(dialog, "保存令牌设置").click()
+    assert updated.value.request.headers["x-link42-if-revision"] == created["revision"]
     assert updated.value.request.post_data_json == {
         "name": "路由查询", "expires_at": None, "enabled": False, "scopes": ["looking_glass.bird.route"],
     }

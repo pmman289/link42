@@ -28,6 +28,19 @@ def succeed(db, task_id, **result):
     assert agent.agent_task_result(task_id, report, db) == {"status": "recorded"}
 
 
+@pytest.mark.parametrize("operation", ["validate", "apply", "apply_many"])
+def test_bird_write_cannot_outlive_the_authorized_capability(db, operation):
+    kind = f"node_plugin.bird.{operation}"
+    task = pending(kind, path="bgp.conf", content="test configuration")
+    task.dedup_key = f"bird:{operation}:fixture"
+    db.add(task)
+    db.commit()
+    assert not poll(db, capabilities=["wireguard"])
+    assert task.status == "failed" and kind in task.result["error"]
+    assert not poll(db, capabilities=["wireguard", "node_plugin.bird"])
+    assert task.status == "failed"
+
+
 def test_legacy_wireguard_defaults_stop_at_first_explicit_snapshot(db):
     node = db.get(models.Node, 1)
     node.agent_version = node.agent_protocol_version = None

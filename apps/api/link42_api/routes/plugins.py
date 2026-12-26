@@ -60,10 +60,13 @@ def request_node_plugin_action(
     action: str,
     payload: schemas.NodePluginActionRequest,
     db: Session = Depends(get_db),
+    revision: RevisionHeader = None,
 ) -> schemas.NodePluginActionResult:
     """创建节点插件任务。"""
 
     node = lock_node(db, node_id)
+    if revision is not None:
+        check_revision(revision, node_revision(node))
     plugin = get_node_plugin(plugin_type)
     if plugin is None:
         raise HTTPException(status_code=404, detail="plugin not found")

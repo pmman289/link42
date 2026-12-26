@@ -41,6 +41,15 @@ def check_revision(expected: str | None, current: str) -> None:
         raise HTTPException(status_code=412, detail="resource revision changed")
 
 
+def token_revision(token: models.IntegrationApiKey) -> str:
+    """绑定令牌身份和授权设置，正常调用产生的使用时间与地址不使草稿失效。"""
+
+    return resource_revision(
+        "integration-token", token.id, token.created_at, token.token_prefix, token.token_hash,
+        token.name, token.scopes, token.enabled, token.expires_at, token.revoked_at,
+    )
+
+
 def node_revision(node: models.Node) -> str:
     """节点登记信息与凭据影响编辑和删除。心跳以及拓扑上的拖动不改变版本。"""
 

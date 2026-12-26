@@ -334,6 +334,7 @@ export type PortInventorySetting = {
 };
 
 export type PortInventoryEntry = {
+  revision?: string | null;
   id: number;
   node_id: number;
   protocol: "TCP" | "UDP";
@@ -407,6 +408,7 @@ export type BrandingSettings = {
 };
 
 export type LookingGlassApiToken = {
+  revision?: string | null;
   id: number;
   name: string;
   token_prefix: string;

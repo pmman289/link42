@@ -6,6 +6,7 @@ from sqlalchemy.orm import Session
 
 from . import models, schemas
 from .database import ensure_sqlite_transaction, get_db
+from .revisions import RevisionHeader, check_revision, node_revision, resource_revision
 from .schemas.validation import PathId
 from .write_conflicts import commit_unique_or_conflict, flush_unique_or_conflict
 
@@ -14,19 +15,30 @@ Entry = models.PortInventoryEntry
 Setting = models.PortInventorySetting
 
 
-def _lock_node(db: Session, node_id: int) -> None:
+def _entry_read(entry: Entry) -> schemas.PortInventoryEntryRead:
+    result = schemas.PortInventoryEntryRead.model_validate(entry)
+    result.revision = resource_revision("port-entry", result.model_dump(exclude={"revision"}))
+    return result
+
+
+def _lock_node(db: Session, node_id: int, revision: str | None = None) -> None:
     """同一节点的范围修改和条目写入共享校验边界。"""
 
     ensure_sqlite_transaction(db, immediate=True)
-    if db.scalar(select(models.Node.id).where(models.Node.id == node_id).with_for_update()) is None:
+    node = db.scalar(select(models.Node).where(models.Node.id == node_id).with_for_update())
+    if node is None:
         raise HTTPException(status_code=404, detail="node not found")
+    if revision is not None:
+        check_revision(revision, node_revision(node))
 
 
-def _require_entry(db: Session, node_id: int, entry_id: int) -> Entry:
+def _require_entry(db: Session, node_id: int, entry_id: int, revision: str | None) -> Entry:
     _lock_node(db, node_id)
     entry = db.scalar(select(Entry).where(Entry.id == entry_id, Entry.node_id == node_id))
     if entry is None:
         raise HTTPException(status_code=404, detail="port entry not found")
+    if revision is not None:
+        check_revision(revision, _entry_read(entry).revision or "")
     return entry
 
 
@@ -58,7 +70,7 @@ def get_port_inventory(node_id: PathId, q: str | None = None, db: Session = Depe
         query = query.where(or_(*(column.icontains(keyword, autoescape=True) for column in columns)))
     return schemas.PortInventoryRead(
         setting=schemas.PortInventorySettingRead(range_start=setting.range_start, range_end=setting.range_end),
-        entries=list(db.scalars(query.order_by(Entry.port, Entry.protocol))),
+        entries=[_entry_read(item) for item in db.scalars(query.order_by(Entry.port, Entry.protocol))],
     )
 
 
@@ -67,10 +79,11 @@ def update_port_inventory_range(
     node_id: PathId,
     payload: schemas.PortInventorySettingUpdate,
     db: Session = Depends(get_db),
+    revision: RevisionHeader = None,
 ) -> schemas.PortInventorySettingRead:
     """缩小范围时保留历史条目。"""
 
-    _lock_node(db, node_id)
+    _lock_node(db, node_id, revision)
     if payload.range_start > payload.range_end:
         raise HTTPException(status_code=400, detail="range_start must be less than or equal to range_end")
     setting = db.scalar(select(Setting).where(Setting.node_id == node_id))
@@ -87,7 +100,7 @@ def _save_entry(db: Session, entry: Entry) -> schemas.PortInventoryEntryRead:
     """固定本次写入的响应，避免提交后读到下一次修改。"""
 
     flush_unique_or_conflict(db, "port entry already exists")
-    result = schemas.PortInventoryEntryRead.model_validate(entry)
+    result = _entry_read(entry)
     commit_unique_or_conflict(db, "port entry already exists")
     return result
 
@@ -97,10 +110,11 @@ def create_port_inventory_entry(
     node_id: PathId,
     payload: schemas.PortInventoryEntryCreate,
     db: Session = Depends(get_db),
+    revision: RevisionHeader = None,
 ) -> schemas.PortInventoryEntryRead:
     """以节点、协议和端口的数据库唯一约束处理并发添加。"""
 
-    _lock_node(db, node_id)
+    _lock_node(db, node_id, revision)
     _validate_port(db, node_id, payload.port)
     entry = Entry(node_id=node_id, **payload.model_dump())
     db.add(entry)
@@ -113,10 +127,11 @@ def update_port_inventory_entry(
     entry_id: PathId,
     payload: schemas.PortInventoryEntryUpdate,
     db: Session = Depends(get_db),
+    revision: RevisionHeader = None,
 ) -> schemas.PortInventoryEntryRead:
     """允许修改范围外旧条目的备注，修改协议或端口仍按当前范围校验。"""
 
-    entry = _require_entry(db, node_id, entry_id)
+    entry = _require_entry(db, node_id, entry_id, revision)
     data = payload.model_dump(exclude_unset=True)
     port = data.get("port", entry.port)
     if port != entry.port or data.get("protocol", entry.protocol) != entry.protocol:
@@ -127,9 +142,11 @@ def update_port_inventory_entry(
 
 
 @router.delete("/entries/{entry_id}")
-def delete_port_inventory_entry(node_id: PathId, entry_id: PathId, db: Session = Depends(get_db)) -> dict[str, str]:
+def delete_port_inventory_entry(
+    node_id: PathId, entry_id: PathId, db: Session = Depends(get_db), revision: RevisionHeader = None,
+) -> dict[str, str]:
     """仅允许删除当前节点的记录。"""
 
-    db.delete(_require_entry(db, node_id, entry_id))
+    db.delete(_require_entry(db, node_id, entry_id, revision))
     db.commit()
     return {"status": "deleted"}
