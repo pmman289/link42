@@ -25,8 +25,10 @@ from ..node_runtime import (
     agent_satisfies_task,
     is_node_online,
     json_object,
+    lock_authenticated_agent,
+    lock_poll_node,
     record_agent_metadata,
-    require_agent,
+    require_poll_identity,
     touch_node_heartbeat,
 )
 from ..schemas.validation import PathId
@@ -38,7 +40,7 @@ from ..task_lifecycle import (
     fail_active_task,
     normalize_agent_task_report,
 )
-from ..task_queue import claim_ready_tasks
+from ..task_queue import claim_ready_tasks, prefetch_task_candidates
 from ..task_summary import summarize_agent_task
 
 router = APIRouter(tags=["Agent"])
@@ -52,7 +54,7 @@ AGENT_TASK_POLL_SCAN_LIMIT = 50
 @router.post("/api/agent/register")
 def agent_register(payload: schemas.AgentRegisterRequest, db: Session = Depends(get_db)) -> dict[str, str]:
     """Agent 首次注册或重新注册节点信息。"""
-    node = require_agent(db, payload.node_id, payload.token)
+    node = lock_authenticated_agent(db, payload.node_id, payload.token)
     previous_status = node.status
     previous_version = node.agent_version
     previous_capabilities = sorted(node.agent_capabilities or [])
@@ -81,7 +83,7 @@ def agent_register(payload: schemas.AgentRegisterRequest, db: Session = Depends(
 @router.post("/api/agent/heartbeat")
 def agent_heartbeat(payload: schemas.AgentHeartbeatRequest, db: Session = Depends(get_db)) -> dict[str, str]:
     """Agent 心跳，用于更新节点在线状态。"""
-    node = require_agent(db, payload.node_id, payload.token)
+    node = lock_authenticated_agent(db, payload.node_id, payload.token)
     was_online = is_node_online(node)
     previous_seen = node.last_seen_at
     record_agent_metadata(db, node, payload)
@@ -104,15 +106,18 @@ def agent_heartbeat(payload: schemas.AgentHeartbeatRequest, db: Session = Depend
 @router.post("/api/agent/tasks/poll", response_model=schemas.AgentPollResponse)
 def agent_poll(payload: schemas.AgentPollRequest, db: Session = Depends(get_db)) -> schemas.AgentPollResponse:
     """Agent 轮询待执行任务，并把任务标记为 running。"""
-    node = require_agent(db, payload.node_id, payload.token)
+    token_hash, has_pending = require_poll_identity(db, payload.node_id, payload.token)
+    candidates = (
+        prefetch_task_candidates(db, payload.node_id, AGENT_TASK_POLL_SCAN_LIMIT) if has_pending else iter(())
+    )
+    node, has_running, has_deadlines = lock_poll_node(db, payload.node_id, token_hash)
     record_agent_metadata(db, node, payload)
     now = utc_now()
-    touch_node_heartbeat(node, now)
-    expired_count = expire_stale_running_agent_tasks(db, node_id=payload.node_id, now=now)
-    expired_pending_count = expire_overdue_pending_agent_tasks(db, node_id=payload.node_id, now=now)
+    expired_count = expire_stale_running_agent_tasks(db, node_id=node.id, now=now) if has_running else 0
+    expired_pending_count = expire_overdue_pending_agent_tasks(db, node_id=node.id, now=now) if has_deadlines else 0
     tasks = claim_ready_tasks(
         db, node, now, agent_satisfies_task,
-        batch_size=AGENT_TASK_POLL_BATCH_SIZE, page_size=AGENT_TASK_POLL_SCAN_LIMIT,
+        candidates=candidates, has_running=has_running, batch_size=AGENT_TASK_POLL_BATCH_SIZE,
     )
     # 提交后 ORM 对象会过期；在同一事务中固定本轮领取的正文和日志摘要。
     response = schemas.AgentPollResponse(tasks=[
@@ -122,10 +127,11 @@ def agent_poll(payload: schemas.AgentPollRequest, db: Session = Depends(get_db))
     db.commit()
     if tasks:
         logger.info(
-            "Agent 拉取任务 node_id=%s count=%d expired_running=%d tasks=%s",
+            "Agent 拉取任务 node_id=%s count=%d expired_running=%d expired_pending=%d tasks=%s",
             payload.node_id,
             len(tasks),
-            expired_count + expired_pending_count,
+            expired_count,
+            expired_pending_count,
             summaries,
         )
     elif expired_count or expired_pending_count:
@@ -147,8 +153,8 @@ def agent_task_result(
     db: Session = Depends(get_db),
 ) -> dict[str, str]:
     """Agent 上报任务执行结果，并更新相关 Change Plan 状态。"""
-    require_agent(db, payload.node_id, payload.token)
-    task = db.get(models.AgentTask, task_id)
+    lock_authenticated_agent(db, payload.node_id, payload.token)
+    task = db.get(models.AgentTask, task_id, populate_existing=True)
     if task is None or task.node_id != payload.node_id:
         raise HTTPException(status_code=404, detail="task not found")
     try:
@@ -222,7 +228,7 @@ def agent_link_monitor_poll(
 ) -> schemas.AgentLinkMonitorPollResponse:
     """Agent 拉取当前到期的链路监测目标。"""
 
-    node = require_agent(db, payload.node_id, payload.token)
+    node = lock_authenticated_agent(db, payload.node_id, payload.token)
     record_agent_metadata(db, node, payload)
     now = utc_now()
     touch_node_heartbeat(node, now)
@@ -247,7 +253,7 @@ def agent_link_monitor_result(
 ) -> dict[str, str]:
     """Agent 上报链路监测结果。"""
 
-    require_agent(db, payload.node_id, payload.token)
+    lock_authenticated_agent(db, payload.node_id, payload.token)
     recorded_count, failed_count = record_monitor_results(db, payload.node_id, payload.results, utc_now())
     db.commit()
     if failed_count:

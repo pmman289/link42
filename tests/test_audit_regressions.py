@@ -1049,7 +1049,7 @@ def test_monitor_result_rejects_invalid_latency(value):
 
 
 def test_monitor_result_clamps_future_timestamp(session, monkeypatch):
-    monkeypatch.setattr("link42_api.routes.agent.require_agent", lambda db, node_id, token: db.get(models.Node, node_id))
+    monkeypatch.setattr("link42_api.routes.agent.lock_authenticated_agent", lambda db, node_id, token: db.get(models.Node, node_id))
     node = models.Node(name="monitor-node", agent_token_hash="hash")
     session.add(node)
     session.flush()
@@ -1070,7 +1070,7 @@ def test_monitor_result_clamps_future_timestamp(session, monkeypatch):
 
 
 def test_monitor_result_replay_is_idempotent(session, monkeypatch):
-    monkeypatch.setattr("link42_api.routes.agent.require_agent", lambda db, node_id, token: db.get(models.Node, node_id))
+    monkeypatch.setattr("link42_api.routes.agent.lock_authenticated_agent", lambda db, node_id, token: db.get(models.Node, node_id))
     node = models.Node(name="monitor-replay", agent_token_hash="hash")
     session.add(node)
     session.flush()
@@ -1092,7 +1092,7 @@ def test_monitor_result_duplicate_timestamp_within_batch_is_idempotent(session, 
     """同一批次重复结果不能绕过禁用 autoflush 的重放去重。"""
 
     session.autoflush = False
-    monkeypatch.setattr("link42_api.routes.agent.require_agent", lambda db, node_id, token: db.get(models.Node, node_id))
+    monkeypatch.setattr("link42_api.routes.agent.lock_authenticated_agent", lambda db, node_id, token: db.get(models.Node, node_id))
     node = models.Node(name="monitor-batch-replay", agent_token_hash="hash")
     session.add(node)
     session.flush()

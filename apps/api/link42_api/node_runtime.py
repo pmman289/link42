@@ -4,16 +4,19 @@ from __future__ import annotations
 
 import logging
 from datetime import datetime, timedelta
-from typing import Any
+from typing import Any, NamedTuple
 
 from fastapi import HTTPException
 from link42_common.connection_types import TASK_REQUIREMENTS
 from link42_common.security import verify_token
 from link42_common.time import utc_now
+from sqlalchemy import Integer, bindparam, select, update
 from sqlalchemy.orm import Session
 
 from . import models, schemas
 from .config import settings
+from .database import ensure_sqlite_transaction
+from .database_results import affected_rows
 from .node_tasks import lock_node
 from .schemas.agent import AgentMetadata
 from .upgrade_progress import observe_upgrade
@@ -27,13 +30,90 @@ def json_object(value: Any) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
 
+def _invalid_agent(node_id: int) -> HTTPException:
+    logger.warning("Agent 鉴权失败 node_id=%s", node_id)
+    return HTTPException(status_code=401, detail="invalid agent credentials")
+
+
 def require_agent(db: Session, node_id: int, token: str) -> models.Node:
     """校验 Agent 身份，并返回对应节点。"""
-    node = db.get(models.Node, node_id)
+    node = db.get(models.Node, node_id, populate_existing=True)
     if node is None or not verify_token(token, node.agent_token_hash):
-        logger.warning("Agent 鉴权失败 node_id=%s", node_id)
-        raise HTTPException(status_code=401, detail="invalid agent credentials")
+        raise _invalid_agent(node_id)
     return node
+
+
+class PollState(NamedTuple):
+    node: models.Node
+    has_running: bool
+    has_pending_deadlines: bool
+
+
+# 轮询的固定语句只构建一次。预读凭据时不解码平台和能力快照，队列非空才取候选页。
+_AGENT_ID = bindparam("agent_node_id", type_=Integer)
+_NODE_MATCH = models.Node.id == _AGENT_ID
+_AUTHENTICATED_NODE = _NODE_MATCH & (models.Node.agent_token_hash == bindparam("verified_hash"))
+_AGENT_TOKEN = select(models.Node.agent_token_hash).where(_NODE_MATCH)
+_LOCKED_AGENT = (
+    select(models.Node).where(_AUTHENTICATED_NODE).with_for_update().execution_options(populate_existing=True)
+)
+_NODE_TASKS = select(models.AgentTask.id).where(models.AgentTask.node_id == _AGENT_ID)
+_PENDING = _NODE_TASKS.where(models.AgentTask.status == "pending")
+_POLL_IDENTITY = select(models.Node.agent_token_hash, _PENDING.exists()).where(_NODE_MATCH)
+_POLL_STATUS = (
+    models.Node,
+    _NODE_TASKS.where(models.AgentTask.status == "running").exists(),
+    _PENDING.where(models.AgentTask.deadline_at.is_not(None)).exists(),
+)
+_POLL_HEARTBEAT = (
+    update(models.Node)
+    .where(_AUTHENTICATED_NODE)
+    .values(status="online", last_seen_at=bindparam("poll_time"))
+    .execution_options(synchronize_session=False, populate_existing=True)
+)
+_POLL_RETURNING = _POLL_HEARTBEAT.returning(*_POLL_STATUS)
+_POLL_REFRESH = select(*_POLL_STATUS).where(_NODE_MATCH).execution_options(populate_existing=True)
+
+
+def lock_authenticated_agent(db: Session, node_id: int, token: str) -> models.Node:
+    """注册、心跳和回报先拒绝无效凭据，取得写锁后再按原身份读取节点。"""
+
+    token_hash = db.scalar(_AGENT_TOKEN, {"agent_node_id": node_id})
+    if token_hash is None or not verify_token(token, token_hash):
+        raise _invalid_agent(node_id)
+    ensure_sqlite_transaction(db, immediate=True)
+    node = db.scalar(_LOCKED_AGENT, {"agent_node_id": node_id, "verified_hash": token_hash})
+    if node is None:
+        raise _invalid_agent(node_id)
+    return node
+
+
+def require_poll_identity(db: Session, node_id: int, token: str) -> tuple[str, bool]:
+    """只返回已验证的令牌摘要及队列提示，最终领取必须复核两者。"""
+
+    row = db.execute(_POLL_IDENTITY, {"agent_node_id": node_id}).one_or_none()
+    if row is None or not verify_token(token, row[0]):
+        raise _invalid_agent(node_id)
+    return row[0], row[1]
+
+
+def lock_poll_node(db: Session, node_id: int, token_hash: str) -> PollState:
+    """以已验证的令牌写心跳，持锁读取当前节点状态和需要复查的队列。"""
+
+    # 只探测有无截止时间。在取得写锁后再取当前时间，避免等待期间过期的任务被领取。
+    params = {"agent_node_id": node_id, "verified_hash": token_hash, "poll_time": utc_now()}
+    # SQLite 先获得写锁再读取队列。行锁数据库的单条语句可能沿用等待前的快照。
+    dialect = db.get_bind().dialect
+    if dialect.name == "sqlite" and dialect.update_returning:
+        row = db.execute(_POLL_RETURNING, params).one_or_none()
+    else:
+        if affected_rows(db.execute(_POLL_HEARTBEAT, params)) != 1:
+            raise _invalid_agent(node_id)
+        row = db.execute(_POLL_REFRESH, {"agent_node_id": node_id}).one_or_none()
+    if row is None:
+        # 轮换令牌、退役或复用节点 ID 后，旧请求均不得领取任务或覆盖节点状态。
+        raise _invalid_agent(node_id)
+    return PollState(*row)
 
 
 def is_node_online(node: models.Node, now: datetime | None = None) -> bool:

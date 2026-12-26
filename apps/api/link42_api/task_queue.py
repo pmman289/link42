@@ -153,8 +153,8 @@ def enqueue_config_task(
     return True, task
 
 
-def _candidate_pages(db: Session, node_id: int, page_size: int) -> Iterator[list[models.AgentTask]]:
-    """按队列、优先级、ID 游标翻页，跳过被阻塞的队首且不因状态变化漏行。"""
+def prefetch_task_candidates(db: Session, node_id: int, page_size: int) -> Iterator[list[models.AgentTask]]:
+    """在心跳写锁前预读首页索引字段，其余页按队列、优先级、ID 游标延迟读取。"""
 
     task = models.AgentTask
     order = (task.queue == "query", task.priority, task.id)
@@ -165,14 +165,17 @@ def _candidate_pages(db: Session, node_id: int, page_size: int) -> Iterator[list
         .order_by(*order)
         .limit(page_size)
     )
-    page = list(db.scalars(query))
-    while page:
-        last = page[-1]
-        cursor = (last.queue == "query", last.priority, last.id)
-        yield page
-        if len(page) < page_size:
-            break
-        page = list(db.scalars(query.where(tuple_(*order) > tuple_(*cursor))))
+
+    def pages(page: list[models.AgentTask]) -> Iterator[list[models.AgentTask]]:
+        while page:
+            last = page[-1]
+            cursor = (last.queue == "query", last.priority, last.id)
+            yield page
+            if len(page) < page_size:
+                break
+            page = list(db.scalars(query.where(tuple_(*order) > tuple_(*cursor))))
+
+    return pages(list(db.scalars(query)))
 
 
 def _valid_payload(db: Session, task: models.AgentTask, now: datetime) -> bool:
@@ -241,18 +244,19 @@ def claim_ready_tasks(
     now: datetime,
     supported: Callable[[models.Node, str], bool],
     *,
+    candidates: Iterator[list[models.AgentTask]],
+    has_running: bool,
     batch_size: int,
-    page_size: int,
 ) -> list[models.AgentTask]:
     """先筛选能力，再锁定并核对当前快照，只返回本轮真正领取的任务。"""
 
     if node.agent_update_status in WAITING_FOR_RESTART:
         return []
     tasks: list[models.AgentTask] = []
-    running: _RunningWork | None = None
-    for page in _candidate_pages(db, node.id, page_size):
-        eligible_ids = [task.id for task in page if supported(node, task.type)]
-        if not eligible_ids:
+    running = None if has_running else _RunningWork()
+    for page in candidates:
+        eligible = {task.id: (task.type, task.queue) for task in page if supported(node, task.type)}
+        if not eligible:
             continue
         # SQLite 在心跳写入后持有写锁。其他数据库通过 FOR UPDATE 保护依赖与领取。
         db.flush()
@@ -264,7 +268,7 @@ def claim_ready_tasks(
         current = db.scalars(
             select(models.AgentTask)
             .where(
-                models.AgentTask.id.in_(eligible_ids),
+                models.AgentTask.id.in_(eligible.keys()),
                 models.AgentTask.node_id == node.id,
                 models.AgentTask.status == "pending",
             )
@@ -272,9 +276,12 @@ def claim_ready_tasks(
             .execution_options(populate_existing=True)
         )
         by_id = {task.id: task for task in current}
-        for task_id in eligible_ids:
+        for task_id, expected in eligible.items():
             task = by_id.get(task_id)
-            if task is None or not _valid_payload(db, task, now) or not is_task_ready_for_poll(db, task, now):
+            # 不能沿用预读时另一类任务的能力或查询授权。
+            if task is None or (task.type, task.queue) != expected:
+                continue
+            if not _valid_payload(db, task, now) or not is_task_ready_for_poll(db, task, now):
                 continue
             upgrade = task.type == "agent.self_upgrade"
             if upgrade and (tasks or running.busy):
