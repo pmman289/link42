@@ -32,6 +32,7 @@ from .wireguard_files import (
 )
 from .wireguard_rename import preserve_rename_source, require_known_service_state, wireguard_running
 from .wireguard_uci import UciGuard
+from .openwrt_network import uci_execution_command
 from .service_manager import (
     DirectWgQuickManager,
     OpenRCServiceManager,
@@ -986,7 +987,7 @@ def run_command(
     logger.debug("执行系统命令 command=%s timeout=%s allow_failure=%s", safe_command, effective_timeout, allow_failure)
     try:
         bounded = run_bounded_command(
-            command,
+            uci_execution_command(command),
             timeout=effective_timeout,
             output_limit=MAX_COMMAND_OUTPUT_BYTES,
             env=effective_env,

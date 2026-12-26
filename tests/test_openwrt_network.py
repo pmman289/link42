@@ -113,7 +113,9 @@ def test_rollback_restores_exact_network_content_mode_and_local_json(runner, pro
     local.write_bytes(b'{"name":"before"}\n')
     with pytest.raises(RuntimeError, match="simulated"):
         apply(runner, protocol)
-    assert ["uci", "revert", "network"] in runner.log
+    assert (["uci", "revert", "network"] in runner.log) is (phase == "commit")
+    if phase == "ifup":
+        assert runner.snapshots == [b"original\r\n"]
     assert runner.path.read_bytes() == b"original\r\n"
     assert stat.S_IMODE(runner.path.stat().st_mode) == 0o640
     assert local.read_bytes() == b'{"name":"before"}\n'
@@ -282,3 +284,132 @@ def test_openwrt_wireguard_rename_does_not_replace_existing_section(runner, prot
     with pytest.raises(RuntimeError, match="already exists"):
         service_manager.OpenWrtUciManager(runner).apply_config("wg1", WG, previous_name="wg0")
     assert not any("delete" in cmd or "set" in cmd or "commit" in cmd for cmd in runner.log)
+
+
+@pytest.mark.parametrize("protocol", ["gre", "wireguard"])
+@pytest.mark.parametrize("change", ["pending", "committed"])
+def test_external_edit_after_commit_survives_failed_activation(runner, protocol, change, monkeypatch):
+    def run(command, allow_failure):
+        if command[0] == "ifup":
+            if change == "pending":
+                runner.pending = "network.lan.proto='dhcp'"
+            else:
+                runner.path.write_bytes(b"external LAN edit")
+            raise RuntimeError("activation error")
+        return runner(command, allow_failure)
+
+    monkeypatch.setattr(gre, "run_command", run)
+    with pytest.raises(RuntimeError, match="activation error") as failure:
+        if protocol == "gre":
+            gre.start_openwrt_gre_interface(GRE, str(runner.path.parent))
+        else:
+            service_manager.OpenWrtUciManager(run).apply_config("wg0", WG)
+    assert ["uci", "revert", "network"] not in runner.log
+    assert not runner.snapshots and not (runner.path.parent / "gre0.json").exists()
+    if change == "pending":
+        assert runner.pending and runner.path.read_bytes() == b"original\r\n"
+    else:
+        assert runner.path.read_bytes() == b"external LAN edit"
+        backup, = runner.path.parent.glob(".network.link42-backup-*")
+        assert backup.read_bytes() == b"original\r\n" and str(backup) in str(failure.value)
+
+
+@pytest.mark.parametrize("protocol", ["gre", "wireguard"])
+@pytest.mark.parametrize("change", ["pending", "committed"])
+def test_intervening_admin_change_before_commit_is_never_published_or_overwritten(runner, protocol, change, monkeypatch):
+    def run(command, allow_failure):
+        if command[1] == "set":
+            if change == "pending":
+                runner.pending = "network.lan.proto='dhcp'"
+            else:
+                runner.path.write_bytes(b"admin update")
+        return runner(command, allow_failure)
+
+    monkeypatch.setattr(gre, "run_command", run)
+    with pytest.raises(RuntimeError, match="pending changes|configuration changed"):
+        if protocol == "gre":
+            gre.apply_openwrt_gre_config(GRE, str(runner.path.parent))
+        else:
+            service_manager.OpenWrtUciManager(run).apply_config("wg0", WG)
+    assert ["uci", "commit", "network"] not in runner.log
+    assert not runner.snapshots and not (runner.path.parent / "gre0.json").exists()
+    if change == "pending":
+        assert ["uci", "revert", "network"] not in runner.log
+        assert runner.path.read_bytes() == b"original\r\n"
+    else:
+        assert runner.path.read_bytes() == b"admin update"
+
+
+@pytest.mark.parametrize("action", ["stop", "delete"])
+@pytest.mark.parametrize("remaining", ["gre0", "gre0_addr"])
+def test_missing_gre_section_with_live_interface_retains_local_record(runner, action, remaining, monkeypatch):
+    monkeypatch.setattr(gre, "openwrt_gre_available", lambda: True)
+    runner.active.add(remaining)
+    config = {**GRE, "requires_uci_backend": True, "config_identity": "gre:1:fixture"}
+    local = runner.path.parent / "gre0.json"
+    local.write_text(json.dumps(config))
+    method = gre.stop_gre_interface if action == "stop" else gre.delete_gre_config
+    with pytest.raises(RuntimeError, match="cannot confirm OpenWrt interface is stopped"):
+        method(config, config_dir=str(runner.path.parent))
+    assert local.exists() and runner.active == {remaining}
+    assert not any("ifdown" in command or "commit" in command for command in runner.log)
+
+
+@pytest.mark.parametrize("action", ["stop", "delete"])
+@pytest.mark.parametrize("actual", [True, False])
+def test_gre_cleanup_rejects_backend_change_before_reading_or_stopping(runner, action, actual, monkeypatch):
+    monkeypatch.setattr(gre, "openwrt_gre_available", lambda: actual)
+    config = {**GRE, "requires_uci_backend": not actual}
+    method = gre.stop_gre_interface if action == "stop" else gre.delete_gre_config
+    with pytest.raises(RuntimeError, match="backend changed"):
+        method(config, config_dir=str(runner.path.parent))
+    assert not runner.log
+
+
+def test_uci_uses_a_private_staging_directory_but_checks_the_default_one(runner, monkeypatch):
+    from pathlib import Path
+
+    from link42_agent import system
+    from link42_agent.commands import CommandResult
+
+    calls = []
+
+    def run(command, **kwargs):
+        calls.append(command)
+        if command[1] == "-t":
+            private = Path(command[2])
+            assert private.is_dir() and stat.S_IMODE(private.stat().st_mode) == 0o700
+        return CommandResult(0, "", "")
+
+    monkeypatch.setattr(system, "run_bounded_command", run)
+    transition = openwrt_network.NetworkTransition(system.run_command, "uci", "ifup", "ifdown")
+    with openwrt_network.protect_network_file(runner.path, transition), openwrt_network.uci_changes(
+        system.run_command, "uci", transition=transition,
+    ):
+        transition.change(["uci", "set", "network.gre0=interface"])
+        transition.change(["uci", "commit", "network"])
+    assert calls[0] == calls[2] == ["uci", "changes", "network"]
+    assert calls[1][1] == calls[3][1] == "-t" and calls[1][2] == calls[3][2]
+    assert not Path(calls[1][2]).exists()
+    assert openwrt_network.uci_execution_command(["uci", "show", "network"]) == ["uci", "show", "network"]
+
+
+@pytest.mark.parametrize("protocol", ["wireguard", "gre"])
+def test_admin_commit_during_failed_commit_cleanup_is_kept(runner, protocol, monkeypatch):
+    runner.failure = ["uci", "commit", "network"]
+
+    def run(command, allow_failure):
+        if command == ["uci", "revert", "network"]:
+            runner.path.write_bytes(b"admin change after failure")
+        return runner(command, allow_failure)
+
+    monkeypatch.setattr(gre, "run_command", run)
+    with pytest.raises(RuntimeError, match="previous config saved"):
+        if protocol == "gre":
+            gre.apply_openwrt_gre_config(GRE, str(runner.path.parent))
+        else:
+            service_manager.OpenWrtUciManager(run).apply_config("wg0", WG)
+    assert runner.path.read_bytes() == b"admin change after failure"
+    backup, = runner.path.parent.glob(".network.link42-backup-*")
+    assert backup.read_bytes() == b"original\r\n"
+    assert stat.S_IMODE(backup.stat().st_mode) == 0o600

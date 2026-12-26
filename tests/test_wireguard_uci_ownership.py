@@ -435,3 +435,37 @@ def test_failed_first_uci_activation_restores_previous_file_and_allows_a_fresh_a
     assert uci.task()["changed"]
     assert uci.active == {"wg0"}
     assert ["ifdown", "wg0"] not in uci.calls
+
+
+def test_administrative_commit_between_snapshot_and_recheck_is_not_rolled_back(uci, monkeypatch):
+    count = 0
+
+    def race(command, allow_failure):
+        nonlocal count
+        if command == ["uci", "changes", "network"]:
+            count += 1
+            if count == 2:
+                uci.sections["lan"]["proto"] = "dhcp"
+                uci.persist()
+        return uci(command, allow_failure)
+
+    monkeypatch.setattr(system, "run_command", race)
+    with pytest.raises(RuntimeError, match="network configuration changed"):
+        uci.task()
+    assert not uci.mutations()
+    assert json.loads(uci.path.read_text())["lan"]["proto"] == "dhcp"
+
+
+@pytest.mark.parametrize("action", [WG.start, WG.stop, WG.apply_config, WG.delete_config])
+def test_managed_uci_record_without_owner_and_receipt_cannot_authorize_changes(uci, action):
+    uci.task()
+    del uci.sections["wg0"]["link42_receipt"]
+    del uci.sections["wg0"]["link42_owner"]
+    uci.sections["wg0"]["listen_port"] = "60000"
+    if action in (WG.start, WG.delete_config):
+        uci.active.clear()
+    uci.persist()
+    uci.calls.clear()
+    with pytest.raises(RuntimeError, match="another configuration"):
+        uci.task(action, "managed")
+    assert not uci.mutations()

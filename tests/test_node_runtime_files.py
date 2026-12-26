@@ -369,3 +369,17 @@ def test_gre_rejects_small_mtu_only_for_inner_ipv6(devices):
         gre.normalize_gre_payload({**payload, "tunnel_ips": ["fd00::1/128"]})
     assert gre.normalize_gre_payload({**payload, "tunnel_ips": ["fd00::1/128"], "mtu": 1280})["mtu"] == 1280
     gre.run_command.assert_not_called()
+
+
+@pytest.mark.parametrize("discovered", [None, "/other/link42-agent"])
+def test_frozen_gre_unit_uses_current_executable_even_outside_path(tmp_path, monkeypatch, discovered):
+    from types import SimpleNamespace
+
+    executable = str(tmp_path / "agent")
+    monkeypatch.setattr(gre, "sys", SimpleNamespace(frozen=True, executable=executable))
+    monkeypatch.setattr(gre.shutil, "which", lambda binary: discovered)
+    monkeypatch.setattr(gre, "agent_source_pythonpath", lambda: pytest.fail("unexpected Python path lookup"))
+    unit = gre.render_gre_systemd_unit(str(tmp_path))
+    assert f"ExecStart={executable} gre-start %i" in unit
+    assert f"ExecStop={executable} gre-stop %i" in unit
+    assert "PYTHONPATH=" not in unit and "-m link42_agent" not in unit

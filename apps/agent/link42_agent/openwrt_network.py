@@ -4,9 +4,11 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from contextvars import ContextVar
 import json
 from pathlib import Path
 import stat
+from tempfile import TemporaryDirectory
 import time
 from typing import Any
 from uuid import uuid4
@@ -21,6 +23,16 @@ from .validation import atomic_write_bytes, read_existing_bytes
 OPENWRT_NETWORK_CONFIG = Path("/etc/config/network")
 OPENWRT_NETWORK_CONFIG_MAX_BYTES = 512 * 1024
 CommandRunner = Callable[[list[str], bool], dict[str, Any]]
+_savedir: ContextVar[tuple[str, str] | None] = ContextVar("uci_savedir", default=None)
+
+
+def uci_execution_command(command: list[str]) -> list[str]:
+    """每次事务单独暂存。changes 始终检查管理员的默认暂存区，不能把它一起提交。"""
+
+    scope = _savedir.get()
+    if scope is not None and command[0] == scope[0] and command[1:] != ["changes", "network"]:
+        return [command[0], "-t", scope[1], *command[1:]]
+    return command
 
 
 def command_summary(results: list[dict[str, Any]]) -> dict[str, Any]:
@@ -71,14 +83,43 @@ class NetworkTransition:
         self.ifdown = ifdown
         self.before: dict[str, bool] = {}
         self.touched = False
+        self.path: Path | None = None
+        self.original: tuple[bytes, int] | None = None
+        self.phase = "staging"
+        self.staged = False
         self.committed: tuple[bytes, int] | None = None
 
-    def remember_commit(self, path: Path) -> None:
-        """只允许用部署前快照回退本次提交，不能覆盖随后的人工提交。"""
+    def change(self, command: list[str]) -> dict[str, Any]:
+        """提交前复核磁盘和外部暂存。提交命令本身也可能在改写磁盘后失败。"""
 
-        self.committed = _snapshot(path)
-        if self.committed is None:
-            raise RuntimeError("OpenWrt network config is missing after commit")
+        if command[1:] != ["commit", "network"]:
+            result = self.run(command, False)
+            self.staged = True
+            return result
+        require_clean_network(self.run, self.uci)
+        if self.path is not None and _snapshot(self.path) != self.original:
+            raise RuntimeError("OpenWrt network configuration changed before commit")
+        self.phase = "committing"
+        try:
+            result = self.run(command, False)
+        except Exception:
+            # 命令失败也可能已部分写入。暂存清理期间再有提交时，不能覆盖后者。
+            if self.path is not None:
+                self.committed = _snapshot(self.path)
+            raise
+        self.phase = "committed"
+        if self.path is not None:
+            self.committed = _snapshot(self.path)
+            if self.committed is None and self.original is not None:
+                raise RuntimeError("OpenWrt network config is missing after commit")
+        return result
+
+    def require_inactive(self, names: list[str]) -> None:
+        """未归属的接口只允许查询，不能将无配置误判为已停机。"""
+
+        for name in names:
+            if _active(self.run, name) is not False:
+                raise RuntimeError(f"cannot confirm OpenWrt interface is stopped: {name}")
 
     def capture(self, names: list[str]) -> None:
         for name in names:
@@ -130,19 +171,29 @@ def _snapshot(path: Path) -> tuple[bytes, int] | None:
 
 
 @contextmanager
-def protect_network_file(path: Path, runtime: NetworkTransition | None = None) -> Iterator[None]:
+def protect_network_file(path: Path, runtime: NetworkTransition) -> Iterator[None]:
     """UCI commit 或后续 ifup 失败时，revert 无法恢复磁盘上已经提交的内容。"""
 
     before = _snapshot(path)
+    runtime.path = path
+    runtime.original = before
     try:
         yield
     except Exception as failure:
+        if runtime.phase == "staging" and not runtime.touched:
+            raise
         try:
-            if before is not None:
+            if runtime.phase == "staging":
+                if _snapshot(path) != before:
+                    raise RuntimeError(
+                        f"OpenWrt network configuration changed before commit; check interface state; "
+                        f"{scrub_text_for_log(failure)}"
+                    ) from failure
+            elif before is not None:
                 contents, mode = before
                 current = _snapshot(path)
                 if current != before:
-                    if runtime and runtime.committed is not None and current != runtime.committed:
+                    if current != runtime.committed:
                         backup = path.with_name(f".{path.name}.link42-backup-{uuid4().hex}")
                         atomic_write_bytes(backup, contents, mode=0o600)
                         raise RuntimeError(
@@ -152,7 +203,7 @@ def protect_network_file(path: Path, runtime: NetworkTransition | None = None) -
                     atomic_write_bytes(path, contents, mode=mode)
         except (OSError, ValueError) as restore_error:
             raise RuntimeError(f"{scrub_text_for_log(failure)}; UCI config restore failed") from restore_error
-        if runtime is not None:
+        if runtime.touched:
             try:
                 runtime.restore()
             except Exception as restore_error:
@@ -199,20 +250,26 @@ def require_clean_network(run: CommandRunner, uci: str) -> None:
 
 @contextmanager
 def uci_changes(
-    run: CommandRunner, uci: str, *, transition: NetworkTransition | None = None,
+    run: CommandRunner, uci: str, *, transition: NetworkTransition,
 ) -> Iterator[None]:
     """network 的 commit/revert 作用于整个配置包，不能混取用户尚未提交的更改。"""
 
     require_clean_network(run, uci)
-    try:
-        yield
-    except Exception as failure:
-        # 已提交的受保护操作没有待撤销的修改。此后出现的暂存项属于其他操作者。
-        if transition is not None and transition.committed is not None:
-            raise
+    if transition.path is not None and _snapshot(transition.path) != transition.original:
+        raise RuntimeError("OpenWrt network configuration changed before staging")
+    with TemporaryDirectory(prefix="link42-uci-") as directory:
+        token = _savedir.set((uci, directory))
         try:
-            if run([uci, "revert", "network"], True).get("returncode") != 0:
-                raise RuntimeError("UCI revert failed")
-        except Exception as rollback_error:
-            raise RuntimeError(f"{failure}; UCI revert failed") from rollback_error
-        raise
+            yield
+        except Exception as failure:
+            if transition.staged and transition.phase != "committed":
+                # -t 隔离本次变更。外部暂存不为空时直接释放私有目录，不再调用 revert。
+                try:
+                    require_clean_network(run, uci)
+                except RuntimeError as pending:
+                    raise RuntimeError(f"{scrub_text_for_log(failure)}; {pending}") from failure
+                if run([uci, "revert", "network"], True).get("returncode") != 0:
+                    raise RuntimeError(f"{scrub_text_for_log(failure)}; UCI revert failed") from failure
+            raise
+        finally:
+            _savedir.reset(token)

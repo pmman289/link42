@@ -72,7 +72,7 @@ class UciGuard:
             raise RuntimeError(f"cannot confirm OpenWrt WireGuard interface ownership: {name}")
         if self.ownership == "managed" and current.get("link42_managed") != "1":
             raise RuntimeError(f"OpenWrt WireGuard interface is not managed by Link42: {name}")
-        if "link42_owner" in current or "link42_receipt" in current:
+        if self.ownership == "managed" or "link42_owner" in current or "link42_receipt" in current:
             if current.get("link42_owner") != self.owner or current.get("link42_managed") != "1":
                 raise RuntimeError(f"OpenWrt WireGuard interface belongs to another configuration: {name}")
             if current.get("link42_receipt", "").partition(".")[2] != snapshot:

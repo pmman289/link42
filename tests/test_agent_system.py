@@ -1450,7 +1450,8 @@ def test_openwrt_gre_delete_restores_json_when_uci_commit_fails(monkeypatch, tmp
     network_path.write_text("config interface 'gre0'\n", encoding="utf-8")
     monkeypatch.setattr(gre, "OPENWRT_NETWORK_CONFIG", network_path)
     monkeypatch.setattr(gre, "openwrt_delete_gre_config_commands", lambda name: [["uci", "-q", "delete", "network.gre0"]])
-    monkeypatch.setattr(gre, "run_openwrt_gre_commands", lambda commands: (_ for _ in ()).throw(RuntimeError("uci commit failed")))
+    monkeypatch.setattr(gre, "run_command", lambda *args, **kwargs: command_result(args[0], stdout='{"up": false}'))
+    monkeypatch.setattr(gre, "run_openwrt_gre_commands", lambda commands, transition: (_ for _ in ()).throw(RuntimeError("uci commit failed")))
 
     with pytest.raises(RuntimeError, match="uci commit failed"):
         gre.delete_openwrt_gre_config_file("gre0", str(config_dir))
@@ -1476,12 +1477,13 @@ def test_openwrt_gre_delete_does_not_commit_uci_when_json_unlink_fails(monkeypat
             raise OSError("read-only config directory")
         return unlink(path, *args, **kwargs)
 
-    def run_commands(commands):
+    def run_commands(commands, transition):
         commands_run.extend(commands)
         network_path.write_text("deleted\n", encoding="utf-8")
         return [command_result(command) for command in commands]
 
     monkeypatch.setattr(gre, "OPENWRT_NETWORK_CONFIG", network_path)
+    monkeypatch.setattr(gre, "run_command", lambda *args, **kwargs: command_result(args[0], stdout='{"up": false}'))
     monkeypatch.setattr(gre, "openwrt_delete_gre_config_commands", lambda name: [["uci", "-q", "delete", "network.gre0"]])
     monkeypatch.setattr(gre, "run_openwrt_gre_commands", run_commands)
     monkeypatch.setattr(Path, "unlink", fail_config_unlink)
@@ -3490,7 +3492,9 @@ def test_openwrt_apply_restores_network_file_when_ifup_fails(tmp_path: Path, mon
         manager.apply_config("wg0", "[Interface]\nPrivateKey = private\n")
 
     assert network_file.read_text(encoding="utf-8") == "config interface 'old'\n"
-    assert ["uci", "revert", "network"] in commands
+    assert ["uci", "commit", "network"] in commands
+    assert ["uci", "revert", "network"] not in commands
+    assert ["ubus", "call", "network", "reload"] in commands
 
 
 def test_openwrt_apply_rejects_oversized_network_snapshot(tmp_path: Path, monkeypatch) -> None:

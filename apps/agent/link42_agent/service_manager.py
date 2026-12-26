@@ -426,15 +426,13 @@ class OpenWrtUciManager(ServiceManager):
                     raise RuntimeError("WireGuard rename target already exists")
                 if current is None and transition.before[interface_name]:
                     raise RuntimeError("WireGuard rename target is already running")
-                commands.extend(self._delete_existing_config(previous_name, before))
+                commands.extend(self._delete_existing_config(previous_name, before, transition))
                 expected[previous_name] = False
                 cleanup["rename_cleanup"] = {
                     "confirmed": True, "previous_interface_name": previous_name,
                     "delete_config": {"changed": old is not None},
                 }
-            commands.extend(self._write_interface(interface_name, parsed, guard, before))
-            if guard:
-                transition.remember_commit(OPENWRT_NETWORK_CONFIG)
+            commands.extend(self._write_interface(interface_name, parsed, guard, before, transition))
             transition.touched = True
             if previous_name and transition.before[previous_name]:
                 require_cleanup_success(self.stop(previous_name))
@@ -462,15 +460,13 @@ class OpenWrtUciManager(ServiceManager):
         }
 
     def _write_interface(
-        self, interface_name: str, parsed, guard: UciGuard | None, before: str | None,
+        self, interface_name: str, parsed, guard: UciGuard | None, before: str | None, transition: NetworkTransition,
     ) -> list[dict[str, Any]]:
         """替换接口及其 peer，所有修改由调用方在同一个 UCI 操作中保护。"""
 
-        def run_uci(command: list[str]) -> dict[str, Any]:
-            return self.run_command(command, False)
-
+        run_uci = transition.change
         commands: list[dict[str, Any]] = []
-        commands.extend(self._delete_existing_config(interface_name, before))
+        commands.extend(self._delete_existing_config(interface_name, before, transition))
         commands.append(run_uci(["uci", "set", f"network.{interface_name}=interface"]))
         commands.append(run_uci(["uci", "set", f"network.{interface_name}.proto=wireguard"]))
         commands.append(run_uci(["uci", "set", f"network.{interface_name}.link42_managed=1"]))
@@ -521,10 +517,9 @@ class OpenWrtUciManager(ServiceManager):
         """删除指定接口及其 peer 的 OpenWrt UCI 配置。"""
 
         before = None
-        transition = None
+        transition = NetworkTransition(self.run_command, "uci", "ifup", "ifdown")
         verified = {}
         if guard:
-            transition = NetworkTransition(self.run_command, "uci", "ifup", "ifdown")
             before = self._capture(transition, [interface_name])
             if transition.before[interface_name]:
                 raise RuntimeError("OpenWrt WireGuard interface must be stopped before deleting config")
@@ -536,15 +531,16 @@ class OpenWrtUciManager(ServiceManager):
         ):
             if before is not None and read_network(self.run_command, "uci") != before:
                 raise RuntimeError("OpenWrt network configuration changed before cleanup")
-            commands = self._delete_existing_config(interface_name, before)
+            commands = self._delete_existing_config(interface_name, before, transition)
             if commands:
-                commands.append(self.run_command(["uci", "commit", "network"], False))
-            if transition is not None:
-                transition.remember_commit(OPENWRT_NETWORK_CONFIG)
+                commands.append(transition.change(["uci", "commit", "network"]))
+            if guard:
                 require_uci_absent(read_network(self.run_command, "uci"), interface_name, False)
         return {"changed": bool(commands), "manager": self.name, **verified, **command_summary(commands)}
 
-    def _delete_existing_config(self, interface_name: str, output: str | None = None) -> list[dict[str, Any]]:
+    def _delete_existing_config(
+        self, interface_name: str, output: str | None, transition: NetworkTransition,
+    ) -> list[dict[str, Any]]:
         """仅清理确认存在的 WireGuard 配置，保护同名的 LAN、WAN 和其他协议。"""
 
         if "." in interface_name:
@@ -559,7 +555,7 @@ class OpenWrtUciManager(ServiceManager):
             raise RuntimeError(f"cannot confirm ownership of orphaned OpenWrt WireGuard peers: {interface_name}")
         if current is not None:
             sections.append(interface_name)
-        return [self.run_command(["uci", "-q", "delete", f"network.{section}"], False) for section in sections]
+        return [transition.change(["uci", "-q", "delete", f"network.{section}"]) for section in sections]
 
 
 class UnsupportedServiceManager(ServiceManager):
