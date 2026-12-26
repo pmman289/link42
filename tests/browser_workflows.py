@@ -19,9 +19,9 @@ from link42_common.time import utc_now
 
 
 @contextmanager
-def serve_panel(app):
+def serve_panel(app, *, lifespan="off"):
     # TestClient 已管理主控的生命周期。使用随机回环端口，由浏览器自行处理响应头和 Cookie。
-    config = uvicorn.Config(app, lifespan="off", log_config=None, access_log=False)
+    config = uvicorn.Config(app, lifespan=lifespan, log_config=None, access_log=False, proxy_headers=False)
     server = uvicorn.Server(config)
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))

@@ -1,4 +1,4 @@
-name: Security checks
+name: Verification
 
 on:
   push:
@@ -7,46 +7,69 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  security:
-    runs-on: ubuntu-latest
+  static:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "24"
-          cache: npm
-          cache-dependency-path: apps/web/package-lock.json
-      - name: 扫描明文凭据
-        run: scripts/security/scan-secrets.sh
-      - name: 审计前端依赖
-        run: npm audit --prefix apps/web --audit-level=high
-  tests:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "24"
           cache: npm
           cache-dependency-path: apps/web/package-lock.json
-      - name: 检查 Shell 语法
-        run: bash scripts/check-shell-syntax.sh
-      - name: 安装后端测试依赖
+      - name: 凭据、脚本与部署清单
         run: |
-          python -m pip install --upgrade pip
-          python -m pip install '.[dev]'
-          python -m pip install pip-audit
-      - name: 审计后端依赖
-        run: pip-audit
-      - name: 后端测试
+          bash scripts/security/scan-secrets.sh
+          bash scripts/check-shell-syntax.sh
+          shellcheck scripts/security/scan-secrets.sh scripts/release-all.sh deploy/sh/link42-agent.sh udp2raw_sh/udp2raw.sh scripts/agent/*.sh scripts/controller/*.sh scripts/lib/release.sh
+          docker compose --env-file /dev/null -f deploy/docker-compose.yml config --quiet
+          docker buildx build --check -f Dockerfile.controller .
+      - name: 安装并核对运行依赖
+        run: |
+          python -m pip install --require-hashes --only-binary=:all: -r deploy/controller.lock
+          python -m pip install '.[dev]' pip-audit
+          python -m pip check
+          pip-audit --require-hashes --disable-pip -r deploy/controller.lock
+          npm audit --prefix apps/web --audit-level=high
+      - name: 静态分析与 Python 包构建
+        run: |
+          python -m ruff check apps packages tests scripts
+          python -m mypy
+          python -m build --wheel
+      - name: Web 单元测试与生产构建
+        run: |
+          npm ci --prefix apps/web
+          npm test --prefix apps/web
+          npm run build --prefix apps/web
+
+  controller:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "${{ matrix.python }}"
+      - run: python -m pip install '.[dev]'
+      - name: 主控与节点单元、迁移、权限和接口回归
         id: pytest
-        run: python -m pytest -q --junitxml="$RUNNER_TEMP/pytest.xml" -o junit_family=xunit1
+        run: python -m pytest -q -m 'not runs_artifact' --junitxml="$RUNNER_TEMP/pytest.xml" -o junit_family=xunit1
       - name: 标注失败的后端用例
         if: failure() && steps.pytest.outcome == 'failure'
         shell: python
@@ -64,8 +87,100 @@ jobs:
                   name = case.get("name", "").partition("[")[0]
                   line = int(case.get("line", 0)) + 1
                   print(f"::error file={case.get('file', '')},line={line}::{name}")
-      - name: 前端测试与构建
+      - name: 查询次数与并发基准
+        if: matrix.python == '3.12'
         run: |
+          python -m pytest -s -q -m 'not runs_artifact' tests/benchmark_workflows.py
+          python -m pytest -s -q -m 'not runs_artifact' tests/benchmark_monitor_batches.py
+
+  migration:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - run: python -m pip install '.[dev]'
+      - name: 真实旧库隔离迁移与回退
+        run: |
+          LEGACY_CASE=$(mktemp -d /tmp/link42-legacy-XXXXXXXXXXXX)
+          LEGACY_CHECKOUT=$(mktemp -d /tmp/link42-source-XXXXXXXXXXXX)
+          readonly LEGACY_CASE LEGACY_CHECKOUT
+          export LEGACY_CASE LEGACY_CHECKOUT PYTHONDONTWRITEBYTECODE=1
+          trap 'rm -rf -- "$LEGACY_CASE" "$LEGACY_CHECKOUT"' EXIT
+          git archive 240c45025391ada38aaae4a2291eaa90970cef54 \
+            apps/api/link42_api packages/link42_common packages/link42_wireguard \
+            | tar -x -C "$LEGACY_CHECKOUT"
+          python -m pytest -q -m 'not runs_artifact' --tb=short tests/legacy_database_baseline.py::test_record_database
+          python -m pytest -q -m 'not runs_artifact' --tb=short tests/legacy_database_roundtrip.py
+          python -m pytest -q -m 'not runs_artifact' --tb=short tests/legacy_database_baseline.py::test_restore_database
+
+  agent-compatibility:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.9"
+      - run: python -m pip install 'pytest>=8,<9'
+      - name: 验证最早支持的 OpenWrt Python 环境
+        run: |
+          python -m pytest -q -m 'not runs_artifact' \
+            tests/test_agent_system.py tests/test_agent_file_safety.py tests/test_node_runtime*.py \
+            tests/test_upgrade_rollback.py tests/test_wireguard_parser.py tests/test_udp2raw_wrapper.py
+
+  browsers:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [chromium, firefox, webkit]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: apps/web/package-lock.json
+      - name: 安装浏览器与依赖
+        run: |
+          python -m pip install '.[dev,browser]'
+          python -m playwright install --with-deps ${{ matrix.browser }}
+          sudo apt-get install -y fonts-noto-cjk
           npm ci --prefix apps/web
-          npm test --prefix apps/web
           npm run build --prefix apps/web
+      - name: 回环 HTTP 工作流、响应式布局和无障碍检查
+        env:
+          LINK42_TEST_BROWSER: ${{ matrix.browser }}
+          LINK42_TEST_DISTRIBUTION: "1"
+        run: python -m pytest -q -m 'not runs_artifact' -o pythonpath="" tests/browser_*.py tests/visual_workflows.py
+
+  artifacts:
+    # 只在一次性托管 runner 中检查脚本和镜像，不使用自托管的部署节点或真实网络接口。
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - run: python -m pip install '.[dev]'
+      - name: 独立执行安装器和产物用例
+        run: python -m pytest -q -m runs_artifact
+      - name: 用干净检出构建镜像，不登录或推送
+        run: docker build --file Dockerfile.controller --tag link42/controller:ci .
