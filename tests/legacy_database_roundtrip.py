@@ -139,7 +139,13 @@ def test_upgrade_and_restart(tmp_path, monkeypatch):
         with database.SessionLocal() as db:
             assert list(db.scalars(select(models.LinkMonitor.target_changed_at))) == [None, None]
             now = datetime.fromisoformat(original["now"])
-            assert old.business_state(db, now, monkeypatch) == original["expected"]
+            migrated = old.business_state(db, now, monkeypatch)
+            # 旧版两个目标均已启用，最后一条样本均成功。先断言新增语义，再逐项核对原始输出。
+            for edge in migrated["topology"]["edges"]:
+                summary = edge["local_monitor"]
+                assert summary.pop("enabled") is True
+                assert summary.pop("last_success") is True
+            assert migrated == original["expected"]
             credentials = original["credentials"]
             _check_encryption(db, path, backup, credentials)
             old.verify_access(db, credentials)

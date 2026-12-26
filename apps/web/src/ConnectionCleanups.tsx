@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { ArrowDownRight, ChevronDown, ChevronUp, CircleAlert, RotateCcw } from "lucide-react";
 import { api } from "./api";
@@ -126,15 +126,23 @@ export function ConnectionCleanups({ resource, nodes, showTask, refreshTasks, fo
   const heading = useRef<HTMLHeadingElement>(null);
   const items = [...(data ?? [])].sort((a, b) => Number(needsDecision(b)) - Number(needsDecision(a)));
 
+  const restoreFocus = useRef(false);
   function close() {
+    restoreFocus.current = true;
     setDecision(null);
-    // 成功后原按钮可能消失。只有焦点没有恢复到启动按钮时才接管。
+  }
+
+  useLayoutEffect(() => {
+    if (decision || !restoreFocus.current) return;
+    restoreFocus.current = false;
+    // 等弹窗真正卸载并解除背景隔离。若原按钮已消失，再将键盘焦点交给剩余列表。
     requestAnimationFrame(() => {
-      if (document.activeElement !== document.body) return;
+      const focused = document.activeElement;
+      if (focused && focused !== document.body && focused !== document.documentElement) return;
       if (heading.current) heading.current.focus();
       else focusRecords();
     });
-  }
+  }, [decision, focusRecords]);
 
   return <>
     {loading && !data && <span className="srOnly" role="status">正在读取连接清理状态…</span>}
