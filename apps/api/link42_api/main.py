@@ -9,11 +9,9 @@ import tempfile
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
-from fastapi.staticfiles import StaticFiles
 from link42_common.agent_protocol import validate_agent_result_json
 from link42_common.connection_types import CONNECTION_TYPE_GRE, GRE_TASKS, WIREGUARD_TASKS
 from link42_common.diagnostics import scrub_text_for_log, summarize_task_payload, summarize_task_result
@@ -138,6 +136,7 @@ from .topology import build_topology
 from .web_access import (
     add_security_headers, is_api_auth_exempt, request_source_ip, require_api_authentication,
 )
+from .web_panel import mount_panel
 from .web_sessions import (
     SETTING_ADMIN_SESSION_HASH, SETTING_ADMIN_SESSION_ISSUED_AT, SETTING_ADMIN_SESSION_LAST_USED_AT,
     require_web_session, web_session_token_from_request,
@@ -239,39 +238,10 @@ async def controller_lifespan(_app: FastAPI):
 
 
 def mount_web_panel(application: FastAPI | None = None) -> None:
-    """按配置挂载前端静态文件，让主控镜像可以单端口运行。"""
+    """保留原有 Python 组装入口。未配置目录时仅提供 API。"""
 
-    panel = application if application is not None else app
-    if not settings.web_dist_dir:
-        return
-    web_dist_dir = Path(settings.web_dist_dir)
-    index_file = web_dist_dir / "index.html"
-    assets_dir = web_dist_dir / "assets"
-    if not index_file.exists():
-        return
-    if assets_dir.exists():
-        panel.mount("/assets", StaticFiles(directory=assets_dir), name="web-assets")
-    logo_file = web_dist_dir / "logo.png"
-    if logo_file.exists():
-        @panel.get("/logo.png", include_in_schema=False)
-        def serve_web_logo() -> FileResponse:
-            """返回默认站点 Logo。"""
-
-            return FileResponse(logo_file)
-
-    @panel.get("/", include_in_schema=False)
-    def serve_web_index() -> FileResponse:
-        """返回前端入口页面。"""
-
-        return FileResponse(index_file, headers={"Cache-Control": "no-cache"})
-
-    @panel.get("/{path:path}", include_in_schema=False)
-    def serve_web_fallback(path: str) -> FileResponse:
-        """为前端路由提供 index.html 兜底，同时不接管 API 路径。"""
-
-        if path.split("/", 1)[0] in {"api", "third-party-api", "sh", "res", "assets"}:
-            raise HTTPException(status_code=404, detail="not found")
-        return FileResponse(index_file, headers={"Cache-Control": "no-cache"})
+    if settings.web_dist_dir:
+        mount_panel(application if application is not None else app, Path(settings.web_dist_dir))
 
 
 def publish_initial_credentials(password: str) -> Path:

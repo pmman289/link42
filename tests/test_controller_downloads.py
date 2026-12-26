@@ -368,3 +368,37 @@ def test_explicit_installer_root_never_falls_back_to_another_checkout(client, tm
 def test_udp2raw_agent_id_header_rejects_malformed_numbers_before_database(client, node_id):
     result = client.get("/api/agent/plugins/udp2raw/assets/udp2raw_amd64", headers={"X-Link42-Node-ID": node_id})
     assert result.status_code == 401
+
+
+def test_optional_panel_and_explicit_missing_build_are_different(monkeypatch, tmp_path):
+    monkeypatch.setattr(main.settings, "web_dist_dir", None)
+    api = FastAPI()
+    before = list(api.routes)
+    main.mount_web_panel(api)
+    assert api.routes == before
+    monkeypatch.setattr(main.settings, "web_dist_dir", str(tmp_path))
+    with pytest.raises(RuntimeError, match="LINK42_WEB_DIST_DIR.*index.html"):
+        main.create_app()
+    (tmp_path / "index.html").write_text("  ")
+    with pytest.raises(RuntimeError, match="empty index.html"):
+        main.create_app()
+
+
+@pytest.mark.parametrize("reference", ["missing.js", "empty.js", "../private.js"])
+def test_panel_refuses_incomplete_or_unserved_entry_assets(tmp_path, monkeypatch, reference):
+    (tmp_path / "assets").mkdir()
+    (tmp_path / "assets/empty.js").touch()
+    (tmp_path / "private.js").write_text("private")
+    index = tmp_path / "index.html"
+    monkeypatch.setattr(main.settings, "web_dist_dir", str(tmp_path))
+    index.write_text(f'<script type="module" src="/assets/{reference}?v=7"></script>')
+    with pytest.raises(RuntimeError, match="entry assets"):
+        main.create_app()
+    (tmp_path / "assets/style.css").write_text("body{}")
+    index.write_text('<link rel="stylesheet" href="./assets/style.css"><main>Link42</main>')
+    panel = FastAPI()
+    main.mount_web_panel(panel)
+    with TestClient(panel) as browser:
+        assert browser.get("/assets/style.css").text == "body{}"
+        assert browser.get("/tasks").text == index.read_text()
+        assert browser.get("/api/not-a-route").status_code == 404

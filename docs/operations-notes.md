@@ -104,7 +104,7 @@ sudo cat /var/lib/link42-controller/config/initial-admin-password
 | `LINK42_WEB_COOKIE_SECURE` | 默认 `auto`，按请求协议决定。仅提供 HTTPS 的生产站点可设为 `true`。 |
 | `LINK42_TRUSTED_PROXY_CIDRS`、`FORWARDED_ALLOW_IPS` | 默认均为空，分别控制应用和 Uvicorn 对转发头的信任。多个网络用逗号分隔。 |
 | `LINK42_DATABASE_URL`、`LINK42_CONFIG_DIR` | 见[运行目录](#运行目录)。SQLite 绝对路径使用四个斜杠，如 `sqlite:////link42/data/link42.db`。 |
-| `LINK42_WEB_DIST_DIR`、`LINK42_AGENT_RELEASE_DIR`、`LINK42_INSTALL_ASSET_DIR` | 分别指向 Web、含 `manifest.json` 的发布目录和包含安装脚本的根目录。 |
+| `LINK42_WEB_DIST_DIR`、`LINK42_AGENT_RELEASE_DIR`、`LINK42_INSTALL_ASSET_DIR` | 分别指向 Web、含 `manifest.json` 的发布目录和包含安装脚本的根目录。未配置 Web 路径时只提供 API 和资源路由。指定后，入口 HTML 或其直接引用的静态资源缺失会中止启动。 |
 | `LINK42_AGENT_OFFLINE_AFTER_SECONDS`、`LINK42_SQLITE_BUSY_TIMEOUT_MS` | 离线窗口默认 60 秒，锁等待默认 5000 毫秒，两者均为正整数。 |
 | `LINK42_LOGIN_CONCURRENCY` | 并行验证登录的上限，默认 8，必须为正整数。 |
 | `LINK42_WEB_SESSION_IDLE_SECONDS`、`LINK42_WEB_SESSION_ABSOLUTE_SECONDS` | 空闲和绝对期限默认 28800 秒、604800 秒，分别至少 60 秒。 |
