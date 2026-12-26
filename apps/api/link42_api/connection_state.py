@@ -91,6 +91,17 @@ def gre_previous_config_cleanup_confirmed(task: models.AgentTask, result: dict) 
     )
 
 
+def wireguard_rename_confirmed(payload: dict, result: dict) -> bool:
+    cleanup = result.get("rename_cleanup")
+    return (
+        isinstance(cleanup, dict)
+        and bool(payload.get("previous_interface_name"))
+        and cleanup.get("previous_interface_name") == payload["previous_interface_name"]
+        and cleanup.get("confirmed") is True
+        and not cleanup.get("dry_run")
+    )
+
+
 def should_clear_previous_interface_name(db: Session, task: models.AgentTask, result: dict) -> bool:
     """确认旧接口清理链路成功后才清除 previous_interface_name 标记。"""
 
@@ -98,6 +109,8 @@ def should_clear_previous_interface_name(db: Session, task: models.AgentTask, re
     previous_interface_name = str(task_payload.get("previous_interface_name") or "").strip()
     if not previous_interface_name:
         return True
+    if task_payload.get("rename_with_rollback") is True:
+        return wireguard_rename_confirmed(task_payload, result)
     dependency_id = task_dependency_id(task)
     if dependency_id is not None:
         dependency = db.get(models.AgentTask, dependency_id)

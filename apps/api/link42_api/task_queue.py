@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 
 from link42_common.agent_protocol import AGENT_MUTATING_TASKS, AGENT_TASK_PAYLOAD_LIMIT
+from link42_common.connection_types import WIREGUARD_SAFE_RENAME, WIREGUARD_TASKS
 from link42_common.time import utc_now
 from sqlalchemy import select, tuple_, update
 from sqlalchemy.exc import IntegrityError
@@ -282,6 +283,15 @@ def claim_ready_tasks(
             if task is None or (task.type, task.queue) != expected:
                 continue
             if not _valid_payload(db, task, now) or not is_task_ready_for_poll(db, task, now):
+                continue
+            if (
+                task.type == WIREGUARD_TASKS.apply_config and task.payload.get("rename_with_rollback") is True
+                and WIREGUARD_SAFE_RENAME not in (node.agent_capabilities or [])
+            ):
+                fail_active_task(
+                    db, task, now, {"error": "agent no longer supports WireGuard rename rollback"},
+                    expected_status="pending",
+                )
                 continue
             upgrade = task.type == "agent.self_upgrade"
             if upgrade and (tasks or running.busy):

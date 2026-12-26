@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 
 from fastapi import HTTPException
-from link42_common.connection_types import WIREGUARD_TASKS
+from link42_common.connection_types import WIREGUARD_SAFE_RENAME, WIREGUARD_TASKS
 from sqlalchemy import update
 from sqlalchemy.orm import Session
 
@@ -217,6 +217,14 @@ def enqueue_apply_config(
     driver = connection_driver_for_interface(interface)
     previous_interface_name = str(json_object(interface.extras).get("previous_interface_name") or "").strip()
     if previous_interface_name and previous_interface_name != interface.name:
+        node = db.get(models.Node, interface.node_id)
+        if node is not None and WIREGUARD_SAFE_RENAME in (node.agent_capabilities or []):
+            payload = driver.build_apply_payload(interface, enable_on_boot=enable_on_boot)
+            return enqueue_interface_task_once(
+                db, interface, driver.tasks.apply_config,
+                payload_extra={**payload, "rename_with_rollback": True, **_after(after)},
+                update_pending_payload=True, queue_after_running=True,
+            )
         logger.info(
             "接口改名部署将先清理旧接口 node_id=%s interface_id=%s previous=%s current=%s",
             interface.node_id,
@@ -324,6 +332,13 @@ def create_change_plan_agent_tasks(
         driver = connection_driver_for_interface(interface)
         if task_type == driver.tasks.apply_config:
             node = db.get(models.Node, task_payload["node_id"])
+            if node is not None and WIREGUARD_SAFE_RENAME in (node.agent_capabilities or []):
+                task = models.AgentTask(
+                    node_id=node.id, change_plan_id=plan.id, type=task_type,
+                    payload={**task_payload, "rename_with_rollback": True},
+                )
+                db.add(task)
+                return [task]
             if node is not None:
                 require_task_supported(node, driver.tasks.stop)
                 require_task_supported(node, driver.tasks.delete_config)

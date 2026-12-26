@@ -14,7 +14,7 @@ from sqlalchemy import and_, or_, select, update
 from sqlalchemy.orm import Session
 
 from . import models
-from .connection_state import apply_connection_result
+from .connection_state import apply_connection_result, wireguard_rename_confirmed
 from .database_results import affected_rows
 from .looking_glass_queries import refresh_looking_glass_query_from_task
 from .task_identity import task_dependency_id
@@ -305,6 +305,15 @@ def is_task_ready_for_poll(db: Session, task: models.AgentTask, now: datetime) -
     if dependency.status == "succeeded" or (
         continue_after_failure and dependency.status in {"failed", "cancelled"}
     ):
+        # 改名进行中排入的停止操作需要等待改名结果，回退后应停止原来的接口。
+        source = dependency.payload if isinstance(dependency.payload, dict) else {}
+        if (
+            task.type == WIREGUARD_TASKS.stop and dependency.type == WIREGUARD_TASKS.apply_config
+            and dependency.status != "succeeded" and source.get("rename_with_rollback") is True
+            and source.get("config_identity") and source["config_identity"] == task_payload.get("config_identity")
+            and source.get("previous_interface_name")
+        ):
+            task.payload = {**task_payload, "interface_name": source["previous_interface_name"]}
         return True
     if dependency.status in {"failed", "cancelled"}:
         result = {
@@ -353,6 +362,12 @@ def normalize_agent_task_report(
         return "failed", {**result, "error_code": "dry_run", "error": "dry run did not apply changes"}
     if task.type == "agent.self_upgrade" and result.get("status") in ("failed", "rolled_back"):
         return "failed", result
+    payload = task.payload if isinstance(task.payload, dict) else {}
+    if (
+        task.type == WIREGUARD_TASKS.apply_config and payload.get("rename_with_rollback") is True
+        and not wireguard_rename_confirmed(payload, result)
+    ):
+        return "failed", {**result, "error": "WireGuard rename was not confirmed"}
     if task.type == WIREGUARD_TASKS.stop and stop_task_result_failed(result):
         return (
             "failed",

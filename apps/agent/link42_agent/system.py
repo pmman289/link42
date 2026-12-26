@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
+from contextlib import nullcontext
 from heapq import nsmallest
 import logging
 import math
@@ -18,6 +19,7 @@ from link42_common.agent_protocol import bounded_list_result
 from link42_common.diagnostics import scrub_text_for_log
 from link42_wireguard import parse_wg_quick, parsed_interface_to_dict
 
+from .wireguard_rename import preserve_rename_source
 from .service_manager import (
     DirectWgQuickManager,
     OpenRCServiceManager,
@@ -356,8 +358,13 @@ def apply_wireguard_config(
     enable_on_boot = payload.get("enable_on_boot", False)
     if not isinstance(enable_on_boot, bool):
         raise ValueError("enable_on_boot must be a boolean")
+    safe_rename = payload.get("rename_with_rollback", False)
+    if not isinstance(safe_rename, bool):
+        raise ValueError("rename_with_rollback must be a boolean")
     previous = payload.get("previous_interface_name")
     previous_name = validate_interface_name(previous, "previous interface name") if previous else None
+    if safe_rename and (not previous_name or previous_name == interface_name):
+        raise ValueError("WireGuard rename requires a different previous interface name")
     manager = detect_service_manager(run_command)
     if dry_run:
         parsed = parse_wg_quick(config_text, name=interface_name)
@@ -372,6 +379,10 @@ def apply_wireguard_config(
     if isinstance(manager, UnsupportedServiceManager):
         raise RuntimeError(manager.state(interface_name)["message"])
     if isinstance(manager, OpenWrtUciManager):
+        if safe_rename:
+            return manager.apply_config(
+                interface_name, config_text, enable_on_boot=enable_on_boot, previous_name=previous_name,
+            )
         result = manager.apply_config(interface_name, config_text, enable_on_boot=enable_on_boot)
     else:
         target = wireguard_config_path(wireguard_dir, interface_name)
@@ -386,29 +397,49 @@ def apply_wireguard_config(
             manager if use_service and not isinstance(manager, DirectWgQuickManager)
             else _direct_wireguard_manager(manager, wireguard_dir)
         )
-        backup = publish_wireguard_config(target, config_text)
-        result = {
-            "changed": True, "config_path": str(target), "backup_path": str(backup) if backup else None,
-            "service": state,
-        }
-        try:
-            restarted = backend.restart(interface_name)
-            if use_service:
-                # 新配置可以启动后再启用自启，避免首次部署失败留下空服务。
-                result["restart"] = restarted
-                result["enable"] = backend.enable(interface_name) if enable_on_boot else None
-                if enable_on_boot and isinstance(backend, DirectWgQuickManager):
-                    result["warnings"] = ["直接调用 wg-quick 的节点无法设置开机自启"]
-            else:
-                result.update(restarted)
-        except Exception as failure:
+        source = (
+            preserve_rename_source(
+                previous_name, wireguard_config_path(wireguard_dir, previous_name),
+                interface_name, target, config_text, manager, _direct_wireguard_manager(manager, wireguard_dir),
+                WIREGUARD_CONFIG_MAX_BYTES,
+            )
+            if safe_rename and previous_name else nullcontext(None)
+        )
+        with source as rename:
+            backup = publish_wireguard_config(target, config_text)
+            result = {
+                "changed": True, "config_path": str(target), "backup_path": str(backup) if backup else None,
+                "service": state,
+            }
+            enable_attempted = False
             try:
-                _restore_wireguard_config(interface_name, target, config_text, backup, backend, state)
-            except Exception as rollback:
-                raise RuntimeError(
-                    f"{scrub_text_for_log(failure)}; WireGuard rollback incomplete: {scrub_text_for_log(rollback)}"
-                ) from rollback
-            raise
+                restarted = backend.restart(interface_name)
+                if use_service:
+                    # 新配置可以启动后再启用自启，避免首次部署失败留下空服务。
+                    result["restart"] = restarted
+                    enable_attempted = enable_on_boot and not isinstance(backend, DirectWgQuickManager)
+                    result["enable"] = backend.enable(interface_name) if enable_on_boot else None
+                    if enable_on_boot and isinstance(backend, DirectWgQuickManager):
+                        result["warnings"] = ["直接调用 wg-quick 的节点无法设置开机自启"]
+                else:
+                    result.update(restarted)
+                if rename is not None:
+                    result["rename_cleanup"] = rename.commit(interface_name)
+                    return result
+            except Exception as failure:
+                try:
+                    try:
+                        _restore_wireguard_config(interface_name, target, config_text, backup, backend, state)
+                    finally:
+                        if enable_attempted and state.get("enabled_state") == "disabled":
+                            disable_wireguard_service(
+                                interface_name, manager, {**state, "managed": True, "enabled_state": "enabled"},
+                            )
+                except Exception as rollback:
+                    raise RuntimeError(
+                        f"{scrub_text_for_log(failure)}; WireGuard rollback incomplete: {scrub_text_for_log(rollback)}"
+                    ) from rollback
+                raise
     cleanup = cleanup_previous_wireguard_interface(previous_name, interface_name, manager, wireguard_dir)
     if cleanup or not isinstance(manager, OpenWrtUciManager):
         result["rename_cleanup"] = cleanup

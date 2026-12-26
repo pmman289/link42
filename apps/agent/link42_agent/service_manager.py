@@ -340,7 +340,9 @@ class OpenWrtUciManager(ServiceManager):
 
         return self.run_command(["ifdown", interface_name], True)
 
-    def apply_config(self, interface_name: str, config_text: str, enable_on_boot: bool = False) -> dict[str, Any]:
+    def apply_config(
+        self, interface_name: str, config_text: str, enable_on_boot: bool = False, *, previous_name: str | None = None,
+    ) -> dict[str, Any]:
         """把 wg-quick 配置转换为 OpenWrt UCI network 配置并重启接口。"""
 
         parsed = parse_wg_quick(config_text, name=interface_name)
@@ -350,12 +352,34 @@ class OpenWrtUciManager(ServiceManager):
             raise ValueError("OpenWrt UCI deployment requires every Peer.PublicKey")
 
         transition = NetworkTransition(self.run_command, "uci", "ifup", "ifdown")
+        cleanup: dict[str, Any] = {}
         with protect_network_file(OPENWRT_NETWORK_CONFIG, transition), uci_changes(self.run_command, "uci"):
-            transition.capture([interface_name])
-            commands = self._write_interface(interface_name, parsed)
+            names = [previous_name, interface_name] if previous_name else [interface_name]
+            transition.capture(names)
+            commands: list[dict[str, Any]] = []
+            expected = {interface_name: True}
+            if previous_name:
+                sections = network_sections(read_network(self.run_command, "uci"))
+                old = sections.get(previous_name)
+                current = sections.get(interface_name)
+                if old is None and transition.before[previous_name]:
+                    raise RuntimeError("cannot confirm OpenWrt WireGuard interface ownership")
+                if current is not None and (old is not None or current.get("link42_managed") != "1"):
+                    raise RuntimeError("WireGuard rename target already exists")
+                if current is None and transition.before[interface_name]:
+                    raise RuntimeError("WireGuard rename target is already running")
+                commands.extend(self._delete_existing_config(previous_name))
+                expected[previous_name] = False
+                cleanup["rename_cleanup"] = {
+                    "confirmed": True, "previous_interface_name": previous_name,
+                    "delete_config": {"changed": old is not None},
+                }
+            commands.extend(self._write_interface(interface_name, parsed))
             transition.touched = True
+            if previous_name and transition.before[previous_name]:
+                require_cleanup_success(self.stop(previous_name))
             restart_result = self.restart(interface_name)
-            transition.verify({interface_name: True})
+            transition.verify(expected)
         return {
             "changed": True,
             "manager": self.name,
@@ -363,6 +387,7 @@ class OpenWrtUciManager(ServiceManager):
             "enable_on_boot": enable_on_boot,
             "warnings": parsed.warnings + [warning for peer in parsed.peers for warning in peer.warnings],
             **command_summary(commands),
+            **cleanup,
             "restart": restart_result,
         }
 
@@ -376,6 +401,7 @@ class OpenWrtUciManager(ServiceManager):
         commands.extend(self._delete_existing_config(interface_name))
         commands.append(run_uci(["uci", "set", f"network.{interface_name}=interface"]))
         commands.append(run_uci(["uci", "set", f"network.{interface_name}.proto=wireguard"]))
+        commands.append(run_uci(["uci", "set", f"network.{interface_name}.link42_managed=1"]))
         commands.append(run_uci(["uci", "set", f"network.{interface_name}.private_key={parsed.private_key}"]))
         for address in parsed.addresses:
             commands.append(run_uci(["uci", "add_list", f"network.{interface_name}.addresses={address}"]))

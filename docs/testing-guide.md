@@ -83,7 +83,7 @@ python3.9 -m venv "$agent_venv"
 "$agent_venv/bin/python" -m pip install 'pytest>=8,<9'
 "$agent_venv/bin/python" -m pytest -q -m 'not runs_artifact' \
   tests/test_agent_system.py tests/test_agent_file_safety.py \
-  tests/test_gre_recovery.py tests/test_openwrt_network.py \
+  tests/test_gre_recovery.py tests/test_openwrt_network.py tests/test_wireguard_recovery.py \
   tests/test_service_recovery.py tests/test_bird_platform.py \
   tests/test_node_runtime.py tests/test_node_runtime_files.py \
   tests/test_node_runtime_ports.py tests/test_node_runtime_upgrade.py \

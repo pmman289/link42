@@ -336,3 +336,32 @@ def test_edit_cannot_overtake_requested_stop(db):
     assert busy.value.status_code == 409
     db.rollback()
     assert queue(db)["wireguard.apply_config"].status == "cancelled"
+
+
+def test_mixed_version_rename_selects_recoverable_action_per_node(db):
+    from link42_common.connection_types import WIREGUARD_SAFE_RENAME
+
+    left, right = create(db)
+    complete(db)
+    for item in db.scalars(select(models.WireGuardInterface)):
+        item.deployed_config = queue(db, item.node_id)["wireguard.apply_config"].payload["config"]
+    new_node = db.get(models.Node, 1)
+    new_node.agent_capabilities = [*new_node.agent_capabilities, WIREGUARD_SAFE_RENAME]
+    db.commit()
+    settings = {**options(), "local_interface_name": "new1", "peer_interface_name": "new2"}
+    main.update_managed_link(left, schemas.ManagedLinkUpdate(**settings), db)
+    for node_id, target in ((1, left), (2, right)):
+        tasks = list(db.scalars(select(models.AgentTask).where(
+            models.AgentTask.node_id == node_id, models.AgentTask.status == "pending",
+        ).order_by(models.AgentTask.id)))
+        apply = next(task for task in tasks if task.type == "wireguard.apply_config")
+        assert apply.payload["previous_interface_name"] == f"wg{node_id}"
+        assert apply.payload["interface_id"] == target
+        cleanup = [task for task in tasks if task.type in ("wireguard.stop_interface", "wireguard.delete_config")]
+        if node_id == 1:
+            assert apply.payload["rename_with_rollback"] is True
+            assert not cleanup
+        else:
+            assert len(cleanup) == 2
+            assert apply.payload["depends_on_task_id"] == cleanup[-1].id
+            assert "rename_with_rollback" not in apply.payload

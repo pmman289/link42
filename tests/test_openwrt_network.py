@@ -254,3 +254,31 @@ def test_full_gre_route_budget_executes_all_writes_and_reports_success(runner, m
     assert len(json.dumps(sent[0][1]).encode()) < AGENT_BODY_LIMIT
     assert not client.pending_task_reports
     client.close()
+
+
+@pytest.mark.parametrize("failure", [None, ["ifup", "wg1"], ["uci", "commit", "network"]])
+def test_openwrt_wireguard_rename_uses_single_recoverable_commit(runner, failure):
+    runner.output = "network.wg0=interface\nnetwork.wg0.proto='wireguard'\nnetwork.peer=wireguard_wg0"
+    runner.active.add("wg0")
+    runner.once = failure
+    manager = service_manager.OpenWrtUciManager(runner)
+    if failure:
+        with pytest.raises(RuntimeError, match="simulated"):
+            manager.apply_config("wg1", WG, previous_name="wg0")
+        assert runner.path.read_bytes() == b"original\r\n"
+        assert runner.active == {"wg0"}
+    else:
+        result = manager.apply_config("wg1", WG, previous_name="wg0")
+        assert runner.active == {"wg1"}
+        assert result["rename_cleanup"]["confirmed"]
+    assert runner.log.count(["uci", "commit", "network"]) == 1
+    assert ["uci", "-q", "delete", "network.wg0"] in runner.log
+    assert ["uci", "-q", "delete", "network.peer"] in runner.log
+
+
+@pytest.mark.parametrize("proto", ["static", "wireguard", "gre"])
+def test_openwrt_wireguard_rename_does_not_replace_existing_section(runner, proto):
+    runner.output = "network.wg0.proto='wireguard'\nnetwork.wg1.proto='" + proto + "'"
+    with pytest.raises(RuntimeError, match="already exists"):
+        service_manager.OpenWrtUciManager(runner).apply_config("wg1", WG, previous_name="wg0")
+    assert not any("delete" in cmd or "set" in cmd or "commit" in cmd for cmd in runner.log)

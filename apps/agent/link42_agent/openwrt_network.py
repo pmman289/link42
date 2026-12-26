@@ -165,7 +165,7 @@ def network_sections(output: str) -> dict[str, dict[str, str]]:
         if not equals or not key.startswith("network."):
             continue
         name, _, field = key.removeprefix("network.").partition(".")
-        if name and field in ("", "proto", "link42_gre_name", "listen_port"):
+        if name and field in ("", "proto", "link42_gre_name", "link42_managed", "listen_port"):
             if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
                 value = value[1:-1]
             sections.setdefault(name, {})[field] = value

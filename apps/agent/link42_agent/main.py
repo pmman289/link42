@@ -14,7 +14,7 @@ import traceback
 from typing import Any, Union
 
 from link42_common.agent_protocol import AGENT_MONITOR_BATCH_LIMIT, AGENT_MUTATING_TASKS
-from link42_common.connection_types import GRE_START_WITH_CONFIG
+from link42_common.connection_types import GRE_START_WITH_CONFIG, WIREGUARD_SAFE_RENAME
 from link42_common.diagnostics import (
     redact_diagnostics,
     scrub_text_for_log,
@@ -99,6 +99,7 @@ def build_capabilities(platform_info: dict[str, Any] | None = None) -> list[str]
     capabilities = ["link.monitor", f"service:{service_manager}"]
     if service_manager != "unsupported":
         capabilities.insert(0, "wireguard")
+        capabilities.append(WIREGUARD_SAFE_RENAME)
     if shutil.which("birdc"):
         capabilities.extend([
             "bird",
