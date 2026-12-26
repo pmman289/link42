@@ -31,6 +31,7 @@ from .wireguard_files import (
     require_config,
 )
 from .wireguard_rename import preserve_rename_source, require_known_service_state, wireguard_running
+from .wireguard_uci import UciGuard
 from .service_manager import (
     DirectWgQuickManager,
     OpenRCServiceManager,
@@ -65,7 +66,7 @@ def sanitize_command_for_log(command: list[str]) -> list[str]:
     sanitized: list[str] = []
     hide_next = False
     sensitive_flags = {"-k", "--key", "--password", "--token"}
-    sensitive_fragments = ("private_key=", "preshared_key=", "password=", "token=")
+    sensitive_fragments = ("private_key=", "preshared_key=", "password=", "token=", "link42_owner=", "link42_receipt=")
     for item in command:
         text = str(item)
         lower_text = text.lower()
@@ -456,6 +457,21 @@ def _require_service_config_dir(manager: ServiceManager, wireguard_dir: str) -> 
         )
 
 
+def _uci_guard(payload: dict[str, Any], manager: ServiceManager) -> UciGuard | None:
+    if (
+        "requires_uci_backend" in payload
+        and payload["requires_uci_backend"] is not isinstance(manager, OpenWrtUciManager)
+    ):
+        raise RuntimeError("WireGuard configuration backend changed after task creation")
+    if "expected_config_sha256" in payload and isinstance(manager, (OpenWrtUciManager, UnsupportedServiceManager)):
+        raise RuntimeError("WireGuard file checks require a wg-quick backend")
+    if "uci_ownership" not in payload:
+        return None
+    if not isinstance(manager, OpenWrtUciManager):
+        raise RuntimeError("WireGuard UCI ownership checks require an OpenWrt UCI backend")
+    return UciGuard.from_payload(payload)
+
+
 def apply_wireguard_config(
     payload: dict[str, Any],
     wireguard_dir: str = DEFAULT_WIREGUARD_DIR,
@@ -476,6 +492,7 @@ def apply_wireguard_config(
     if safe_rename and (not previous_name or previous_name == interface_name):
         raise ValueError("WireGuard rename requires a different previous interface name")
     manager = detect_service_manager(run_command)
+    uci_guard = _uci_guard(payload, manager)
     if dry_run:
         parsed = parse_wg_quick(config_text, name=interface_name)
         uci = isinstance(manager, OpenWrtUciManager)
@@ -492,12 +509,13 @@ def apply_wireguard_config(
         previous_name = None
     guarded = "expected_config_sha256" in payload
     if isinstance(manager, OpenWrtUciManager):
-        if guarded:
-            raise RuntimeError("WireGuard file checks require a wg-quick backend")
-        if previous_name and not manager.state(previous_name)["managed"] and manager.state(interface_name)["managed"]:
+        if (
+            previous_name and not uci_guard and not manager.state(previous_name)["managed"]
+            and manager.state(interface_name)["managed"]
+        ):
             raise RuntimeError("cannot confirm previous OpenWrt deployment; check both UCI sections before retrying")
         return manager.apply_config(
-            interface_name, config_text, enable_on_boot=enable_on_boot, previous_name=previous_name,
+            interface_name, config_text, enable_on_boot=enable_on_boot, previous_name=previous_name, guard=uci_guard,
         )
     if guarded and previous_name and not safe_rename:
         raise ValueError("WireGuard file checks for a rename require rename_with_rollback")
@@ -811,29 +829,13 @@ def disable_wireguard_service(
 def start_wireguard_interface(
     payload: dict[str, Any], dry_run: bool = False, *, wireguard_dir: str | None = None,
 ) -> dict[str, Any]:
-    """启动指定 WireGuard 接口。"""
+    return _control_wireguard_interface(payload, wireguard_dir or DEFAULT_WIREGUARD_DIR, dry_run, start=True)
 
-    interface_name = validate_interface_name(payload["interface_name"])
-    if dry_run:
-        return {"changed": False, "dry_run": True, "message": "dry-run enabled, wg-quick up was not executed"}
-    current = get_wireguard_status(payload)
-    if current["runtime_status"] == "unknown":
-        raise RuntimeError(f"cannot determine wireguard interface {interface_name} status")
-    if current["runtime_status"] == "running":
-        return {"changed": False, "runtime_status": "running", "message": "interface already running"}
-    service_state = current["service"]
-    manager = detect_service_manager(run_command)
-    wireguard_dir = wireguard_dir or DEFAULT_WIREGUARD_DIR
-    if isinstance(manager, OpenWrtUciManager) and not service_state["managed"]:
-        raise RuntimeError("cannot confirm OpenWrt WireGuard interface ownership")
-    if service_state["managed"]:
-        _require_service_config_dir(manager, wireguard_dir)
-        return {
-            "changed": True,
-            "service": service_state,
-            "start": manager.start(interface_name),
-        }
-    return {"changed": True, "up": _direct_wireguard_manager(manager, wireguard_dir).start(interface_name)}
+
+def stop_wireguard_interface(
+    payload: dict[str, Any], dry_run: bool = False, *, wireguard_dir: str | None = None,
+) -> dict[str, Any]:
+    return _control_wireguard_interface(payload, wireguard_dir or DEFAULT_WIREGUARD_DIR, dry_run, start=False)
 
 
 def _check_cleanup_file(
@@ -845,50 +847,67 @@ def _check_cleanup_file(
         raise RuntimeError("missing WireGuard config; check the interface and service before retrying")
 
 
-def stop_wireguard_interface(
-    payload: dict[str, Any], dry_run: bool = False, *, wireguard_dir: str | None = None,
+def _control_wireguard_interface(
+    payload: dict[str, Any], wireguard_dir: str, dry_run: bool, *, start: bool,
 ) -> dict[str, Any]:
-    """关闭指定 WireGuard 接口。"""
+    """启动、停机要在状态查询和实际操作之间复核同一份配置，幂等回执同样需要校验。"""
 
-    interface_name = validate_interface_name(payload["interface_name"])
-    if dry_run:
-        return {"changed": False, "dry_run": True, "message": "dry-run enabled, wg-quick down was not executed"}
-    wireguard_dir = wireguard_dir or DEFAULT_WIREGUARD_DIR
+    name = validate_interface_name(payload["interface_name"])
     manager = detect_service_manager(run_command)
-    guarded = "expected_config_sha256" in payload
-    if guarded and isinstance(manager, (OpenWrtUciManager, UnsupportedServiceManager)):
-        raise RuntimeError("WireGuard file checks require a wg-quick backend")
-    target = wireguard_config_path(wireguard_dir, interface_name) if guarded else None
+    uci_guard = _uci_guard(payload, manager)
+    if dry_run:
+        action = "up" if start else "down"
+        return {"changed": False, "dry_run": True, "message": f"dry-run enabled, wg-quick {action} was not executed"}
+    target = wireguard_config_path(wireguard_dir, name) if "expected_config_sha256" in payload else None
     original = read_config(target) if target is not None else None
     current = get_wireguard_status(payload)
     if current["runtime_status"] == "unknown":
-        raise RuntimeError(f"cannot determine wireguard interface {interface_name} status")
+        raise RuntimeError(f"cannot determine wireguard interface {name} status")
+    active = current["runtime_status"] == "running"
+    service = current["service"]
     verified = {}
     if target is not None:
-        require_known_service_state(manager, current["service"])
-        _check_cleanup_file(payload, original, current)
+        require_known_service_state(manager, service)
+        if start:
+            if not _verify_wireguard_file(payload, original) or original is None:
+                raise RuntimeError("WireGuard configuration changed or missing; refresh before starting")
+        else:
+            _check_cleanup_file(payload, original, current)
         require_config(target, original)
         verified["file_guard_verified"] = True
-    if current["runtime_status"] == "stopped":
-        return {"changed": False, "runtime_status": "stopped", "message": "interface already stopped", **verified}
-    service_state = current["service"]
-    if isinstance(manager, OpenWrtUciManager) and not service_state["managed"]:
+    if isinstance(manager, OpenWrtUciManager) and uci_guard:
+        manager.check_ownership(name, uci_guard, active=active, cleanup=not start)
+        verified["uci_guard_verified"] = True
+    if active == start:
+        status = current["runtime_status"]
+        return {"changed": False, "runtime_status": status, "message": f"interface already {status}", **verified}
+
+    if isinstance(manager, OpenWrtUciManager) and not service["managed"]:
         raise RuntimeError("cannot confirm OpenWrt WireGuard interface ownership")
-    if service_state["managed"]:
+    result: dict[str, Any] = {"changed": True, **verified}
+    if service["managed"]:
         _require_service_config_dir(manager, wireguard_dir)
-        result = {
-            "changed": True,
-            "service": service_state,
-            "stop": manager.stop(interface_name),
-        }
-        wait_seconds = OPENWRT_INTERFACE_STOP_TIMEOUT_SECONDS if isinstance(manager, OpenWrtUciManager) else 0
-        result["runtime"] = assert_wireguard_stopped(interface_name, result, wait_seconds=wait_seconds)
+        result["service"] = service
+        if start:
+            result["start"] = manager.start(name)
+        else:
+            result["stop"] = manager.stop(name)
     else:
-        result = {"changed": True, "down": _direct_wireguard_manager(manager, wireguard_dir).stop(interface_name)}
-        result["runtime"] = assert_wireguard_stopped(interface_name, result)
+        direct = _direct_wireguard_manager(manager, wireguard_dir)
+        if start:
+            result["up"] = direct.start(name)
+        else:
+            result["down"] = direct.stop(name)
+    if not start:
+        wait = OPENWRT_INTERFACE_STOP_TIMEOUT_SECONDS if isinstance(manager, OpenWrtUciManager) else 0
+        result["runtime"] = assert_wireguard_stopped(name, result, wait_seconds=wait)
     if target is not None:
+        if start and not wireguard_running(_direct_wireguard_manager(manager, wireguard_dir), name):
+            raise RuntimeError("WireGuard interface did not start")
         require_config(target, original)
-    return {**result, **verified}
+    if isinstance(manager, OpenWrtUciManager) and uci_guard:
+        manager.check_ownership(name, uci_guard, active=start, cleanup=not start, wait=True)
+    return result
 
 
 def delete_wireguard_config(
@@ -901,6 +920,7 @@ def delete_wireguard_config(
     interface_name = validate_interface_name(payload["interface_name"])
     target = wireguard_config_path(wireguard_dir, interface_name)
     manager = detect_service_manager(run_command)
+    uci_guard = _uci_guard(payload, manager)
     if dry_run:
         return {
             "changed": False,
@@ -909,14 +929,12 @@ def delete_wireguard_config(
             "message": "dry-run enabled, config file was not deleted",
         }
     guarded = "expected_config_sha256" in payload
-    if guarded and isinstance(manager, (OpenWrtUciManager, UnsupportedServiceManager)):
-        raise RuntimeError("WireGuard file checks require a wg-quick backend")
     original = None if isinstance(manager, (OpenWrtUciManager, UnsupportedServiceManager)) else read_config(target)
     current = get_wireguard_status({"interface_name": interface_name})
     if current["runtime_status"] != "stopped":
         raise RuntimeError(f"wireguard interface {interface_name} must be stopped before deleting config")
     if isinstance(manager, OpenWrtUciManager):
-        return manager.delete_config(interface_name)
+        return manager.delete_config(interface_name, guard=uci_guard)
     if isinstance(manager, UnsupportedServiceManager):
         raise RuntimeError(manager.state(interface_name)["message"])
     if current["service"].get("managed"):

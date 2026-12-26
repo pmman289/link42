@@ -9,6 +9,7 @@ from pathlib import Path
 import stat
 import time
 from typing import Any
+from uuid import uuid4
 
 from link42_common.agent_protocol import bounded_list_result
 from link42_common.diagnostics import scrub_text_for_log
@@ -70,6 +71,14 @@ class NetworkTransition:
         self.ifdown = ifdown
         self.before: dict[str, bool] = {}
         self.touched = False
+        self.committed: tuple[bytes, int] | None = None
+
+    def remember_commit(self, path: Path) -> None:
+        """只允许用部署前快照回退本次提交，不能覆盖随后的人工提交。"""
+
+        self.committed = _snapshot(path)
+        if self.committed is None:
+            raise RuntimeError("OpenWrt network config is missing after commit")
 
     def capture(self, names: list[str]) -> None:
         for name in names:
@@ -85,7 +94,7 @@ class NetworkTransition:
         if not self.touched:
             return
         # 若 UCI revert 也失败，reload 会意外套用缓冲区中尚未提交的改动。
-        _require_clean_network(self.run, self.uci)
+        require_clean_network(self.run, self.uci)
         self.run(["ubus", "call", "network", "reload"], False)
         failed = []
         for name, active in self.before.items():
@@ -131,9 +140,15 @@ def protect_network_file(path: Path, runtime: NetworkTransition | None = None) -
         try:
             if before is not None:
                 contents, mode = before
-                if path.is_symlink():
-                    raise ValueError("network config became a symbolic link")
-                if not path.exists() or read_existing_bytes(path) != contents or stat.S_IMODE(path.stat().st_mode) != mode:
+                current = _snapshot(path)
+                if current != before:
+                    if runtime and runtime.committed is not None and current != runtime.committed:
+                        backup = path.with_name(f".{path.name}.link42-backup-{uuid4().hex}")
+                        atomic_write_bytes(backup, contents, mode=0o600)
+                        raise RuntimeError(
+                            f"OpenWrt network changed after commit; previous config saved at {backup}; "
+                            f"{scrub_text_for_log(failure)}"
+                        ) from failure
                     atomic_write_bytes(path, contents, mode=mode)
         except (OSError, ValueError) as restore_error:
             raise RuntimeError(f"{scrub_text_for_log(failure)}; UCI config restore failed") from restore_error
@@ -165,14 +180,16 @@ def network_sections(output: str) -> dict[str, dict[str, str]]:
         if not equals or not key.startswith("network."):
             continue
         name, _, field = key.removeprefix("network.").partition(".")
-        if name and field in ("", "proto", "link42_gre_name", "link42_managed", "listen_port"):
+        if name and field in (
+            "", "proto", "link42_gre_name", "link42_managed", "link42_owner", "link42_receipt", "listen_port",
+        ):
             if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
                 value = value[1:-1]
             sections.setdefault(name, {})[field] = value
     return sections
 
 
-def _require_clean_network(run: CommandRunner, uci: str) -> None:
+def require_clean_network(run: CommandRunner, uci: str) -> None:
     pending = run([uci, "changes", "network"], True)
     if pending.get("returncode") != 0 or pending.get("truncated") or not isinstance(pending.get("stdout"), str):
         raise RuntimeError("cannot inspect pending OpenWrt network changes")
@@ -181,13 +198,18 @@ def _require_clean_network(run: CommandRunner, uci: str) -> None:
 
 
 @contextmanager
-def uci_changes(run: CommandRunner, uci: str) -> Iterator[None]:
+def uci_changes(
+    run: CommandRunner, uci: str, *, transition: NetworkTransition | None = None,
+) -> Iterator[None]:
     """network 的 commit/revert 作用于整个配置包，不能混取用户尚未提交的更改。"""
 
-    _require_clean_network(run, uci)
+    require_clean_network(run, uci)
     try:
         yield
     except Exception as failure:
+        # 已提交的受保护操作没有待撤销的修改。此后出现的暂存项属于其他操作者。
+        if transition is not None and transition.committed is not None:
+            raise
         try:
             if run([uci, "revert", "network"], True).get("returncode") != 0:
                 raise RuntimeError("UCI revert failed")

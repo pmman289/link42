@@ -670,3 +670,38 @@ def test_unknown_service_state_cannot_confirm_absent_cleanup(monkeypatch, tmp_pa
     with pytest.raises(RuntimeError, match="unknown WireGuard service state"):
         cleanup_task(host, action, "absent")
     assert_read_only(host, {})
+
+
+@pytest.mark.parametrize("active", [False, True])
+def test_checked_start_requires_a_current_file_even_for_an_already_running_device(host, active):
+    if active:
+        host.running.add("wg0")
+    if not host.direct:
+        host.enabled.add("wg0")
+    snapshot = files(host.root)
+    started = cleanup_task(host, WIREGUARD_TASKS.start, digest("saved"))
+    assert started["file_guard_verified"] and started["changed"] is not active
+    assert host.running == {"wg0"} and files(host.root) == snapshot
+    host.calls.clear()
+    for expected in ["absent", digest("other")]:
+        with pytest.raises(RuntimeError, match="configuration changed"):
+            cleanup_task(host, WIREGUARD_TASKS.start, expected)
+    assert_read_only(host, snapshot)
+
+
+@pytest.mark.parametrize("case", ["missing", "replaced", "edited-during-start"])
+def test_guarded_start_never_acknowledges_a_missing_or_changed_config(host, case):
+    original = host.root / "wg0.conf"
+    if case == "missing":
+        original.unlink()
+    else:
+        def interrupt(command):
+            if command[1] in (("show",) if case == "replaced" else ("up", "start")):
+                original.write_text("external")
+        host.before = interrupt
+    with pytest.raises(RuntimeError, match="changed"):
+        cleanup_task(host, WIREGUARD_TASKS.start, digest("saved"))
+    if case != "edited-during-start":
+        assert all(command[1] in {"show", "is-active", "is-enabled"} for command in host.calls)
+    if case != "missing":
+        assert original.read_text() == "external"
