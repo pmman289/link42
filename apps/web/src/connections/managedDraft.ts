@@ -1,3 +1,4 @@
+import { endpointIdentity } from "../formRules";
 import { nodeEndpointOptions } from "../nodeForms";
 import type { ConfigItem, ManagedLink, NodeItem, PeerItem } from "../types";
 
@@ -9,6 +10,7 @@ type Params = {
   link?: ManagedLink;
   localImport?: ImportSide;
   peerImport?: ImportSide;
+  localImportPeerId?: number | null;
 };
 
 function end(
@@ -32,8 +34,14 @@ function end(
 }
 
 /** 导入时读取双方各自的接口与 Peer。仅编辑时使用主控保存的实际入口。 */
-export function managedDraft({ node, peerNode, link, localImport, peerImport }: Params) {
-  const local = link ? { config: link.local_interface, peer: link.local_peer } : localImport ?? {};
+export function managedDraft({ node, peerNode, link, localImport, peerImport, localImportPeerId }: Params) {
+  let local = link ? { config: link.local_interface, peer: link.local_peer } : localImport ?? {};
+  if (!link && local.config && localImportPeerId && peerNode?.id !== localImportPeerId) {
+    // 原 Peer 的入口、路由和高级选项属于之前选定的节点。切换后只保留本机接口本身。
+    local = { config: {
+      ...local.config, primary_peer_endpoint_host: null, primary_peer_endpoint_port: null, primary_peer_allowed_ips: [],
+    } };
+  }
   const peer = link ? { config: link.peer_interface, peer: link.peer_peer } : peerImport ?? {};
   return {
     local: end(node, local, peer, link, "local"),
@@ -49,8 +57,9 @@ export type ManagedDraft = ReturnType<typeof managedDraft>;
 
 export function endpointMismatch(side: ImportSide, target?: NodeItem) {
   if (!target || !side.peer) return false;
-  const host = side.peer.endpoint_host;
-  return !host || ![...target.endpoint_ips, target.public_ip, target.management_ip, target.hostname].includes(host);
+  const host = endpointIdentity(side.peer.endpoint_host);
+  return !host || ![...(target.endpoint_ips ?? []), target.public_ip, target.management_ip, target.hostname]
+    .some((item) => endpointIdentity(item) === host);
 }
 
 export function canReplace(item: ConfigItem) {

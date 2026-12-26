@@ -20,7 +20,13 @@ type Props = {
   saved: (item: ConnectionItem) => void;
 };
 
-type GreFields = { local: ConnectionEndpointItem | null; peer: ConnectionEndpointItem | null; managed: boolean; disabled: boolean };
+type GreFields = {
+  local: ConnectionEndpointItem | null;
+  peer: ConnectionEndpointItem | null;
+  peerId: number | null;
+  managed: boolean;
+  disabled: boolean;
+};
 
 function OuterFields({ local, peer, managed, disabled, node, peerNode }: GreFields & { node: NodeItem; peerNode?: NodeItem }) {
   const defaults = greOuterDefaults(local, peer);
@@ -52,9 +58,9 @@ function OuterFields({ local, peer, managed, disabled, node, peerNode }: GreFiel
         <div className="advancedGrid">
           {advanced.map(([name, label, hint, options, placeholder]) => (
             <Field key={name} label={label} hint={hint}>
-              <EndpointSelect name={name} key={options === peerIps ? peerNode?.id : node.id}
+              <EndpointSelect name={name} key={name === "local_bind_ip" ? node.id : peerNode?.id}
                 options={options} defaultValue={defaults[name]} placeholder={placeholder || "可选"}
-                disabled={disabled || (options === peerIps && !peerNode)} />
+                disabled={disabled || (name !== "local_bind_ip" && !peerNode)} />
             </Field>
           ))}
         </div>
@@ -63,7 +69,7 @@ function OuterFields({ local, peer, managed, disabled, node, peerNode }: GreFiel
   );
 }
 
-function TunnelFields({ local, peer, managed, disabled }: GreFields) {
+function TunnelFields({ local, peer, peerId, managed, disabled }: GreFields) {
   const addresses = local?.protocol_config.peer_tunnel_ips;
   const peerAddresses = peer?.tunnel_ips ?? (Array.isArray(addresses) ? addresses.map(String) : []);
   return (
@@ -72,22 +78,22 @@ function TunnelFields({ local, peer, managed, disabled }: GreFields) {
         <textarea name={managed ? "local_tunnel_ips" : "tunnel_ips"} rows={2} placeholder="10.42.8.1/30, fd42::1/64"
           defaultValue={local?.tunnel_ips.join(", ")} required disabled={disabled} />
       </Field>
-      <Field label="对端隧道地址" hint={managed ? undefined : "仅用于展示和建议监测目标，不会在本机添加。"}>
+      <Field key={"tunnel-" + peerId} label="对端隧道地址" hint={managed ? undefined : "仅用于展示和建议监测目标，不会在本机添加。"}>
         <textarea name="peer_tunnel_ips" rows={2} placeholder="10.42.8.2/30, fd42::2/64"
           defaultValue={peerAddresses.join(", ")} required={managed} disabled={disabled} />
       </Field>
-      <Field label={managed ? "本端经隧道路由" : "经隧道路由"} hint="本端通过 GRE 访问的对端网段。" wide={!managed}>
+      <Field key={"local-routes-" + peerId} label={managed ? "本端经隧道路由" : "经隧道路由"} hint="本端通过 GRE 访问的对端网段。" wide={!managed}>
         <textarea name={managed ? "local_routes" : "routes"} rows={2} placeholder="10.77.0.0/24, fd77::/64"
           defaultValue={local?.routes.join(", ")} disabled={disabled} />
       </Field>
-      {managed && <Field label="对端经隧道路由" hint="对端通过 GRE 访问的本端网段。">
+      {managed && <Field key={"peer-routes-" + peerId} label="对端经隧道路由" hint="对端通过 GRE 访问的本端网段。">
         <textarea name="peer_routes" rows={2} placeholder="10.88.0.0/24, fd88::/64" defaultValue={peer?.routes.join(", ")} disabled={disabled} />
       </Field>}
     </FormSection>
   );
 }
 
-function GreOptions({ local, disabled }: Pick<GreFields, "local" | "disabled">) {
+function GreOptions({ local, peerId, disabled }: Pick<GreFields, "local" | "peerId" | "disabled">) {
   const values = local?.protocol_config;
   const limit = typeof values?.encaplimit === "number" ? values.encaplimit : null;
   const [limited, setLimited] = useState(limit !== null);
@@ -96,7 +102,7 @@ function GreOptions({ local, disabled }: Pick<GreFields, "local" | "disabled">) 
       <Field label="MTU" hint="留空时 IPv4 外层默认 1476，IPv6 外层默认 1456。">
         <input name="mtu" defaultValue={local?.mtu ?? ""} inputMode="numeric" placeholder="自动" disabled={disabled} />
       </Field>
-      <Field label="GRE Key" hint="可选的 32 位无符号整数。">
+      <Field key={peerId} label="GRE Key" hint="可选的 32 位无符号整数。">
         <input name="gre_key" defaultValue={greProtocolString(local, "key")} inputMode="numeric" disabled={disabled} />
       </Field>
       <Field label="TTL" hint="外层报文最大跳数，留空使用系统默认值。">
@@ -128,7 +134,7 @@ export function GreForm({ node, managed, connection, busy, run, saved }: Props) 
   const peerNode = nodes.find((item) => item.id === peerId);
   const peers = nodes.filter((item) => item.id !== node.id && supportsGre(item));
   const disabled = busy || !supportsGre(node) || (!!connection && managed && !supportsGre(peerNode));
-  const fields = { local, peer, managed, disabled };
+  const fields = { local, peer, peerId, managed, disabled };
   const scope = managed ? "双方" : "本端";
 
   function submit(event: FormEvent<HTMLFormElement>) {
@@ -160,7 +166,7 @@ export function GreForm({ node, managed, connection, busy, run, saved }: Props) 
   return (
     <form className="gridForm describedForm" onSubmit={submit}>
       <FormSection title="接口" hint={managed ? "双方接口名最多 15 个字符，支持字母、数字、下划线和连字符。" : "只在当前节点部署，外部对端需自行配置。"}>
-        {managed && !connection && <Field label="对端节点" hint="仅显示在线且支持 GRE 的节点。" wide>
+        {managed && !connection && <Field label="对端节点" hint="仅显示在线且支持 GRE 的节点。切换会清空对端设置、双方路由、GRE Key 和风险确认。" wide>
           <select name="peer_node_id" required disabled={disabled} value={peerId ?? ""}
             onChange={(event) => setPeerId(Number(event.currentTarget.value) || null)}>
             <option value="">选择节点</option>
@@ -171,15 +177,15 @@ export function GreForm({ node, managed, connection, busy, run, saved }: Props) 
           <input name={managed ? "local_interface_name" : "interface_name"} required defaultValue={local?.interface_name}
             placeholder="gre_a" disabled={disabled} />
         </Field>
-        <Field label="对端接口名称" hint={managed ? peerNode?.name : "可选，仅记录对端名称。"}>
+        <Field key={peerId} label="对端接口名称" hint={managed ? peerNode?.name : "可选，仅记录对端名称。"}>
           <input name="peer_interface_name" required={managed} defaultValue={peer?.interface_name ?? greProtocolString(local, "peer_interface_name")}
             placeholder="gre_b" disabled={disabled} />
         </Field>
       </FormSection>
       <OuterFields {...fields} node={node} peerNode={peerNode} />
       <TunnelFields {...fields} />
-      <GreOptions local={local} disabled={disabled} />
-      <label className="checkField wideField dangerCheck">
+      <GreOptions local={local} peerId={peerId} disabled={disabled} />
+      <label key={peerId} className="checkField wideField dangerCheck">
         <input name="risk_accepted" type="checkbox" required disabled={disabled} />
         <span>我已确认 GRE 不加密，底层网络允许 GRE（协议或下一头部 47）。普通 IPv4 NAT 通常不可用，IPv6 需端到端可达。</span>
       </label>

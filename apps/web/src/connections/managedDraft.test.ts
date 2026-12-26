@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { endpointOptionsFrom } from "../EndpointFields";
 import { assertGreCapability, greOuterDefaults } from "../greForms";
 import type { ConfigItem, ConnectionEndpointItem, NodeItem, PeerItem } from "../types";
 import { canReplace, endpointMismatch, managedDraft, replacementOptions } from "./managedDraft";
@@ -72,6 +73,45 @@ describe("受管链路导入", () => {
     expect(endpointMismatch(localImport, left)).toBe(true);
     expect(endpointMismatch({ peer: { ...localImport.peer, endpoint_host: null } }, right)).toBe(true);
     expect(endpointMismatch({}, right)).toBe(false);
+  });
+
+  it.each([
+    ["2001:DB8:0:0::1", "[2001:db8::1]", true],
+    ["[fe80:0::1%ethA]", "fe80::1%ethA", true],
+    ["[fe80:0::1%ethA]", "fe80::1%etha", false],
+    ["GATE.example.", "gate.EXAMPLE", true],
+    ["192.0.2.1", "::ffff:192.0.2.1", false],
+    ["::ffff:c000:201", "[::ffff:192.0.2.1]", true],
+    ["192.0.2.1", "192.0.2.1.", false],
+  ])("导入入口 %s 和 %s 的匹配与下拉去重一致", (registered, imported, matches) => {
+    const item = { peer: { ...localImport.peer, endpoint_host: imported } };
+    expect(endpointMismatch(item, { ...right, endpoint_ips: [registered] })).toBe(!matches);
+    const options = endpointOptionsFrom(imported, [registered]);
+    expect(options).toHaveLength(matches ? 1 : 2);
+    expect(options[0]).toMatchObject({ value: imported, source: "imported" });
+  });
+
+  it("切换对端后，本端导入详情及列表摘要都不会把原 Peer 的设置重新预填", () => {
+    const original = {
+      config: {
+        ...config(1), interface_custom_config: "PostUp = echo local", primary_peer_endpoint_host: "old.example",
+        primary_peer_endpoint_port: 62000, primary_peer_allowed_ips: ["10.2.0.0/16"],
+      },
+      peer: { ...peer(1, 2), peer_custom_config: "Endpoint = old.example:62100" },
+    };
+    const draft = managedDraft({ node: left, localImport: original, peerNode: node(3), localImportPeerId: right.id });
+    expect(draft.local.config?.interface_custom_config).toBe("PostUp = echo local");
+    expect(draft.local.allowed).toEqual("");
+    expect(draft.local.peer).toBeUndefined();
+    expect(draft.peer).toMatchObject({ host: "192.0.2.3", port: "", imported: null });
+    expect(draft.keepalive).toBe(25);
+    expect(endpointMismatch(original, node(3))).toBe(true);
+    const after = managedDraft({
+      node: left, localImport: original, peerNode: node(3), localImportPeerId: right.id,
+      peerImport: { config: config(3), peer: peer(3, 1) },
+    });
+    expect(after.local.allowed).toBe("10.0.0.3/32");
+    expect(after.peer).toMatchObject({ host: "192.0.2.3", port: 51003 });
   });
 
   it("需要确认清理影响，入口不匹配时还须独立确认，普通新建绝不跳过地址校验", () => {

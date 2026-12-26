@@ -23,10 +23,12 @@ export default function EndpointPicker({
   options,
   disabled = false,
   locked = false,
+  retainDraft = false,
 }: EndpointProps) {
   const fieldLabel = useContext(FieldLabelContext);
   const field = useRef<HTMLInputElement>(null);
-  const [value, setValue] = useState(defaultValue);
+  const [custom, setValue] = useState<string | null>(null);
+  const value = custom ?? defaultValue;
   const [inputValue, setInputValue] = useState("");
   const selectedOption = useMemo<EndpointOption | null>(() => {
     if (!value) return null;
@@ -38,9 +40,11 @@ export default function EndpointPicker({
   }, [options, value]);
 
   useEffect(() => {
-    setValue(defaultValue);
+    // 导入明细可能晚于手动输入到达。由父表单按选中的节点和接口隔离草稿。
+    if (retainDraft) return;
+    setValue(null);
     setInputValue("");
-  }, [defaultValue]);
+  }, [defaultValue, retainDraft]);
 
   // 处理下拉选项变更。
   function handleChange(option: SingleValue<EndpointOption>) {

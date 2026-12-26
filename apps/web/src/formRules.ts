@@ -81,17 +81,28 @@ function isIpv4Address(value: string): boolean {
   return octets.length === 4 && octets.every((item) => /^(?:0|[1-9]\d{0,2})$/.test(item) && Number(item) <= 255);
 }
 
-/** 校验 IPv6 字面量。 */
-function isIpv6Address(value: string): boolean {
-  if (!value.includes(":") || !/^[\da-f:.]+(?:%[a-z0-9_.-]{1,15})?$/i.test(value)) return false;
+/** URL 的 IPv6 序列化统一压缩、大小写和内嵌 IPv4，接口作用域单独保留。 */
+function ipv6Identity(value: string): string | null {
+  if (!value.includes(":") || !/^[\da-f:.]+(?:%[a-z0-9_.-]{1,15})?$/i.test(value)) return null;
   const [address, zone] = value.split("%");
-  if (zone?.startsWith("-") || zone === "." || zone === "..") return false;
+  if (zone?.startsWith("-") || zone === "." || zone === "..") return null;
   try {
-    new URL(`http://[${address}]/`);
-    return true;
+    const host = new URL(`http://[${address}]/`).hostname;
+    return zone ? `${host}%${zone}` : host;
   } catch {
-    return false;
+    return null;
   }
+}
+
+/** 与主控的 _endpoint_identity 一致。仅比较字面量，不解析 DNS。 */
+export function endpointIdentity(value: string | null | undefined): string {
+  const text = value?.trim() ?? "";
+  const host = text.startsWith("[") && text.endsWith("]") && text.includes(":") ? text.slice(1, -1) : text;
+  if (isIpv4Address(host)) return "ipv4:" + host;
+  const ipv6 = ipv6Identity(host);
+  if (ipv6) return "ipv6:" + ipv6;
+  const name = host.replace(/\.$/, "").toLowerCase();
+  return name ? "dns:" + name : "";
 }
 
 /** 判断文本是否为 IP 字面量。 */
@@ -102,7 +113,7 @@ export function isIpAddress(value: string): boolean {
 /** 返回 IP 地址版本，非法地址返回 0。 */
 export function ipVersion(value: string): 0 | 4 | 6 {
   if (isIpv4Address(value.trim())) return 4;
-  if (isIpv6Address(value.trim())) return 6;
+  if (ipv6Identity(value.trim())) return 6;
   return 0;
 }
 
@@ -183,11 +194,7 @@ function field<Context = unknown>(rule: FormFieldRule<Context>): FormFieldRule<C
 
 /** 比较已校验的字面量，IPv6 压缩和展开写法应视为同一地址。 */
 function sameIp(left: string, right: string): boolean {
-  if (left === right) return true;
-  if (!left.includes(":") || !right.includes(":")) return false;
-  const [leftIp, leftZone] = left.split("%");
-  const [rightIp, rightZone] = right.split("%");
-  return leftZone === rightZone && new URL(`http://[${leftIp}]/`).hostname === new URL(`http://[${rightIp}]/`).hostname;
+  return endpointIdentity(left) === endpointIdentity(right);
 }
 
 /** 校验 GRE 外层地址和高级映射地址之间的关系。 */
@@ -353,7 +360,7 @@ function validatePeerEndpoint(values: FormValues, prefix = ""): FormValidationIs
 
 function validEndpointHost(host: string) {
   if (host.length > 255) return false;
-  if (host.startsWith("[") && host.endsWith("]")) return isIpv6Address(host.slice(1, -1));
+  if (host.startsWith("[") && host.endsWith("]")) return !!ipv6Identity(host.slice(1, -1));
   if (isIpAddress(host)) return true;
   const labels = host.replace(/\.$/, "").split(".");
   if (labels.length === 4 && labels.every((item) => /^\d+$/.test(item))) return false;

@@ -1,7 +1,7 @@
 import { lazy, Suspense, useContext } from "react";
 import { Plus, X } from "lucide-react";
 import { FieldLabelContext } from "./Fields";
-import { isIpAddress } from "./formRules";
+import { endpointIdentity, isIpAddress } from "./formRules";
 import { splitList } from "./formValues";
 import { nodeEndpointOptions } from "./nodeForms";
 import type { NodeItem } from "./types";
@@ -17,7 +17,7 @@ function uniqueEndpointOptions(options: EndpointOption[]): EndpointOption[] {
   // 同一个 host 只保留第一次出现的来源，确保原始导入 Endpoint 优先展示。
   const seen = new Set<string>();
   return options.filter((option) => {
-    const value = option.value.trim();
+    const value = endpointIdentity(option.value);
     if (!value || seen.has(value)) return false;
     seen.add(value);
     return true;
@@ -148,6 +148,7 @@ export type EndpointProps = {
   options: EndpointOption[];
   disabled?: boolean;
   locked?: boolean;
+  retainDraft?: boolean;
 };
 
 /** 资源尚未下载时保留表单值，加载失败也可使用普通输入框完成操作。 */

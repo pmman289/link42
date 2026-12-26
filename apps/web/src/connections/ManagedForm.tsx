@@ -34,13 +34,15 @@ export function ManagedForm(props: Props) {
   const notify = useNotify();
   const [peerId, setPeerId] = useState<number | null>(link?.peer_interface.node_id ?? null);
   const [localId, setLocalId] = useState(props.replaceId ?? null);
+  const [localImportPeerId, bindImportedPeer] = useState<number | null>(null);
   const [remoteId, setRemoteId] = useState<number | null>(null);
   const [middleware, change] = useState(() => middlewareDraft(link?.middleware));
+  const [portRevision, refreshPorts] = useState(0);
   const peerNode = nodes.find((item) => item.id === peerId);
   const options = nodes.filter((item) => item.id !== node.id && isNodeSelectable(item));
   const remote = useResource<ConfigItem[]>(!link && peerId ? `/api/nodes/${peerId}/wireguard/configs` : null);
-  const localOptions = configs.data?.filter(canReplace) ?? [];
-  const remoteOptions = remote.data?.filter(canReplace) ?? [];
+  const localOptions = configs.data?.filter((item) => item.node_id === node.id && canReplace(item)) ?? [];
+  const remoteOptions = remote.data?.filter((item) => item.node_id === peerId && canReplace(item)) ?? [];
   const multi = configs.data?.some(multiplePeerImport) || remote.data?.some(multiplePeerImport);
   const localConfig = localOptions.find((item) => item.id === localId);
   const remoteConfig = remoteOptions.find((item) => item.id === remoteId);
@@ -48,17 +50,33 @@ export function ManagedForm(props: Props) {
   const remotePeer = useResource<PeerItem | null>(replacementPath(remoteConfig?.id ?? null));
   const localImport = { config: localConfig, peer: localPeer.data };
   const peerImport = { config: remoteConfig, peer: remotePeer.data };
-  const draft = managedDraft({ node, peerNode, link, localImport, peerImport });
+  const draft = managedDraft({ node, peerNode, link, localImport, peerImport, localImportPeerId });
   const replacing = !!(localId || remoteId);
   const mismatch = endpointMismatch(localImport, peerNode) || endpointMismatch(peerImport, node);
   const missing = (localId && configs.data && !localConfig) || (remoteId && remote.data && !remoteConfig);
   const loading = !!(localId && (configs.loading || localPeer.loading)) || !!(remoteId && (remote.loading || remotePeer.loading));
-  const errors = [configs, remote, localPeer, remotePeer].filter((query) => query.error);
+  const errors = [
+    { query: configs, label: "本端导入列表" }, { query: remote, label: "对端导入列表" },
+    { query: localPeer, label: "本端 Peer 参数" }, { query: remotePeer, label: "对端 Peer 参数" },
+  ].filter(({ query }) => query.error && !query.loading);
   const online = isNodeSelectable(node);
   const peerOnline = !!peerNode && isNodeSelectable(peerNode);
   const ready = online && peerOnline && !missing && !loading && !(replacing && errors.length) && !(localId && !remoteId);
-  const fields = { draft, middleware, disabled: !online || busy, editing: !!link };
-  const importKey = `${localId ?? 0}-${remoteId ?? 0}-${loading}`;
+  // 列表和详情的请求状态不能改变字段身份，否则切换加载状态就会清空已编辑的草稿。
+  const local = `local-${node.id}-${localId ?? 0}`;
+  const peer = `peer-${peerId ?? 0}-${remoteId ?? 0}`;
+  const scope = { local, peer, pair: local + "-" + peer, portRevision };
+  const fields = { draft, middleware, scope, disabled: !online || busy, editing: !!link };
+  const remoteHint = !peerOnline ? "请先选择对端节点" : remote.loading ? "正在读取…"
+    : remote.error ? "读取失败，请重试" : localId ? "选择对应的导入配置" : "不替换";
+
+  function choosePeer(id: number | null) {
+    if (peerId === id) return;
+    if (localId && !localImportPeerId) bindImportedPeer(id);
+    setPeerId(id);
+    setRemoteId(null);
+    change(middlewareDraft());
+  }
 
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -74,7 +92,11 @@ export function ManagedForm(props: Props) {
           method: "PATCH", body: JSON.stringify(payload),
         });
         clearSubmittedKey(form, values, "udp2raw_password");
-        if (form.isConnected) props.saved(result);
+        if (form.isConnected) {
+          // 主控可能为清空的监听字段补回原端口，保存后即使端口号没变也要显示实际值。
+          refreshPorts((version) => version + 1);
+          props.saved(result);
+        }
       } else {
         const authorization = replacementOptions(values, localId, remoteId, mismatch);
         const result = await api<Pick<ManagedLink, "local_interface" | "peer_interface">>(
@@ -90,41 +112,47 @@ export function ManagedForm(props: Props) {
   return (
     <form className="gridForm describedForm" onSubmit={submit}>
       {!link && <FormSection title="节点与导入" hint="只在接管现有连接时选择导入配置。普通新建保留“不替换”。">
-        <Field label="对端节点" wide>
+        <Field label="对端节点" wide hint="切换节点会清空对端设置、双方路由、中间层和替换确认。">
           <select name="peer_node_id" required value={peerId ?? ""} disabled={!online || busy}
-            onChange={(event) => { setPeerId(Number(event.currentTarget.value) || null); setRemoteId(null); }}>
+            onChange={(event) => choosePeer(Number(event.currentTarget.value) || null)}>
             <option value="">选择节点</option>
             {options.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
           </select>
         </Field>
         <Field label="替换本端导入配置">
           <select value={localId ?? ""} disabled={!online || busy || configs.loading} aria-busy={configs.loading}
-            onChange={(event) => setLocalId(Number(event.currentTarget.value) || null)}>
+            onChange={(event) => {
+              setLocalId(Number(event.currentTarget.value) || null);
+              bindImportedPeer(peerId);
+            }}>
             <option value="">{configs.loading ? "正在读取…" : "不替换"}</option>
             {localOptions.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
           </select>
         </Field>
         <Field label="替换对端导入配置" hint={localId ? "本端转为受管连接时须选择对应的对端配置。" : undefined}>
-          <select value={remoteId ?? ""} required={!!localId} disabled={!online || busy || !peerOnline || remote.loading}
+          <select value={remoteId ?? ""} required={!!localId} disabled={!online || busy || !peerOnline || remote.loading || !remote.data}
             aria-busy={remote.loading} onChange={(event) => setRemoteId(Number(event.currentTarget.value) || null)}>
-            <option value="">{remote.loading ? "正在读取…" : "不替换"}</option>
+            <option value="">{remoteHint}</option>
             {remoteOptions.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
           </select>
         </Field>
         {peerId && !peerOnline && <div role="alert" className="syncIssue wideField">对端已离线，请重新选择在线节点。</div>}
+        {peerOnline && remote.loading && <p role="status" className="wideField formNotice">正在读取{peerNode.name}的导入列表…</p>}
+        {peerOnline && localId && remote.data && !remoteOptions.length &&
+          <p role="status" className="wideField formNotice">{peerNode.name}没有可替换的导入配置。请先在对端导入，或切换节点。</p>}
         {multi && <p className="wideField formNotice">仅显示可替换的导入记录。包含多个 Peer 的配置需要先拆分为点对点连接。</p>}
         {!!missing && <div role="alert" className="syncIssue wideField">所选导入记录已变化，请重新选择。</div>}
-        {!!errors.length && <div role="alert" className="syncIssue wideField">
-          <span>导入信息读取失败。{errors[0].error}</span>
-          <button type="button" className="textButton" onClick={() => errors.forEach((query) => void query.refresh(true))}>重试</button>
-        </div>}
+        {errors.map(({ query, label }) => <div key={label} role="alert" className="syncIssue wideField">
+          <span>{label}读取失败。{query.error}</span>
+          <button type="button" className="textButton" onClick={() => void query.refresh(true)}>重试{label}</button>
+        </div>)}
         {loading && <div role="status" className="empty wideField">正在读取导入参数…</div>}
       </FormSection>}
-      <EndpointFields key={"end-" + importKey} {...fields} />
-      <MiddlewareFields value={middleware} change={change} disabled={!online || busy}
+      <EndpointFields {...fields} />
+      <MiddlewareFields key={scope.pair} value={middleware} change={change} disabled={!online || busy}
         localNode={node} peerNode={peerNode ?? null} defaults={link?.middleware} />
-      <SharedLinkFields key={"shared-" + importKey} {...fields} />
-      {replacing && !loading && !missing && <div key={importKey + "-" + peerId} className="stack wideField">
+      <SharedLinkFields {...fields} />
+      {replacing && ready && <div key={scope.pair + "-" + mismatch} className="stack wideField">
         <p className="formNotice dangerText">
           将替换 {[localConfig && `${node.name} / ${localConfig.name}`, remoteConfig && `${peerNode?.name} / ${remoteConfig.name}`].filter(Boolean).join("、")}。
           提交后，主控会删除对应的旧记录与监测历史，通知 Agent 停止并删除旧接口配置，再使用新密钥部署双方连接。请先备份。

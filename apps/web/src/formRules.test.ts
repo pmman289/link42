@@ -181,6 +181,27 @@ function managedWireGuardData(overrides: Record<string, string> = {}): FormData 
 }
 
 describe("部署前校验", () => {
+  it("直连允许主控自动分配监听端口，单边映射独立生效，仍要求至少一个入口地址", () => {
+    const data = formData({
+      local_interface_name: "wg-a", peer_interface_name: "wg-b",
+      local_tunnel_ips: "10.42.0.1/32", peer_tunnel_ips: "10.42.0.2/32",
+      local_endpoint_host: "192.0.2.1", peer_endpoint_host: "edge.example.org",
+    });
+    const validate = () => validateFormData(data, managedWireGuardFormRule, {
+      middlewareType: "none", requirePeerNode: false,
+    });
+    expect(validate()).toEqual([]);
+    data.set("local_endpoint_host", "");
+    expect(validate()).toEqual([]);
+    data.set("peer_endpoint_port", "65001");
+    expect(validate()).toEqual([]);
+    data.set("peer_endpoint_port", "65536");
+    expect(validate()[0].field).toBe("peer_endpoint_port");
+    data.set("peer_endpoint_port", "");
+    data.set("peer_endpoint_host", "");
+    expect(validate()[0].field).toBe("local_endpoint_host");
+  });
+
   it("拒绝不会被正确渲染的入口主机，接受带作用域的 IPv6", () => {
     const validate = (host: string) => validateFormData(
       managedWireGuardData({ local_endpoint_host: host }), managedWireGuardFormRule,
