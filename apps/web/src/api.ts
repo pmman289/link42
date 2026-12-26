@@ -16,8 +16,23 @@ export class ApiError extends Error {
 
 export type ApiOptions = RequestInit & { skipAuth?: boolean; timeoutMs?: number };
 
-/** 读取响应体也计入超时。写入超时后由操作者核对主控状态，禁止自动重放。 */
+export function revisionHeaders(revision: string | null | undefined): Record<string, string> {
+  return revision ? { "X-Link42-If-Revision": revision } : {};
+}
+
 export function api<T>(path: string, options: ApiOptions = {}): Promise<T> {
+  return requestJson<T>(path, options);
+}
+
+/** 把版本与本次读取的对象绑定，后台轮询不能替换旧草稿持有的版本。 */
+export async function apiWithRevision<T>(path: string, options: ApiOptions = {}): Promise<{ data: T; revision: string | null }> {
+  let revision: string | null = null;
+  const data = await requestJson<T>(path, options, (value) => { revision = value; });
+  return { data, revision };
+}
+
+/** 读取响应体也计入超时。写入超时后由操作者核对主控状态，禁止自动重放。 */
+function requestJson<T>(path: string, options: ApiOptions, receiveRevision?: (value: string | null) => void): Promise<T> {
   return authRequests.run(async (assertCurrent) => {
     const { skipAuth, headers: suppliedHeaders, timeoutMs, signal, ...request } = options;
     const headers = new Headers(suppliedHeaders);
@@ -46,6 +61,7 @@ export function api<T>(path: string, options: ApiOptions = {}): Promise<T> {
         }
         throw new ApiError(response.status, formatApiError(response.status, body, response.statusText));
       }
+      receiveRevision?.(response.headers.get("X-Link42-Revision"));
       if (response.status === 204) return undefined as T;
       const data = await response.json() as T;
       if (controller.signal.aborted) throw new StaleRequestError();

@@ -10,7 +10,7 @@ from typing import Annotated
 from pydantic import AfterValidator, BaseModel, Field, field_validator
 
 from .agent import AgentCredentials
-from .validation import PatchField, PositiveId, _validate_display_text, valid_ipv6_zone
+from .validation import PatchField, PositiveId, _validate_display_text, normalize_database_datetime, valid_ipv6_zone
 
 
 def _monitor_target(value: str) -> str:
@@ -130,6 +130,16 @@ class AgentLinkMonitorResultItem(BaseModel):
     success: bool
     latency_ms: float | None = None
     error: str | None = Field(default=None, max_length=500)
+
+    @field_validator("checked_at")
+    @classmethod
+    def validate_checked_at(cls, value: datetime | None) -> datetime | None:
+        """边界年份应用偏移量后可能越界。以字段错误拒收，避免到写事务中才失败。"""
+
+        try:
+            return normalize_database_datetime(value)
+        except (OverflowError, ValueError) as exc:
+            raise ValueError("checked_at is outside the UTC datetime range") from exc
 
     @field_validator("latency_ms")
     @classmethod

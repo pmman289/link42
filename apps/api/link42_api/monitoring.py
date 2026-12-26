@@ -6,7 +6,7 @@ import logging
 from collections import defaultdict
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from itertools import groupby, pairwise
 from operator import itemgetter
 from typing import Any, Protocol
@@ -261,26 +261,30 @@ def load_monitor_summaries(
     return result
 
 
-def interface_monitor(db: Session, interface_id: int) -> models.LinkMonitor | None:
+def interface_monitor(db: Session, interface_id: int, *, writing: bool = False) -> models.LinkMonitor | None:
     """读取配置绑定的第一个链路监测目标。"""
 
-    return db.scalar(
+    query = (
         select(models.LinkMonitor)
         .where(models.LinkMonitor.interface_id == interface_id)
         .order_by(models.LinkMonitor.id)
         .limit(1)
+        .execution_options(populate_existing=True)
     )
+    return db.scalar(query.with_for_update() if writing else query)
 
 
-def connection_endpoint_monitor(db: Session, endpoint_id: int) -> models.LinkMonitor | None:
+def connection_endpoint_monitor(db: Session, endpoint_id: int, *, writing: bool = False) -> models.LinkMonitor | None:
     """读取通用连接端点绑定的第一个链路监测目标。"""
 
-    return db.scalar(
+    query = (
         select(models.LinkMonitor)
         .where(models.LinkMonitor.connection_endpoint_id == endpoint_id)
         .order_by(models.LinkMonitor.id)
         .limit(1)
+        .execution_options(populate_existing=True)
     )
+    return db.scalar(query.with_for_update() if writing else query)
 
 
 def monitor_read(db: Session, monitor: models.LinkMonitor, window: timedelta = MONITOR_SUMMARY_WINDOW) -> schemas.LinkMonitorRead:
@@ -311,8 +315,11 @@ def configure_monitor(
 
     now = utc_now()
     if monitor is None:
+        # SQLite 会复用已删除的主键，且 CURRENT_TIMESTAMP 只有秒精度。
+        # 即使同一地址在同一秒内重建，也要隔开前一实例的迟到样本。
         monitor = models.LinkMonitor(
             node_id=node_id, interface_id=interface_id, connection_endpoint_id=endpoint_id,
+            created_at=now, target_changed_at=now,
         )
         db.add(monitor)
     elif monitor.target_host != payload.target_host:
@@ -360,6 +367,24 @@ def claim_due_monitors(db: Session, node_id: int, now: datetime) -> list[schemas
     return claimed
 
 
+def _undated_sample_time(monitor: models.LinkMonitor, now: datetime, remaining: int) -> datetime | None:
+    """无时间的旧报文只接受初始目标在当前下发窗口内的首批结果。"""
+
+    checked_at = now - timedelta(microseconds=remaining)
+    if monitor.target_changed_at is None:
+        # 升级前的原始记录没有目标起点，保留历史协议行为。
+        return checked_at
+    if monitor.created_at != monitor.target_changed_at or monitor.next_due_at is None or monitor.next_due_at <= now:
+        return None
+    claimed_at = monitor.next_due_at - timedelta(seconds=monitor.interval_seconds)
+    if not monitor.created_at <= claimed_at <= now:
+        return None
+    if monitor.last_checked_at is not None and monitor.last_checked_at >= claimed_at:
+        return None
+    # 粗粒度时钟可能令派发与上报时刻相等。此时由样本主键保持批内顺序。
+    return max(checked_at, claimed_at)
+
+
 def record_monitor_results(
     db: Session, node_id: int, results: list[schemas.AgentLinkMonitorResultItem], now: datetime,
 ) -> tuple[int, int]:
@@ -387,17 +412,14 @@ def record_monitor_results(
             continue
         if not monitor.enabled or (item.target_host is not None and item.target_host != monitor.target_host):
             continue
-        # 新 Agent 回传原始目标，旧 Agent 至少需要可核对的采样时间。
-        if monitor.target_changed_at is not None and item.target_host is None and item.checked_at is None:
-            continue
-        cutoff = now - timedelta(days=monitor.retention_days)
-        cutoffs[cutoff].add(monitor.id)
         checked_at = item.checked_at
         if checked_at is None:
-            # 批次内未带时间的样本各自保留，并保持原始顺序。
-            checked_at = now - timedelta(microseconds=len(results) - index)
-        elif checked_at.tzinfo is not None:
-            checked_at = checked_at.astimezone(timezone.utc).replace(tzinfo=None)
+            # 换址后不能仅凭 ID 或 IP 判断它属于哪一轮，即使后来改回了同一个 IP。
+            checked_at = _undated_sample_time(monitor, now, len(results) - index)
+            if checked_at is None:
+                continue
+        cutoff = now - timedelta(days=monitor.retention_days)
+        cutoffs[cutoff].add(monitor.id)
         checked_at = min(checked_at, now)
         if checked_at < cutoff or (monitor.target_changed_at is not None and checked_at < monitor.target_changed_at):
             continue

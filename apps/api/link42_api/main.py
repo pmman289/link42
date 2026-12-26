@@ -384,6 +384,7 @@ def create_app() -> FastAPI:
         allow_credentials=bool(origins),
         allow_methods=["*"],
         allow_headers=["*"],
+        expose_headers=["X-Link42-Revision"],
     )
     application.middleware("http")(require_api_authentication)
     telemetry.install(application)

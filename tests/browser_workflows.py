@@ -67,9 +67,14 @@ def panel(browser, monkeypatch, request, engine):
     errors = []
     expiry = request.node.get_closest_marker("expires_session")
     expected_unauthorized = {"/api/auth/me", *(expiry.args if expiry else ())}
+    expected_errors = [mark.args for mark in request.node.iter_markers("expects_http_error")]
 
     def check_response(response):
         url = urlsplit(response.url)
+        actual = (response.request.method, url.path, response.status)
+        if response.status >= 400 and actual in expected_errors:
+            expected_errors.remove(actual)
+            return
         if response.status >= 400 and not (response.status == 401 and url.path in expected_unauthorized):
             errors.append(f"{response.request.method} {url.path} {response.status}")
 
@@ -88,6 +93,7 @@ def panel(browser, monkeypatch, request, engine):
                 page.get_by_role("button", name="杭州 192.0.2.1 在线", exact=True).click()
             yield page
             assert not errors
+            assert not expected_errors, f"未收到预期错误 {expected_errors}"
         finally:
             page.context.close()
 
@@ -270,7 +276,10 @@ def test_edit_port_and_logout(panel):
     purpose.fill("状态面板")
     with page.expect_response(lambda r: "/port-inventory/entries/" in r.url and r.request.method == "PATCH"):
         purpose.press("Enter")
+    # 响应头到达时仍在读取正文。等待列表接受写入且关闭保护已经解除。
+    expect(dialog.get_by_role("button", name="关闭", exact=True)).to_be_enabled()
     page.keyboard.press("Escape")
+    expect(dialog).not_to_be_visible()
     page.get_by_role("button", name="打开插件").click()
     dialog.get_by_role("tab", name=re.compile("端口台账")).click()
     expect(purpose).to_have_value("状态面板")

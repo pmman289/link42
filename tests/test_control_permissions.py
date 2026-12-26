@@ -174,10 +174,14 @@ def test_lg_and_account_errors_do_not_echo_input_or_allow_caching(browser):
 
 @pytest.mark.parametrize("mutation", ["kind", "node", "queue", "control"])
 @pytest.mark.parametrize("state", ["running", "succeeded", "cached"])
-def test_invalid_query_task_binding_never_exposes_another_result_or_times_out_its_task(db, key, mutation, state):
+def test_invalid_query_task_binding_never_exposes_another_result_or_times_out_its_task(db, key, mutation, state, monkeypatch):
+    # 两次请求必须在同一短缓存窗口内，不能依赖测试进程恰好未被系统暂停调度。
+    now = utc_now()
+    db.get(models.Node, 1).last_seen_at = now
+    db.commit()
+    monkeypatch.setattr("link42_api.looking_glass_requests.utc_now", lambda: now)
     original = submit(db, key)
     task = original.agent_task
-    now = utc_now()
     task.status = "running" if state == "running" else "succeeded"
     task.started_at = now
     task.result = {"stdout": "private unrelated output"}

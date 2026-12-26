@@ -40,6 +40,7 @@ pythonpath = [
 testpaths = ["tests"]
 markers = [
   "expires_session(*paths): expect a real HTTP 401 at these paths in a browser session expiry scenario",
+  "expects_http_error(method, path, status): require one specific HTTP failure in a browser test",
   "python_helper: trusted inline Python unit test in a timeout-limited child interpreter",
   "runs_artifact: runs an installer, application binary, or script under test and needs an appropriate isolated environment",
 ]

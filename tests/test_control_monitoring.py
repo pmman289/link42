@@ -17,17 +17,23 @@ NEW = "fe80::1%wg-demo"
 
 
 @pytest.fixture
-def monitor(db):
+def monitor(db, monkeypatch):
     interface = models.WireGuardInterface(node_id=1, name="wg-demo")
     db.add(interface)
     db.flush()
-    monitors.upsert_interface_link_monitor(
-        interface.id,
-        schemas.LinkMonitorCreate(target_host=OLD, interval_seconds=24, retention_days=2, name="demo"),
-        db,
-    )
-    item = db.scalar(select(models.LinkMonitor))
     now = utc_now() - timedelta(seconds=5)
+    created = now - timedelta(seconds=5)
+    with monkeypatch.context() as clock:
+        clock.setattr("link42_api.monitoring.utc_now", lambda: created)
+        monitors.upsert_interface_link_monitor(
+            interface.id,
+            schemas.LinkMonitorCreate(target_host=OLD, interval_seconds=24, retention_days=2, name="demo"),
+            db,
+        )
+        item = db.scalar(select(models.LinkMonitor))
+        assert item.created_at == item.target_changed_at == created
+        clock.setattr(agent, "utc_now", lambda: created + timedelta(seconds=1))
+        assert agent.agent_link_monitor_poll(schemas.AgentPollRequest(**IDENTITY), db).monitors
     assert record_monitor_results(
         db, 1, [schemas.AgentLinkMonitorResultItem(monitor_id=item.id, success=True, latency_ms=100)], now,
     ) == (1, 0)
@@ -72,9 +78,10 @@ def test_chart_and_topology_exclude_history_from_a_previous_target(db, monitor, 
 
 
 def test_patch_preserves_other_settings_and_ignores_in_flight_results_after_disable(db, monitor):
+    created = monitor.target_changed_at
     saved = monitors.update_link_monitor(monitor.id, schemas.LinkMonitorUpdate(enabled=False), db)
     assert not saved.enabled and monitor.next_due_at is None
-    assert monitor.target_changed_at is None
+    assert monitor.target_changed_at == created
     assert (saved.name, saved.interval_seconds, saved.retention_days, saved.target_host) == ("demo", 24, 2, OLD)
     assert record_monitor_results(
         db, 1, [schemas.AgentLinkMonitorResultItem(monitor_id=monitor.id, success=False)], utc_now(),
