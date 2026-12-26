@@ -46,6 +46,7 @@ def stage(tmp_path, monkeypatch):
         monkeypatch.setattr(upgrade, name, root / filename)
     monkeypatch.setattr(upgrade, "OPENWRT_SOURCE_DIR", tmp_path / "source")
     monkeypatch.setattr(upgrade, "get_service_manager_name", lambda: "systemd")
+    monkeypatch.setattr(upgrade.shutil, "which", lambda name: "/usr/bin/systemd-run" if name == "systemd-run" else None)
     for name in ("run_bounded_command", "schedule_upgrade_script", "open_controller_asset"):
         monkeypatch.setattr(upgrade, name, Mock(side_effect=AssertionError("unexpected external action")))
     return root
@@ -146,6 +147,28 @@ def test_old_controller_without_upgrade_id_remains_supported(stage):
     del request["upgrade_id"]
     assert upgrade.self_upgrade(request, CONFIG, dry_run=True)["status"] == "staged"
     assert list(stage.iterdir()) == []
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_systemd_without_transient_unit_fails_before_downloading(stage, monkeypatch, dry_run):
+    monkeypatch.setattr(upgrade.shutil, "which", lambda name: None)
+    with pytest.raises(RuntimeError, match="systemd-run.*手动覆盖安装"):
+        upgrade.self_upgrade(PAYLOAD, CONFIG, dry_run=dry_run)
+    assert not list(stage.iterdir())
+    upgrade.open_controller_asset.assert_not_called()
+    upgrade.schedule_upgrade_script.assert_not_called()
+
+
+@pytest.mark.parametrize("scheduler,libc", [(False, "glibc"), (True, "glibc"), (True, "musl")])
+def test_systemd_capability_requires_scheduler_and_binary_mode(monkeypatch, scheduler, libc):
+    monkeypatch.setattr(main, "get_agent_platform", lambda: {"service_manager": "systemd", "libc": libc})
+    monkeypatch.setattr(main, "refresh_gre_probes", Mock())
+    monkeypatch.setattr(main, "gre_runtime_supported", lambda: False)
+    monkeypatch.setattr(main, "node_plugin_capabilities", lambda **_: [])
+    monkeypatch.setattr(main.shutil, "which", lambda name: "/bin/systemd-run" if scheduler and name == "systemd-run" else None)
+    snapshot = main.collect_agent_snapshot()
+    assert snapshot.platform["has_systemd_run"] is scheduler
+    assert ("agent.self_upgrade" in snapshot.capabilities) is (scheduler and libc == "glibc")
 
 
 def test_unverified_download_is_never_marked_executable(stage, monkeypatch):

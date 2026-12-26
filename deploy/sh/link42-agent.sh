@@ -780,15 +780,23 @@ is_musl_system() {
 }
 
 run_as_root_hint() {
-  cat >&2 <<EOF
+  cat >&2 <<'EOF'
 Usage:
-  curl -qfsSL --max-redirs 0 --globoff $SCRIPT_URL | sudo env \\
-    LINK42_SERVER_URL=https://controller.example \\
-    LINK42_NODE_ID=1 \\
-    LINK42_AGENT_TOKEN_PROMPT=1 \\
-    sh
+controller='https://controller.example'
+(
+  umask 077 && installer=$(mktemp /tmp/link42-agent.XXXXXX) &&
+  trap 'rm -f "$installer"' 0 && trap 'exit 1' HUP INT TERM &&
+  code=$(curl -qfsS --max-redirs 0 --globoff --proto '=https' \
+    --connect-timeout 15 --max-time 120 --max-filesize 1048576 \
+    -o "$installer" -w '%{http_code}' "$controller/sh/link42-agent.sh") &&
+  [ "$code" = 200 ] && [ -s "$installer" ] &&
+  sudo env LINK42_SERVER_URL="$controller" LINK42_NODE_ID=1 LINK42_AGENT_TOKEN_PROMPT=1 sh "$installer"
+)
 
-  curl -qfsSL --max-redirs 0 --globoff $SCRIPT_URL | sudo sh -s -- uninstall
+Replace the controller URL and node ID before use. Omit sudo when running as root.
+For an HTTP test controller, also set --proto '=http'.
+To uninstall using a verified local copy:
+  sudo sh /path/to/link42-agent.sh uninstall
 EOF
 }
 

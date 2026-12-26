@@ -14,7 +14,7 @@ import traceback
 from typing import Any, Union
 
 from link42_common.agent_protocol import AGENT_MONITOR_BATCH_LIMIT, AGENT_MUTATING_TASKS
-from link42_common.connection_types import GRE_START_WITH_CONFIG, WIREGUARD_SAFE_RENAME
+from link42_common.connection_types import GRE_START_WITH_CONFIG, WIREGUARD_FILE_GUARD, WIREGUARD_SAFE_RENAME
 from link42_common.diagnostics import (
     redact_diagnostics,
     scrub_text_for_log,
@@ -100,6 +100,8 @@ def build_capabilities(platform_info: dict[str, Any] | None = None) -> list[str]
     if service_manager != "unsupported":
         capabilities.insert(0, "wireguard")
         capabilities.append(WIREGUARD_SAFE_RENAME)
+        if service_manager != "openwrt-uci":
+            capabilities.append(WIREGUARD_FILE_GUARD)
     if shutil.which("birdc"):
         capabilities.extend([
             "bird",
@@ -136,7 +138,15 @@ def build_capabilities(platform_info: dict[str, Any] | None = None) -> list[str]
             "middleware.udp2raw",
             "middleware.udp2raw.icmp",
         ])
-    if service_manager in {"systemd", "openwrt-uci"}:
+    scheduler = platform_info.get("has_systemd_run")
+    if service_manager == "systemd" and scheduler is None:
+        scheduler = bool(shutil.which("systemd-run"))
+    if service_manager == "openwrt-uci" or (
+        service_manager == "systemd"
+        and platform_info.get("libc") != "musl"
+        and platform_info.get("distro_id") != "alpine"
+        and scheduler is True
+    ):
         capabilities.append("agent.self_upgrade")
     if service_manager == "systemd":
         capabilities.extend([
@@ -157,6 +167,8 @@ def collect_agent_snapshot() -> AgentSnapshot:
 
     refresh_gre_probes()
     platform = get_agent_platform()
+    if platform.get("service_manager") == "systemd":
+        platform["has_systemd_run"] = bool(shutil.which("systemd-run"))
     capabilities = build_capabilities(platform)
     return AgentSnapshot(capabilities=capabilities, platform=platform)
 
@@ -460,6 +472,10 @@ def execute_and_report_task(client: AgentClient, config: AgentConfig, task: dict
                 "dry_run": True, "changed": False, "error_code": "dry_run",
                 "error": "节点启用了演练模式，未执行实际变更",
             }
+        elif task_type in {"node_plugin.bird.apply", "node_plugin.bird.apply_many"} and result.get("applied") is False:
+            # 校验和重载失败会正常返回恢复结果，保留命令输出及恢复状态供控制端诊断。
+            status = "failed"
+            result = {**result, "error": result.get("error") or "BIRD configuration was not applied"}
         else:
             status = "succeeded"
         if status == "succeeded" and task_type in {"agent.self_upgrade", "middleware.install"}:

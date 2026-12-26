@@ -9,7 +9,12 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
 from .. import models, schemas
-from ..agent_releases import build_agent_upgrade_plan, controller_url_for_agent
+from ..agent_releases import (
+    agent_release_download_url,
+    agent_upgrade_platform,
+    build_agent_upgrade_plan,
+    controller_url_for_agent,
+)
 from ..database import get_db
 from ..node_runtime import require_task_supported
 from ..node_tasks import enqueue_node_task, lock_node
@@ -62,11 +67,12 @@ def request_agent_upgrade(
         dedup_key=f"node:{node_id}:agent.self_upgrade",
         payload={
             "upgrade_id": uuid4().hex,
+            "current_version": node.agent_version,
             "target_version": plan.target_version,
-            "download_url": (
-                f"{controller_url}/api/agent/releases/{plan.target_version}/download"
-                f"?platform={plan.matched_platform}"
-            ),
+            "force": payload.force,
+            "agent_platform": agent_upgrade_platform(node),
+            "platform": plan.matched_platform,
+            "download_url": agent_release_download_url(controller_url, plan.target_version, plan.matched_platform),
             "sha256": asset.sha256,
             "size": asset.size,
             "upgrade_mode": asset.install_mode,

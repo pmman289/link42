@@ -133,12 +133,19 @@ def _local_binary_path(payload: dict[str, Any], *, dry_run: bool) -> Path:
     return path
 
 
+def _require_upgrade_scheduler(service_manager: str) -> None:
+    if service_manager == "systemd":
+        if not shutil.which("systemd-run"):
+            # setsid 不会脱离原服务的 cgroup，停止旧 Agent 时会连同升级进程一起终止。
+            raise RuntimeError("节点缺少 systemd-run，无法独立调度升级，请改用主控提供的手动覆盖安装命令")
+    elif service_manager != "openwrt-uci":
+        raise RuntimeError("agent self upgrade requires systemd or OpenWrt procd")
+
+
 def self_upgrade(payload: dict[str, Any], config: AgentConfig, dry_run: bool = False) -> dict[str, Any]:
     """按当前服务后端暂存二进制或源码包，并安排后台原子升级。"""
 
     service_manager = get_service_manager_name()
-    if service_manager not in {"systemd", "openwrt-uci"}:
-        raise RuntimeError("agent self upgrade requires systemd or OpenWrt procd")
     download_url = str(payload["download_url"])
     ensure_controller_url(download_url, config.server_url)
     target_version, upgrade_id = _validated_identity(payload)
@@ -162,6 +169,7 @@ def self_upgrade(payload: dict[str, Any], config: AgentConfig, dry_run: bool = F
         raise ValueError("systemd agent upgrade requires binary asset")
     if service_manager == "openwrt-uci" and upgrade_mode != "source":
         raise ValueError("OpenWrt agent upgrade requires source asset")
+    _require_upgrade_scheduler(service_manager)
     if upgrade_mode == "binary":
         install_path = _local_binary_path(payload, dry_run=dry_run)
     if dry_run:
@@ -542,47 +550,50 @@ BACKUP_SOURCE={shell_quote(str(backup_source))}
 STATE_FILE={shell_quote(str(STATE_FILE))}
 TARGET_VERSION={shell_quote(target_version)}
 SERVICE_STOPPED=0
-SOURCE_MOVED=0
-REPLACED=0
 
 {_script_state_writer("source", target_version, upgrade_id)}
 
+rollback_failed() {{
+  write_state failed "$1" || true
+  exit 1
+}}
+
 rollback() {{
-  trap - 0 HUP INT TERM
-  if [ "$REPLACED" = 1 ]; then
-    "$SERVICE" stop >/dev/null 2>&1 || true
-    if ! rm -rf "$SOURCE_DIR"; then
-      write_state failed || true
-      exit 1
-    fi
-  fi
-  if [ "$SOURCE_MOVED" = 1 ]; then
-    if ! mv "$BACKUP_SOURCE" "$SOURCE_DIR"; then
-      write_state failed || true
-      exit 1
-    fi
-  fi
+  trap - 0
+  trap '' HUP INT TERM
   if [ "$SERVICE_STOPPED" = 1 ]; then
-    if ! "$SERVICE" start >/dev/null 2>&1; then
-      write_state failed || true
-      exit 1
+    # A signal can arrive after either rename, before the next shell command.
+    # The old backup was removed before stopping the service. A fresh backup
+    # proves the first rename succeeded, even if mv returned an error.
+    if [ -e "$BACKUP_SOURCE" ] || [ -L "$BACKUP_SOURCE" ]; then
+      [ -d "$BACKUP_SOURCE" ] && [ ! -L "$BACKUP_SOURCE" ] || rollback_failed 'invalid source backup'
+      if [ -e "$SOURCE_DIR" ] || [ -L "$SOURCE_DIR" ]; then
+        [ -d "$SOURCE_DIR" ] && [ ! -L "$SOURCE_DIR" ] || rollback_failed 'invalid source directory'
+        [ ! -e "$NEW_SOURCE" ] && [ ! -L "$NEW_SOURCE" ] || rollback_failed 'ambiguous source layout'
+        if ! "$SERVICE" stop >/dev/null 2>&1 && "$SERVICE" status >/dev/null 2>&1; then
+          rollback_failed 'cannot stop replacement service'
+        fi
+        mv "$SOURCE_DIR" "$NEW_SOURCE" || rollback_failed 'cannot move replacement source'
+      fi
+      mv "$BACKUP_SOURCE" "$SOURCE_DIR" || rollback_failed 'cannot restore source backup'
     fi
+    [ -d "$SOURCE_DIR" ] && [ ! -L "$SOURCE_DIR" ] || rollback_failed 'source directory missing'
+    "$SERVICE" start >/dev/null 2>&1 || rollback_failed 'service rollback failed'
   fi
   write_state rolled_back || true
   exit 1
 }}
 trap rollback 0 HUP INT TERM
 
-test -d "$SOURCE_DIR"
-test -d "$NEW_SOURCE"
+[ -d "$SOURCE_DIR" ] && [ ! -L "$SOURCE_DIR" ] || exit 1
+[ -d "$NEW_SOURCE" ] && [ ! -L "$NEW_SOURCE" ] || exit 1
+[ ! -L "$BACKUP_SOURCE" ] || exit 1
 rm -rf "$BACKUP_SOURCE"
 write_state restarting
 SERVICE_STOPPED=1
 "$SERVICE" stop >/dev/null 2>&1
 mv "$SOURCE_DIR" "$BACKUP_SOURCE"
-SOURCE_MOVED=1
 mv "$NEW_SOURCE" "$SOURCE_DIR"
-REPLACED=1
 
 if "$SERVICE" start >/dev/null 2>&1; then
   sleep 5
@@ -601,7 +612,8 @@ exit 1
 def schedule_upgrade_script(service_manager: str) -> None:
     """让后台进程替换当前正在运行的 Agent。"""
 
-    if service_manager == "systemd" and shutil.which("systemd-run"):
+    _require_upgrade_scheduler(service_manager)
+    if service_manager == "systemd":
         subprocess.run(
             ["systemd-run", "--unit=link42-agent-upgrade", "--on-active=1", str(UPGRADE_SCRIPT)],
             check=True,

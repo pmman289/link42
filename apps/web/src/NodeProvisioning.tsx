@@ -50,14 +50,14 @@ export function AgentCredentials({ nodeId, token, controllerUrl, defaultOpenWrt 
       </div>
       {command ? (
         <>
-          {controllerUrl.trim().startsWith("http://") &&
+          {controllerUrl.trim().toLowerCase().startsWith("http://") &&
             <p className="formNotice dangerText">此主控使用 HTTP。建议先配置 HTTPS，再通过网络下载脚本和提交凭据。</p>}
           <pre className="tokenBox" dir="ltr">{command}</pre>
           <button type="button" onClick={() => void copy(command, "安装命令")}><Copy size={15} /> 复制安装命令</button>
           <details className="advancedDetails">
             <summary>非交互安装</summary>
             <p>将命令中的 <code>LINK42_AGENT_TOKEN_PROMPT=1</code> 替换为 <code>LINK42_AGENT_TOKEN_FILE=/private/path</code>，
-              路径改为节点上的令牌文件。权限设为 0600，文件由 root 或运行安装脚本的用户持有。</p>
+              路径改为节点上的令牌文件。文件需由 root 持有，权限设为 0400 或 0600。只写一行令牌，路径中不能有符号链接，文件不能有额外的硬链接。</p>
           </details>
         </>
       ) : <p className="muted">请保存令牌，并在系统设置中填写节点可访问的完整主控地址。</p>}

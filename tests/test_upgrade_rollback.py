@@ -21,8 +21,14 @@ def test_schedule_systemd_upgrade_uses_transient_unit(monkeypatch, tmp_path):
     ],), {"check": True, "timeout": 15, "env": {"PATH": "/bin"}})]
 
 
-@pytest.mark.parametrize("manager", ["systemd", "openwrt-uci"])
-def test_schedule_upgrade_fallback_detaches_process(monkeypatch, tmp_path, manager):
+@pytest.mark.parametrize("manager", ["systemd", "unsupported"])
+def test_systemd_or_unknown_backend_never_falls_back_to_a_child_process(monkeypatch, manager):
+    monkeypatch.setattr(upgrade.shutil, "which", lambda name: None)
+    with pytest.raises(RuntimeError, match="systemd-run" if manager == "systemd" else "requires systemd"):
+        upgrade.schedule_upgrade_script(manager)
+
+
+def test_schedule_openwrt_upgrade_detaches_process(monkeypatch, tmp_path):
     script = tmp_path / "upgrade's script.sh"
     monkeypatch.setattr(upgrade, "UPGRADE_SCRIPT", script)
     monkeypatch.setattr(upgrade, "subprocess_env", lambda: {"PATH": "/bin"})
@@ -30,7 +36,7 @@ def test_schedule_upgrade_fallback_detaches_process(monkeypatch, tmp_path, manag
     calls = []
     monkeypatch.setattr(subprocess, "Popen", lambda *args, **kwargs: calls.append((args, kwargs)))
 
-    upgrade.schedule_upgrade_script(manager)
+    upgrade.schedule_upgrade_script("openwrt-uci")
 
     assert calls == [(([
         "sh", "-c", f"sleep 2; exec sh {upgrade.shell_quote(str(script))}",
@@ -38,6 +44,25 @@ def test_schedule_upgrade_fallback_detaches_process(monkeypatch, tmp_path, manag
         "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL, "stdin": subprocess.DEVNULL,
         "start_new_session": True, "env": {"PATH": "/bin"},
     })]
+
+
+def test_openwrt_rollback_recovers_from_filesystem_state_not_post_rename_flags(tmp_path, monkeypatch):
+    script = tmp_path / "upgrade.sh"
+    monkeypatch.setattr(upgrade, "UPGRADE_SCRIPT", script)
+    monkeypatch.setattr(upgrade, "STATE_FILE", tmp_path / "state")
+    upgrade.write_openwrt_upgrade_script("link42-agent", tmp_path / "src", tmp_path / ".new", "0.7.0")
+    body = script.read_text()
+    rollback, transaction = body.split("trap rollback 0 HUP INT TERM", 1)
+    assert "SOURCE_MOVED=" not in body and "REPLACED=" not in body
+    assert 'rm -rf "$SOURCE_DIR"' not in body
+    checks = [
+        'if [ "$SERVICE_STOPPED" = 1 ]', 'if [ -e "$BACKUP_SOURCE" ]', 'if [ -e "$SOURCE_DIR" ]',
+        '[ ! -e "$NEW_SOURCE" ]', 'mv "$SOURCE_DIR" "$NEW_SOURCE"', 'mv "$BACKUP_SOURCE" "$SOURCE_DIR"',
+        '"$SERVICE" start',
+    ]
+    assert [rollback.index(step) for step in checks] == sorted(rollback.index(step) for step in checks)
+    assert transaction.index('rm -rf "$BACKUP_SOURCE"') < transaction.index("SERVICE_STOPPED=1")
+    assert transaction.index('mv "$SOURCE_DIR" "$BACKUP_SOURCE"') < transaction.index('mv "$NEW_SOURCE" "$SOURCE_DIR"')
 
 
 def executable(path, content):
@@ -94,7 +119,10 @@ exec /usr/bin/mv "$@"
     assert not list(root.glob("installed.upgrade.*"))
 
 
-@pytest.mark.parametrize("failure", ["none", "stop", "backup", "replace", "start", "health"])
+@pytest.mark.parametrize("failure", [
+    "none", "stop", "backup", "replace", "start", "health",
+    "signal-after-backup", "signal-after-replace", "error-after-backup", "error-after-replace",
+])
 @pytest.mark.runs_artifact
 def test_openwrt_upgrade_recovers_source_and_service(upgrade_paths, monkeypatch, failure):
     root, binaries = upgrade_paths
@@ -121,6 +149,15 @@ esac
     executable(binaries / "mv", '''
 if [ "$FAIL_PHASE" = backup ] && [ "$1" = "$TEST_ROOT/source" ]; then exit 1; fi
 if [ "$FAIL_PHASE" = replace ] && [ "$1" = "$TEST_ROOT/staged" ]; then exit 1; fi
+case "$FAIL_PHASE:$1:$2" in
+  *-after-backup:"$TEST_ROOT/source":"$TEST_ROOT/.link42-agent-src.bak"|*-after-replace:"$TEST_ROOT/staged":"$TEST_ROOT/source")
+    /usr/bin/mv "$@"
+    case "$FAIL_PHASE" in
+      signal-*) kill -TERM "$PPID"; exit 0 ;;
+      *) exit 1 ;;
+    esac
+    ;;
+esac
 exec /usr/bin/mv "$@"
 ''')
     upgrade.write_openwrt_upgrade_script("link42-agent", source, staged, "0.6.21")

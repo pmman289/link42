@@ -37,11 +37,20 @@ uvicorn link42_api.main:app --host 127.0.0.1 --port 8000 --no-access-log
 
 ```bash
 controller='https://panel.example.com:8443'
-curl -qfsSL --max-redirs 0 --globoff --proto '=https' "$controller/sh/link42-agent.sh" |
-  sudo env LINK42_SERVER_URL="$controller" LINK42_NODE_ID=42 LINK42_AGENT_TOKEN_PROMPT=1 sh
+(
+  umask 077 && installer=$(mktemp /tmp/link42-agent.XXXXXX) &&
+  trap 'rm -f "$installer"' 0 && trap 'exit 1' HUP INT TERM &&
+  code=$(curl -qfsS --max-redirs 0 --globoff --proto '=https' \
+    --connect-timeout 15 --max-time 120 --max-filesize 1048576 \
+    -o "$installer" -w '%{http_code}' "$controller/sh/link42-agent.sh") &&
+  [ "$code" = 200 ] && [ -s "$installer" ] &&
+  sudo env LINK42_SERVER_URL="$controller" LINK42_NODE_ID=42 LINK42_AGENT_TOKEN_PROMPT=1 sh "$installer"
+)
 ```
 
-OpenWrt 请以 root 身份执行，去掉 `sudo`。如果使用兼容的 HTTP 环境，需要同步修改协议限制。收到脚本后，可在受限目录保存并核对脚本，再通过 `sh /path/to/link42-agent.sh` 运行。
+OpenWrt 请以 root 身份执行，去掉 `sudo`。受控测试环境明确使用 HTTP 时，将主控地址协议改成 `http://`，同时将 `--proto '=https'` 改为 `--proto '=http'`。以下示例都沿用同一主控地址。
+
+命令在子 shell 内创建私有临时文件，禁止读取默认 curl 配置、展开 URL 和跟随重定向。下载成功且 HTTP 状态为 200、文件非空时才执行，退出时清理脚本。请事先核对主控地址和证书。需要先审阅内容时，可通过受信渠道取得安装脚本，检查后再使用下方本地文件方式。
 
 无人值守部署使用预先通过受信渠道交付的令牌文件。文件需由 root 所有，权限为 `0400` 或 `0600`，只能有一个硬链接，路径中不得包含符号链接。内容为一行令牌，可以有一个结尾换行。文件由调用方保管，安装器不会删除它。
 
@@ -57,8 +66,15 @@ sudo env LINK42_SERVER_URL="$controller" LINK42_NODE_ID=42 \
 优先在主控查看节点的 [升级计划和回执](agent-versioning-and-upgrade.md)。需要人工覆盖时，安装器可以从已有服务和环境文件恢复主控地址、节点 ID、令牌、目录及轮询参数。已登记的安装目录和程序路径必须保持一致。其他显式传入的值优先，使用自定义服务名时请一并传入 `LINK42_AGENT_SERVICE_NAME`。不要同时发起主控自升级和人工覆盖。
 
 ```bash
-curl -qfsSL --max-redirs 0 --globoff --proto '=https' "$controller/sh/link42-agent.sh" |
-  sudo env LINK42_SERVER_URL="$controller" LINK42_AGENT_VERSION=0.7.0 sh
+(
+  umask 077 && installer=$(mktemp /tmp/link42-agent.XXXXXX) &&
+  trap 'rm -f "$installer"' 0 && trap 'exit 1' HUP INT TERM &&
+  code=$(curl -qfsS --max-redirs 0 --globoff --proto '=https' \
+    --connect-timeout 15 --max-time 120 --max-filesize 1048576 \
+    -o "$installer" -w '%{http_code}' "$controller/sh/link42-agent.sh") &&
+  [ "$code" = 200 ] && [ -s "$installer" ] &&
+  sudo env LINK42_SERVER_URL="$controller" LINK42_AGENT_VERSION=0.7.0 sh "$installer"
+)
 ```
 
 指定版本必须存在于主控发布清单中。省略 `LINK42_AGENT_VERSION` 默认使用 latest。准备升级前另行备份 `agent.env`、服务定义、现有程序或源码、WireGuard 和 GRE 配置。私密文件的备份应保持相同的访问限制。
@@ -75,8 +91,15 @@ curl -qfsSL --max-redirs 0 --globoff --proto '=https' "$controller/sh/link42-age
 ## 卸载
 
 ```bash
-curl -qfsSL --max-redirs 0 --globoff --proto '=https' "$controller/sh/link42-agent.sh" |
-  sudo sh -s -- uninstall
+(
+  umask 077 && installer=$(mktemp /tmp/link42-agent.XXXXXX) &&
+  trap 'rm -f "$installer"' 0 && trap 'exit 1' HUP INT TERM &&
+  code=$(curl -qfsS --max-redirs 0 --globoff --proto '=https' \
+    --connect-timeout 15 --max-time 120 --max-filesize 1048576 \
+    -o "$installer" -w '%{http_code}' "$controller/sh/link42-agent.sh") &&
+  [ "$code" = 200 ] && [ -s "$installer" ] &&
+  sudo sh "$installer" uninstall
+)
 ```
 
 可使用保存的脚本离线执行 `sudo sh /path/to/link42-agent.sh uninstall`。卸载不需要传入令牌。若服务使用自定义名称，应传入相同的 `LINK42_AGENT_SERVICE_NAME`。没有可识别的环境文件时会保留未核实的安装内容。
@@ -86,8 +109,15 @@ curl -qfsSL --max-redirs 0 --globoff --proto '=https' "$controller/sh/link42-age
 ## 独立 UDP2RAW
 
 ```bash
-curl -qfsSL --max-redirs 0 --globoff --proto '=https' "$controller/sh/udp2raw.sh" |
-  sudo env LINK42_SERVER_URL="$controller" sh -s -- install
+(
+  umask 077 && installer=$(mktemp /tmp/link42-udp2raw.XXXXXX) &&
+  trap 'rm -f "$installer"' 0 && trap 'exit 1' HUP INT TERM &&
+  code=$(curl -qfsS --max-redirs 0 --globoff --proto '=https' \
+    --connect-timeout 15 --max-time 120 --max-filesize 1048576 \
+    -o "$installer" -w '%{http_code}' "$controller/sh/udp2raw.sh") &&
+  [ "$code" = 200 ] && [ -s "$installer" ] &&
+  sudo env LINK42_SERVER_URL="$controller" sh "$installer" install
+)
 ```
 
 安装后使用 `udp2raw-menu`。该命令保留安装时的主控地址，每次运行都会重新下载菜单脚本。改用其他主控时需重新安装菜单。规则保存在 `/etc/udp2raw/server` 和 `/etc/udp2raw/client`，权限为 `0600`。高级参数支持单引号、双引号和反斜线转义。变量、命令替换及通配符按字面量处理。请将旧配置中的动态表达式改成实际值。

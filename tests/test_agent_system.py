@@ -11,6 +11,7 @@ import sys
 import tarfile
 import threading
 from typing import Any
+from unittest.mock import Mock
 from urllib import error
 
 import pytest
@@ -31,7 +32,7 @@ from link42_agent import gre, link_monitor, looking_glass, main, middleware, ser
 from link42_agent.client import AgentClient, AgentConnectionError, AgentHttpError
 from link42_agent.commands import CommandResult
 from link42_agent.config import AgentConfig, load_config_from_env
-from link42_agent.plugins import bird
+from link42_agent.plugins import bird, registry
 from link42_agent.plugins import port_inventory
 from link42_agent.task_handlers import TASK_HANDLERS, execute_registered_task
 
@@ -237,8 +238,8 @@ def use_service_binaries(
 
     def fake_which(binary: str) -> str | None:
         """模拟 shutil.which 的返回结果。"""
-        if binary == "systemctl" and systemd:
-            return "/bin/systemctl"
+        if binary in {"systemctl", "systemd-run"} and systemd:
+            return f"/bin/{binary}"
         if binary in {"rc-service", "rc-update"} and openrc:
             return f"/sbin/{binary}"
         if binary in {"uci", "ifup", "ifdown"} and openwrt:
@@ -481,6 +482,39 @@ def test_bird_apply_restores_original_content_when_validation_fails(monkeypatch,
     assert result["restored"] is True
     assert main_config.read_text(encoding="utf-8") == "router id 10.0.0.1;\n"
     assert Path(str(result["backup_ref"])).exists()
+
+
+@pytest.mark.parametrize("action", ["apply", "apply_many"])
+@pytest.mark.parametrize("failure", ["check", "reload", None])
+def test_bird_apply_reports_true_outcome_and_preserves_diagnostics(tmp_path, monkeypatch, action, failure):
+    root = tmp_path / "bird"
+    root.mkdir()
+    path = root / "bird.conf"
+    path.write_text("old")
+    monkeypatch.setattr(registry, "get_agent_platform", lambda: {"os": "linux"})
+    monkeypatch.setattr(bird, "BIRD_ROOT", root)
+    monkeypatch.setattr(bird, "BIRD_DEFAULT_MAIN", path)
+    monkeypatch.setattr(bird, "BIRD_LEGACY_MAIN", tmp_path / "legacy")
+    monkeypatch.setattr(bird, "BIRD_BACKUP_DIR", tmp_path / "backups")
+    check = command_result(["bird", "-p"], int(failure == "check"), stderr="check diagnostic")
+    reload = command_result(["birdc", "configure"], int(failure == "reload"), stderr="reload diagnostic")
+    monkeypatch.setattr(bird, "run_bird_config_check", Mock(return_value=check))
+    monkeypatch.setattr(bird, "run_bird_configure", Mock(return_value=reload))
+    edit = {"resource_key": str(path), "base_sha256": bird.file_sha256(path), "content": "new"}
+    payload = {"files": [edit]} if action == "apply_many" else edit
+    task = {"id": 5, "type": "node_plugin.bird." + action, "payload": payload}
+    client = Mock()
+    config = AgentConfig("https://controller.test", 1, "fixture")
+    assert main.execute_and_report_task(client, config, task) is False
+    task_id, status, result = client.report_task.call_args.args
+    assert task_id == 5 and status == ("failed" if failure else "succeeded")
+    assert result["applied"] is (failure is None)
+    assert result["check"] == check
+    assert result["reload"] == (None if failure == "check" else reload)
+    assert path.read_text() == ("old" if failure else "new")
+    if failure:
+        assert result["restored"] is True
+        assert result["error"]
 
 
 def test_bird_backup_directory_rejects_symbolic_link(monkeypatch, tmp_path: Path) -> None:
@@ -4410,6 +4444,7 @@ def test_self_upgrade_dry_run_stages_when_systemd(monkeypatch) -> None:
 
     config = type("Config", (), {"server_url": "http://controller:8000", "token": "token"})()
     monkeypatch.setattr(upgrade, "get_service_manager_name", lambda: "systemd")
+    monkeypatch.setattr(upgrade.shutil, "which", lambda name: "/usr/bin/systemd-run")
 
     result = upgrade.self_upgrade(
         {

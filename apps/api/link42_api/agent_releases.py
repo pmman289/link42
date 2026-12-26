@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import shlex
 from pathlib import Path
 
@@ -15,6 +16,7 @@ from . import models, schemas
 from .config import settings
 from .file_paths import reject_symlink_components
 from .node_runtime import (
+    agent_satisfies_task,
     is_node_online,
     json_object,
     node_uses_openwrt_uci,
@@ -23,6 +25,7 @@ from .node_runtime import (
 from .system_settings import SETTING_CONTROLLER_URL, get_setting
 
 AGENT_RELEASE_MANIFEST_MAX_BYTES = 2 * 1024 * 1024
+_RELEASE_VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+(?:[-+][A-Za-z0-9.+-]+)?")
 
 
 def agent_release_dir() -> Path:
@@ -51,7 +54,7 @@ def load_agent_release_manifest() -> dict:
         raise HTTPException(status_code=500, detail="invalid agent release manifest") from exc
     try:
         data = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+    except (OSError, ValueError, RecursionError) as exc:
         raise HTTPException(status_code=500, detail="invalid agent release manifest") from exc
     if not isinstance(data, dict):
         raise HTTPException(status_code=500, detail="invalid agent release manifest")
@@ -73,26 +76,77 @@ def normalize_agent_arch(value: str | None) -> str | None:
         return "x64"
     if arch in {"aarch64", "arm64"}:
         return "arm64"
-    return arch
+    return arch if re.fullmatch(r"[a-z0-9_]{1,48}", arch) else None
 
 
-def agent_platform_candidates(node: models.Node) -> list[str]:
-    """根据节点上报平台生成可接受的 release asset key。"""
+def agent_upgrade_platform(node: models.Node) -> dict[str, str]:
+    """仅保存影响升级的字段，避免接口列表、内核补丁或插件变化使计划失效。"""
 
     platform = json_object(node.agent_platform)
-    os_name = str(platform.get("os") or "linux").lower()
-    arch = normalize_agent_arch(str(platform.get("arch") or "")) or "x64"
-    glibc = platform.get("glibc")
-    service_manager = str(platform.get("service_manager") or "").lower()
-    candidates: list[str] = []
-    if service_manager == "openwrt-uci":
-        candidates.append("openwrt-source")
-        candidates.append(f"openwrt-{arch}-musl")
-    if glibc:
-        candidates.append(f"{os_name}-{arch}-glibc{glibc}")
-        candidates.append(f"{os_name}-{arch}-glibc")
-    candidates.append(f"{os_name}-{arch}")
-    return candidates
+    manager = str(platform.get("service_manager") or "").lower()
+    if not manager:
+        if node_uses_openwrt_uci(node):
+            manager = "openwrt-uci"
+        elif "service:systemd" in (node.agent_capabilities or []):
+            manager = "systemd"
+    libc = str(platform.get("libc") or "").lower()
+    if not libc and platform.get("glibc"):
+        libc = "glibc"
+    if str(platform.get("distro_id") or "").lower() == "alpine":
+        libc = "musl"
+    return {
+        "os": str(platform.get("os") or "linux").lower(),
+        "arch": normalize_agent_arch(str(platform.get("arch") or "")) or "",
+        "libc": libc,
+        "glibc": str(platform.get("glibc") or platform.get("libc_version") or "") if libc == "glibc" else "",
+        "service_manager": manager,
+    }
+
+
+def _glibc_version(value: str) -> tuple[int, int, int] | None:
+    match = re.fullmatch(r"([0-9]{1,5})\.([0-9]{1,5})(?:\.([0-9]{1,5}))?", value)
+    return (int(match[1]), int(match[2]), int(match[3] or 0)) if match else None
+
+
+def agent_platform_candidates(node: models.Node, assets: dict | None = None) -> list[str]:
+    """同架构 glibc 按可用基线降序选择，musl 及 OpenWrt 只使用源码。"""
+
+    platform = agent_upgrade_platform(node)
+    arch = platform["arch"]
+    if platform["service_manager"] == "openwrt-uci":
+        if platform["os"] not in {"linux", "openwrt"}:
+            return []
+        return ["openwrt-source"] + ([f"openwrt-{arch}-musl"] if arch else [])
+    if platform["os"] != "linux":
+        return []
+    if platform["libc"] == "musl" or json_object(node.agent_platform).get("is_openwrt") is True:
+        return ["openwrt-source"]
+    if platform["libc"] not in {"", "glibc"}:
+        return []
+    if not arch and json_object(node.agent_platform).get("arch"):
+        return []
+
+    # 旧版未上报架构或 glibc 版本时只提供本地探测的覆盖安装命令，禁止自动下发 x64。
+    generic = f"linux-{arch or 'x64'}"
+    if not platform["glibc"]:
+        return [generic]
+    current = _glibc_version(platform["glibc"])
+    if current is None:
+        return []
+    glibc = f"{generic}-glibc"
+    if assets is None:
+        return [glibc + platform["glibc"], glibc, generic]
+    baselines: list[tuple[tuple[int, int, int], str]] = []
+    for key in assets:
+        if not isinstance(key, str):
+            continue
+        family, marker, suffix = key.partition("-glibc")
+        if family == generic and marker and (baseline := _glibc_version(suffix)):
+            baselines.append((baseline, key))
+    if baselines:
+        # 构建脚本还会把同一程序发布为 linux-x64，禁止用该别名绕过最低版本。
+        return [key for minimum, key in sorted(baselines, reverse=True) if minimum <= current]
+    return [glibc, generic]
 
 
 def select_agent_release_asset(node: models.Node, release: dict) -> tuple[str, dict] | tuple[None, None]:
@@ -101,15 +155,10 @@ def select_agent_release_asset(node: models.Node, release: dict) -> tuple[str, d
     assets = release.get("assets") or {}
     if not isinstance(assets, dict):
         return (None, None)
-    candidates = agent_platform_candidates(node)
-    for candidate in candidates:
-        if candidate in assets:
-            asset = assets[candidate]
-            return (candidate, asset) if isinstance(asset, dict) else (None, None)
-    for candidate in candidates:
-        for key, asset in assets.items():
-            if key.startswith(candidate) and isinstance(asset, dict):
-                return key, asset
+    for candidate in agent_platform_candidates(node, assets):
+        asset = assets.get(candidate)
+        if isinstance(asset, dict):
+            return candidate, asset
     return (None, None)
 
 
@@ -133,13 +182,29 @@ def resolve_agent_release_asset_path(asset: dict, *, missing_status: int = 404) 
     return path
 
 
+def _asset_available(asset: dict) -> bool:
+    """领取事务只核对实际文件与字节数，完整摘要由 Agent 在执行前校验。"""
+
+    try:
+        size = resolve_agent_release_asset_path(asset).stat().st_size
+        return 0 < size <= 512 * 1024 * 1024 and (asset.get("size") is None or asset["size"] == size)
+    except (HTTPException, OSError):
+        return False
+
+
 def controller_url_for_agent(db: Session) -> str:
     """返回 Agent 访问主控时应使用的 URL。"""
 
     try:
-        return schemas.ControllerSettingsUpdate.validate_controller_url(
+        url = schemas.ControllerSettingsUpdate.validate_controller_url(
             get_setting(db, SETTING_CONTROLLER_URL) or ""
         ).rstrip("/")
+        if ".." in url or not re.fullmatch(
+            r"https?://(?:[a-zA-Z0-9_][a-zA-Z0-9_.-]*|\[[a-fA-F0-9:.]+(?:%[a-zA-Z0-9_.-]+)?\])(?::[0-9]+)?",
+            url, re.IGNORECASE | re.ASCII,
+        ):
+            return ""
+        return url
     except ValueError:
         return ""
 
@@ -148,15 +213,29 @@ def build_agent_manual_upgrade_command(node: models.Node, target_version: str | 
     """生成旧 Agent 可执行的覆盖安装命令。"""
 
     controller_url = controller_url_for_agent(db)
-    if not controller_url:
+    if not controller_url or (
+        target_version and target_version != "latest"
+        and (len(target_version) > 32 or not _RELEASE_VERSION.fullmatch(target_version))
+    ):
         return None
     env_values = {
         "LINK42_AGENT_VERSION": target_version or "latest",
         "LINK42_SERVER_URL": controller_url,
     }
     env_parts = [f"{key}={shlex.quote(value)}" for key, value in env_values.items()]
-    privilege_prefix = "" if str(json_object(node.agent_platform).get("service_manager") or "") == "openwrt-uci" else "sudo "
-    return f"curl -fsSL {shlex.quote(controller_url + '/sh/link42-agent.sh')} | {privilege_prefix}env {' '.join(env_parts)} sh"
+    openwrt = node_uses_openwrt_uci(node) or json_object(node.agent_platform).get("is_openwrt") is True
+    privilege_prefix = "" if openwrt else "sudo "
+    protocol = controller_url.split(":", 1)[0].lower()
+    # 子 shell 隔离 trap 和 umask。拒绝重定向及 206 等非完整响应，curl 失败不执行文件。
+    return (
+        "(umask 077 && installer=$(mktemp /tmp/link42-agent.XXXXXX) && "
+        """trap 'rm -f "$installer"' 0 && trap 'exit 1' HUP INT TERM && """
+        f"code=$(curl -qfsS --max-redirs 0 --globoff --proto '={protocol}' "
+        "--connect-timeout 15 --max-time 120 --max-filesize 1048576 "
+        f"""-o "$installer" -w '%{{http_code}}' '{controller_url}/sh/link42-agent.sh') && """
+        '[ "$code" = 200 ] && [ -s "$installer" ] && '
+        f"""{privilege_prefix}env {' '.join(env_parts)} sh "$installer")"""
+    )
 
 
 def build_agent_upgrade_plan(
@@ -171,86 +250,70 @@ def build_agent_upgrade_plan(
     releases = manifest.get("releases") or {}
     selected_version = target_version or manifest.get("latest") or AGENT_VERSION
     release = releases.get(selected_version)
+
+    def plan(mode: str, reason: str, command: str | None = None) -> schemas.AgentUpgradePlan:
+        return schemas.AgentUpgradePlan(
+            node_id=node.id, current_version=node.agent_version, target_version=selected_version,
+            upgrade_mode=mode, reason=reason, manual_command=command, status=node.agent_update_status,
+        )
+
+    if len(selected_version) > 32 or not _RELEASE_VERSION.fullmatch(selected_version):
+        return plan("unavailable", "目标版本格式无效，请核对 Agent 发布清单")
     manual_command = build_agent_manual_upgrade_command(node, selected_version, db)
-    if not controller_url_for_agent(db):
-        return schemas.AgentUpgradePlan(
-            node_id=node.id,
-            current_version=node.agent_version,
-            target_version=selected_version,
-            upgrade_mode="unavailable",
-            reason="请先在系统设置中配置节点可访问的主控地址",
-            status=node.agent_update_status,
-        )
+    if not manual_command:
+        return plan("unavailable", "请先在系统设置中配置节点可访问的主控地址")
     if not isinstance(release, dict):
-        return schemas.AgentUpgradePlan(
-            node_id=node.id,
-            current_version=node.agent_version,
-            target_version=selected_version,
-            upgrade_mode="unavailable",
-            reason="主控缺少目标版本 Agent 资产",
-            status=node.agent_update_status,
-        )
+        return plan("unavailable", "主控缺少目标版本 Agent 资产")
+
+    platform = agent_upgrade_platform(node)
     platform_key, asset = select_agent_release_asset(node, release)
     if not platform_key or not asset:
-        return schemas.AgentUpgradePlan(
-            node_id=node.id,
-            current_version=node.agent_version,
-            target_version=selected_version,
-            upgrade_mode="unavailable",
-            reason="主控没有匹配该节点平台的 Agent 资产",
-            status=node.agent_update_status,
-        )
-    expected_install_mode = "source" if node_uses_openwrt_uci(node) else "binary"
-    if str(asset.get("install_mode") or "binary") != expected_install_mode:
-        return schemas.AgentUpgradePlan(
-            node_id=node.id,
-            current_version=node.agent_version,
-            target_version=selected_version,
-            upgrade_mode="unavailable",
-            reason="主控发布资产与节点服务后端不匹配",
-            status=node.agent_update_status,
-        )
-    try:
-        resolve_agent_release_asset_path(asset)
-    except HTTPException:
-        return schemas.AgentUpgradePlan(
-            node_id=node.id,
-            current_version=node.agent_version,
-            target_version=selected_version,
-            upgrade_mode="unavailable",
-            reason="主控缺少目标版本 Agent 资产文件",
-            status=node.agent_update_status,
-        )
-    if not is_node_online(node):
-        return schemas.AgentUpgradePlan(
-            node_id=node.id,
-            current_version=node.agent_version,
-            target_version=selected_version,
-            upgrade_mode="manual",
-            reason="节点离线，只能手动覆盖安装",
-            manual_command=manual_command,
-            status=node.agent_update_status,
-        )
+        if platform["service_manager"] == "openwrt-uci":
+            return plan("unavailable", "OpenWrt 需要兼容的源码包，请检查节点系统和主控的 openwrt-source 资产")
+        if platform["libc"] == "musl":
+            return plan("unavailable", "musl 节点需要源码包，请先在主控发布 openwrt-source 再手动覆盖安装")
+        if platform["os"] == "linux" and platform["arch"] == "x64" and _glibc_version(platform["glibc"]):
+            return plan("unavailable", f"请先发布 glibc 基线不高于 {platform['glibc']} 的 Linux x64 构建，再覆盖安装")
+        return plan("unavailable", "主控没有匹配该节点系统、架构和 C 库版本的资产，请发布兼容构建后再升级")
+
+    manager = platform["service_manager"]
+    source = platform_key == "openwrt-source" or manager == "openwrt-uci"
+    expected_install_mode = "source" if source else "binary"
+    if asset.get("install_mode", "binary") != expected_install_mode:
+        return plan("unavailable", "主控发布资产与节点服务后端不匹配")
+    if not _asset_available(asset):
+        return plan("unavailable", "主控缺少目标版本 Agent 资产文件或文件大小与清单不符")
+
+    # 公共安装器只识别两个稳定别名，不能用它去覆盖另一种架构或更低基线的程序。
+    installer_key = "openwrt-source" if source else "linux-x64"
+    installer_asset = release["assets"].get(installer_key)
+    if (
+        not installer_asset or installer_asset.get("install_mode") != expected_install_mode
+        or installer_asset["sha256"].lower() != asset["sha256"].lower()
+        or (not source and platform["arch"] not in {"", "x64"})
+        or (installer_key != platform_key and not _asset_available(installer_asset))
+    ):
+        manual_command = None
+
+    def manual(reason: str) -> schemas.AgentUpgradePlan:
+        if not manual_command:
+            return plan("unavailable", f"{reason}，请先为安装器准备兼容的发布资产")
+        return plan("manual", reason, manual_command)
+
     if not force and node.agent_version and parse_version(node.agent_version) >= parse_version(selected_version):
-        return schemas.AgentUpgradePlan(
-            node_id=node.id,
-            current_version=node.agent_version,
-            target_version=selected_version,
-            upgrade_mode="none",
-            reason="当前 Agent 已是目标版本或更高版本",
-            manual_command=manual_command,
-            status=node.agent_update_status,
-        )
-    if "agent.self_upgrade" not in set(node.agent_capabilities or []):
-        return schemas.AgentUpgradePlan(
-            node_id=node.id,
-            current_version=node.agent_version,
-            target_version=selected_version,
-            upgrade_mode="manual",
-            reason="当前 Agent 不支持自升级",
-            manual_command=manual_command,
-            status=node.agent_update_status,
-        )
+        return plan("none", "当前 Agent 已是目标版本或更高版本")
+    if not is_node_online(node):
+        return manual("节点离线，只能手动覆盖安装")
+    if source and manager != "openwrt-uci":
+        return manual("musl Linux 需要用安装器手动覆盖源码包，请先确认 Python 3.9 及以上环境")
+    if not source and (not platform["arch"] or not platform["glibc"]):
+        return manual("未确认节点架构或 C 库版本，请先核对目标版本要求再手动覆盖安装")
+    if manager == "systemd" and json_object(node.agent_platform).get("has_systemd_run") is False:
+        return manual("节点缺少 systemd-run，无法独立调度升级，请手动覆盖安装")
+    if manager not in {"systemd", "openwrt-uci"}:
+        return manual("节点服务后端不支持自升级，请手动覆盖安装")
+    if not agent_satisfies_task(node, "agent.self_upgrade"):
+        return manual("当前 Agent 不支持自升级")
     return schemas.AgentUpgradePlan(
         node_id=node.id,
         current_version=node.agent_version,
@@ -261,3 +324,40 @@ def build_agent_upgrade_plan(
         manual_command=manual_command,
         status=node.agent_update_status,
     )
+
+
+def agent_release_download_url(controller_url: str, version: str, platform: str) -> str:
+    return f"{controller_url}/api/agent/releases/{version}/download?platform={platform}"
+
+
+def agent_upgrade_snapshot_error(db: Session, node: models.Node, task: models.AgentTask) -> str | None:
+    """在领取事务中重新选包。旧任务没有 force 或快照时也须校验下载地址和清单。"""
+
+    payload = task.payload
+    version = payload.get("target_version")
+    force = payload.get("force", False)
+    if not isinstance(version, str) or not version or not isinstance(force, bool):
+        return "Agent 升级任务参数无效，请重新创建升级计划"
+    if force and not payload.get("current_version"):
+        return "强制升级缺少原节点版本，请重新创建升级计划"
+    if payload.get("current_version", node.agent_version) != node.agent_version:
+        return "节点版本已变化，请重新创建升级计划"
+    if "agent_platform" in payload and payload["agent_platform"] != agent_upgrade_platform(node):
+        return "节点平台已变化，请重新创建升级计划"
+    try:
+        plan = build_agent_upgrade_plan(node, db, target_version=version, force=force)
+    except (HTTPException, OSError):
+        return "主控发布清单不可用，请检查发布目录并重新创建升级计划"
+    if plan.upgrade_mode != "self_upgrade" or not plan.matched_platform or not plan.matched_asset:
+        return plan.reason or "节点已无法执行本次自升级"
+    platform = plan.matched_platform
+    asset = plan.matched_asset
+    if (
+        payload.get("platform", platform) != platform
+        or payload.get("download_url") != agent_release_download_url(controller_url_for_agent(db), version, platform)
+        or payload.get("sha256") != asset.sha256
+        or payload.get("size") != asset.size
+        or payload.get("upgrade_mode", "binary") != asset.install_mode
+    ):
+        return "Agent 升级平台、主控地址或发布资产已变化，请重新创建升级计划"
+    return None

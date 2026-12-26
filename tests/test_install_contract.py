@@ -122,6 +122,23 @@ def test_secret_input_is_not_propagated_to_downloader_or_procd():
     assert "LINK42_AGENT_TOKEN" not in wrapper
 
 
+def test_installer_help_and_deployment_examples_never_stream_network_content_to_a_shell():
+    hint = section(INSTALLER, "\nrun_as_root_hint() {", "\n}")
+    assert "<<'EOF'" in hint and "LINK42_AGENT_TOKEN_PROMPT=1" in hint
+    docs = [
+        (ROOT / "docs" / filename).read_text(encoding="utf-8")
+        for filename in ("agent-public-deployment.md", "agent-binary-build.md")
+    ]
+    for examples, count in zip([hint, *docs], (1, 4, 1), strict=True):
+        assert examples.count("code=$(curl -qfsS --max-redirs 0 --globoff --proto '=https'") == count
+        assert examples.count("umask 077 && installer=$(mktemp /tmp/link42-") == count
+        assert examples.count("""trap 'rm -f "$installer"' 0 && trap 'exit 1' HUP INT TERM &&""") == count
+        assert examples.count("""-o "$installer" -w '%{http_code}'""") == count
+        assert examples.count('[ "$code" = 200 ] && [ -s "$installer" ] &&') == count
+        assert examples.count('sh "$installer"') == count
+        assert not re.search(r"curl [^\n]*\|", examples)
+
+
 def test_install_metadata_survives_the_standalone_env_loader():
     writer = section(INSTALLER, "\nwrite_env_file() {", "\nstop_existing_service() {")
     loader = section(INSTALLER, "<<'LINK42_ENV_LOADER'\n", "\nLINK42_ENV_LOADER\n")

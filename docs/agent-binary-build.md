@@ -69,14 +69,19 @@ LINK42_AGENT_BUILD_MODE=local scripts/agent/prepare-release-assets.sh
 
 ```bash
 controller=https://controller.example
-installer="$(mktemp)"
-trap 'rm -f -- "$installer"' EXIT
-curl -qfsSL --max-redirs 0 --globoff "$controller/sh/link42-agent.sh" -o "$installer" &&
+(
+  umask 077 && installer=$(mktemp /tmp/link42-agent.XXXXXX) &&
+  trap 'rm -f "$installer"' 0 && trap 'exit 1' HUP INT TERM &&
+  code=$(curl -qfsS --max-redirs 0 --globoff --proto '=https' \
+    --connect-timeout 15 --max-time 120 --max-filesize 1048576 \
+    -o "$installer" -w '%{http_code}' "$controller/sh/link42-agent.sh") &&
+  [ "$code" = 200 ] && [ -s "$installer" ] &&
   sudo env LINK42_SERVER_URL="$controller" LINK42_NODE_ID=1 LINK42_AGENT_TOKEN_PROMPT=1 sh "$installer"
+)
 ```
 
 无人值守安装可将上例中的 `LINK42_AGENT_TOKEN_PROMPT=1` 换成 `LINK42_AGENT_TOKEN_FILE=/root/link42-agent.token`。文件仅含一行令牌，属主为 root，权限设为 0400 或 0600。令牌文件、终端提示和旧版显式令牌变量只能选其一。覆盖安装可保留已有节点凭据，并用 `LINK42_AGENT_VERSION` 指定清单中的版本。
 
 Linux 单文件模式仍需系统 WireGuard 工具及相应服务管理器。OpenWrt 使用 UCI、procd、`ifup` 和 `ifdown`，以 root 操作时移除 `sudo`。Alpine/OpenRC 使用 `wg-quick`。源码模式需要 Python 3.9 或更高版本的标准库，含 SSL 和 IDNA 编码支持。默认源码位于 `/opt/link42-agent/src`，启动入口为 `/usr/local/bin/link42-agent`，凭据保存在 `/etc/link42/agent.env`。
 
-如需卸载，可用已核验的安装器执行 `sudo sh "$installer" uninstall`。这会停止 Agent 并删除它的服务、程序、凭据及默认受管中间层资源。需要保留中间层时改用 `sudo env LINK42_KEEP_MIDDLEWARE=1 sh "$installer" uninstall`。卸载保留 WireGuard 配置。更多资源地址见 [主控托管安装脚本与资源](agent-public-deployment.md)。
+上例退出后会清理临时文件。如需卸载，可用另行保存并核验的安装器执行 `sudo sh /path/to/link42-agent.sh uninstall`。这会停止 Agent 并删除它的服务、程序、凭据及默认受管中间层资源。需要保留中间层时改用 `sudo env LINK42_KEEP_MIDDLEWARE=1 sh /path/to/link42-agent.sh uninstall`。卸载保留 WireGuard 配置。更多资源地址见 [主控托管安装脚本与资源](agent-public-deployment.md)。

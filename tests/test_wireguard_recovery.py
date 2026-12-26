@@ -170,3 +170,80 @@ def test_second_failure_is_visible_and_leaves_original_file(host):
     with pytest.raises(RuntimeError, match="start failed.*rename recovery failed.*original restart failed"):
         deploy(host)
     assert (host.root / "wg0.conf").read_text() == "saved"
+
+
+def digest(content: str) -> str:
+    from hashlib import sha256
+
+    return sha256(content.encode("utf-8")).hexdigest()
+
+
+def guarded_deploy(host, **changes):
+    payload = {**PAYLOAD, "expected_config_sha256": digest("saved"), **changes}
+    return system.apply_wireguard_config(payload, str(host.root))
+
+
+@pytest.mark.parametrize("change", ["external-edit", "missing", "guard-format", "new-file", "new-device"])
+def test_file_guard_prevents_overwriting_an_unverified_config_or_device(host, change):
+    original = host.root / "wg0.conf"
+    host.running.add("wg0")
+    if change == "external-edit":
+        original.write_text("external edit")
+    elif change == "missing":
+        original.unlink()
+    elif change == "new-device":
+        host.running.add("wg1")
+    arguments = {}
+    if change in {"new-file", "new-device"}:
+        arguments = {
+            "expected_config_sha256": "absent", "rename_with_rollback": False,
+            "interface_name": "wg0" if change == "new-file" else "wg1", "previous_interface_name": None,
+        }
+    elif change == "guard-format":
+        arguments = {"expected_config_sha256": ""}
+    with pytest.raises((ValueError, RuntimeError), match="precondition|configuration changed|already exists"):
+        guarded_deploy(host, **arguments)
+    assert "wg0" in host.running
+    assert not (host.root / "wg1.conf").exists()
+    assert not (host.root / "wg0.conf.link42-backup").exists()
+    assert not any(cmd[1] in {"down", "stop", "up", "restart", "disable"} for cmd in host.calls)
+    if change != "missing":
+        assert original.read_text() == ("external edit" if change == "external-edit" else "saved")
+
+
+def test_import_replacement_retains_a_private_backup_after_success(host):
+    import stat
+
+    host.running.add("wg0")
+    result = guarded_deploy(host)
+    assert result["file_guard_verified"] is True
+    assert result["rename_cleanup"]["confirmed"]
+    original = host.root / "wg0.conf.link42-backup"
+    assert stat.S_IMODE(original.stat().st_mode) == 0o600
+    assert original.read_text() == "saved"
+    assert host.running == {"wg1"}
+
+
+def test_same_name_replacement_restores_stopped_config_after_failed_activation(host):
+    # 令重启命令返回成功，但设备没有出现。旧文件不得作为恢复动作被意外启动。
+    (host.root / "wg1.conf").write_text("saved")
+    host.failure = "noop"
+    with pytest.raises(RuntimeError, match="did not start"):
+        guarded_deploy(host, previous_interface_name=None, rename_with_rollback=False)
+    assert (host.root / "wg1.conf").read_text() == "saved"
+    assert not host.running
+    assert not host.enabled
+
+
+def test_guarded_delete_refuses_an_external_edit_and_is_idempotent_when_missing(host):
+    target = host.root / "wg0.conf"
+    payload = {"interface_name": "wg0", "expected_config_sha256": digest("saved")}
+    target.write_text("other")
+    with pytest.raises(RuntimeError, match="configuration changed"):
+        system.delete_wireguard_config(payload, str(host.root))
+    assert target.read_text() == "other"
+    target.write_text("saved")
+    removed = system.delete_wireguard_config(payload, str(host.root))
+    assert removed["file_guard_verified"] and removed["changed"] and not target.exists()
+    again = system.delete_wireguard_config(payload, str(host.root))
+    assert again["file_guard_verified"] and not again["changed"]
