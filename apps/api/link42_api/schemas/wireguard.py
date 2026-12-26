@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import ipaddress
-import re
 from datetime import datetime
 from typing import Annotated, Any, Literal
 
@@ -284,6 +283,8 @@ class InterfaceRead(BaseModel):
     def normalize_legacy_interface_lists(cls, value: Any) -> list[str]:
         return _read_string_list(value)
 
+    _hide_secrets = field_validator("interface_custom_config", "warnings")(redact_wireguard_response_secrets)
+
 
 class PeerRead(BaseModel):
     """WireGuard Peer 详情响应。"""
@@ -310,6 +311,8 @@ class PeerRead(BaseModel):
     @classmethod
     def normalize_legacy_peer_lists(cls, value: Any) -> list[str]:
         return _read_string_list(value)
+
+    _hide_secrets = field_validator("peer_custom_config", "warnings")(redact_wireguard_response_secrets)
 
 
 class Udp2RawMiddlewareConfig(BaseModel):
@@ -488,6 +491,8 @@ class ImportCandidateRead(BaseModel):
     def normalize_legacy_warnings(cls, value: Any) -> list[str]:
         return _read_string_list(value)
 
+    _hide_secrets = field_validator("warnings")(redact_wireguard_response_secrets)
+
 
 class ImportRequest(BaseModel):
     """导入候选 WireGuard 配置请求。"""
@@ -527,12 +532,7 @@ class ChangePlanRead(BaseModel):
     def redact_diff_secrets(cls, value: object) -> str:
         """隐藏部署 diff 中的 WireGuard 私钥和预共享密钥正文。"""
 
-        text = str(redact_wireguard_response_secrets(str(value or "")))
-        return re.sub(
-            r'(?i)("(?:private_key|preshared_key)"\s*:\s*")[^"]*(")',
-            r"\1<REDACTED>\2",
-            text,
-        )
+        return str(redact_wireguard_response_secrets(str(value or "")))
 
     @field_validator("task_result", mode="before")
     @classmethod

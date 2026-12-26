@@ -462,3 +462,53 @@ def test_udp2raw_handler_rejects_unsafe_instance_name() -> None:
 
     with pytest.raises(ValueError):
         middleware.delete_udp2raw({"instance": "../bad", "mode": "client"}, dry_run=True)
+
+
+@pytest.mark.parametrize("end", ["", "\r", "\n", "\r\n", "\u2028"])
+def test_wireguard_config_secrets_are_hidden_across_physical_line_boundaries(end):
+    from link42_api.schemas import TaskRequestResult
+    from link42_api.wireguard_service import build_diff
+
+    config = "\ufeff\tPrivateKey\t=\told-test-secret\r\n[Peer]\r\tpReSharedKey = peer-test-secret" + end
+    diff = build_diff("Address = 192.0.2.1/32" + end, config)
+    plan = ChangePlanRead(
+        id=1, title="x", status="draft", summary="ok", affected_node_ids=[1],
+        diff=diff, confirmed_at=None,
+        task_result={"legacy": ["line +PrivateKey = pasted-test-secret", {"PreSharedKey": "db-test-secret"}]},
+    )
+    assert "Address = 192.0.2.1/32" in plan.diff
+    assert "\n+\ufeff\tPrivateKey\t=\t<REDACTED>" in plan.diff
+    assert "pReSharedKey = <REDACTED>" in plan.diff
+    assert "test-secret" not in plan.model_dump_json()
+    data = {"raw_config": config, "value": '{"private_key":"embedded-test-secret","n":12}'}
+    reused = TaskRequestResult(task_id=1, status="succeeded", result=data, message="OK")
+    task = AgentTaskStatusRead(id=1, node_id=1, type="wireguard.read_config", status="succeeded", result=data)
+    for result in [reused, task]:
+        assert "test-secret" not in result.model_dump_json()
+        assert "[Peer]" in result.result["raw_config"]
+        assert result.result["value"].endswith(',"n":12}')
+    assert "test-secret" in data["raw_config"]  # 不能改写原始部署内容
+
+
+def test_imported_and_legacy_custom_fields_do_not_echo_keys():
+    from link42_api.schemas import ImportCandidateRead, InterfaceRead, PeerRead
+
+    warnings = ["legacy: \tPrivateKey = stored-test-secret"]
+    config = "PostUp = example\n\tPresharedKey=stored-test-secret\n"
+    interface = InterfaceRead(
+        id=2, node_id=1, name="wg0", tunnel_ips=[], listen_port=None, public_key=None,
+        mtu=None, table_name=None, dns=[], managed=False, enabled=True, runtime_status="stopped",
+        import_path=None, source="imported", interface_custom_config=config, warnings=warnings,
+    )
+    peer = PeerRead(
+        id=1, interface_id=2, peer_node_id=None, peer_interface_id=None, name=None, public_key="public",
+        endpoint_host=None, endpoint_port=None, allowed_ips=[], persistent_keepalive=None,
+        source="imported", enabled=True, peer_custom_config=config, warnings=warnings,
+    )
+    candidate = ImportCandidateRead(
+        id=1, node_id=1, path="/example/wg0.conf", interface_name="wg0", warnings=warnings, imported=True,
+    )
+    for result in (interface, peer, candidate):
+        assert "test-secret" not in result.model_dump_json()
+        assert result.warnings[0].endswith("<REDACTED>")
+    assert peer.peer_custom_config.startswith("PostUp = example\n")

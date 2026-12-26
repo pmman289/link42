@@ -81,14 +81,24 @@ def normalize_database_datetime(value: datetime | None) -> datetime | None:
     return value.astimezone(timezone.utc).replace(tzinfo=None)
 
 
+_SECRET_FIELDS = {"privatekey", "privatekeyvalue", "presharedkey", "presharedkeyvalue"}
+# 旧的 diff 有时把末行和下一条变更直接拼接。扫描赋值本身，不依赖行首、缩进和 +/- 前缀。
+_SECRET_ASSIGNMENT = re.compile(
+    r"(?i)(?<!\w)((?:privatekey|presharedkey)[^\S\r\n]*=[^\S\r\n]*)[^\r\n\v\f\x1c-\x1e\x85\u2028\u2029]*"
+)
+_SECRET_JSON = re.compile(
+    r'(?i)("(?:private|preshared)[_-]?key(?:[_-]?value)?"\s*:\s*")(?:\\.|[^"\\])*(")'
+)
+
+
 def redact_wireguard_response_secrets(value: Any) -> Any:
     """递归隐藏响应对象里的 WireGuard 私钥、预共享密钥和配置行。"""
 
     if isinstance(value, dict):
         result: dict[str, Any] = {}
         for key, item in value.items():
-            normalized = str(key).lower().replace("-", "_")
-            if normalized in {"private_key", "private_key_value", "preshared_key", "preshared_key_value"}:
+            normalized = str(key).casefold().replace("-", "").replace("_", "")
+            if normalized in _SECRET_FIELDS:
                 result[str(key)] = "<REDACTED>" if item else item
             else:
                 result[str(key)] = redact_wireguard_response_secrets(item)
@@ -96,11 +106,8 @@ def redact_wireguard_response_secrets(value: Any) -> Any:
     if isinstance(value, list):
         return [redact_wireguard_response_secrets(item) for item in value]
     if isinstance(value, str):
-        return re.sub(
-            r"(?im)^([ +\-]*)(PrivateKey|PresharedKey)(\s*=\s*).*$",
-            r"\1\2\3<REDACTED>",
-            value,
-        )
+        value = _SECRET_JSON.sub(r"\1<REDACTED>\2", value)
+        return _SECRET_ASSIGNMENT.sub(r"\1<REDACTED>", value)
     return value
 
 

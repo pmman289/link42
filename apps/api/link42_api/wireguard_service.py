@@ -131,14 +131,14 @@ def build_apply_payload_from_config(interface: models.WireGuardInterface, config
 def build_diff(old_config: str, new_config: str, fromfile: str = "current", tofile: str = "link42") -> str:
     """生成统一 diff 文本，供前端确认页展示。"""
 
-    return "".join(
-        difflib.unified_diff(
-            old_config.splitlines(keepends=True),
-            new_config.splitlines(keepends=True),
-            fromfile=fromfile,
-            tofile=tofile,
-        )
+    lines = difflib.unified_diff(
+        old_config.splitlines(keepends=True),
+        new_config.splitlines(keepends=True),
+        fromfile=fromfile,
+        tofile=tofile,
     )
+    # difflib 不会替末行补换行。保留差异的物理行边界，避免原文和新版密钥拼在一起。
+    return "".join(line if line.endswith("\n") else line + "\n" for line in lines)
 
 
 def build_interface_rename_diff(interface: models.WireGuardInterface) -> str:
