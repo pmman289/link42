@@ -11,22 +11,16 @@
   from { stroke-dashoffset: 6; }
   55%, to { stroke-dashoffset: -106; }
 }
-@keyframes connect {
-  from { opacity: 0; translate: 50% 0; }
-  25%, 75% { opacity: 1; }
-  to { opacity: 0; translate: -50% 0; }
-}
-
 /* 收起期间立刻禁止键盘进入，保持内容高度直到过渡结束。 */
 .groupItems { display: grid; grid-template-rows: 1fr; transition: grid-template-rows .22s var(--ease-out), opacity .16s; }
 .groupItems > div { min-height: 0; overflow: clip; overflow-clip-margin: 4px; }
 .groupItems[inert] { grid-template-rows: 0fr; opacity: 0; }
 
 @media (prefers-reduced-motion: no-preference) {
-  .networkGlobe { animation: fadeIn .52s ease-out; }
-  .networkGlobe path { animation: signal 4.8s ease-in-out infinite; animation-delay: inherit; }
+  .networkTerrain { animation: fadeIn .52s ease-out; }
+  .networkTerrain .flight { animation: signal 5.8s ease-in-out infinite; }
+  .networkTerrain g:nth-of-type(2) .flight { animation-delay: -3s; }
   .loginPanel { animation: rise .38s var(--ease-out); }
-  .loginCaption { animation: rise .4s var(--ease-out) .1s backwards; }
   .loginInput { transition: color .16s, border-color .16s, box-shadow .16s; }
   .formError, .syncIssue { animation: toastIn .18s var(--ease-out); }
 
@@ -37,19 +31,6 @@
   .networkStats > div:nth-child(2), .workspaceInner > .nodeConnections { animation-delay: 35ms; }
   .networkStats > div:nth-child(3), .workspaceInner > .nodeUtilities { animation-delay: 70ms; }
   .networkStats > div:nth-child(4), .workspaceInner > .linkPreview { animation-delay: 105ms; }
-  .welcomeArt span { animation: pop .34s var(--ease-out) .12s backwards; }
-  .welcomeArt i { position: relative; }
-  .welcomeArt i::after {
-    content: "";
-    position: absolute;
-    top: -2px;
-    width: 100%;
-    height: 6px;
-    background: radial-gradient(circle, var(--accent) 2px, transparent 3px);
-    left: 0;
-    animation: connect .95s ease-in-out .3s 2 both;
-  }
-  .welcomeArt i:last-of-type::after { animation-direction: reverse; }
   .accountMenu { transform-origin: top right; animation: pop .18s var(--ease-out); }
   .accountButton .lucide, .monitorSettingsToggle .lucide-chevron-down { transition: transform .2s var(--ease-out); }
   .accountButton[aria-expanded=true] .lucide { transform: rotate(180deg); }
@@ -77,7 +58,7 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .networkGlobe svg { display: none; }
+
   *, *::before, *::after {
     animation: none !important;
     transition: none !important;

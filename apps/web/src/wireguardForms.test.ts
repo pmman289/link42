@@ -11,6 +11,21 @@ function form(values: Record<string, string>) {
 
 const key = "A".repeat(43) + "=";
 
+it("保留接口 DNS 并拒绝分隔符空列表、无效网卡名和同时清除替换密钥", () => {
+  const values = form({ name: "wg0", dns: "192.0.2.2, dns.example.org" });
+  expect(manualInterfacePayload(values, "update").dns).toEqual(["192.0.2.2", "dns.example.org"]);
+  values.set("name", "-wg0");
+  values.set("dns", Array.from({ length: 65 }, () => "10.0.0.1").join(","));
+  values.set("tunnel_ips", " , ,");
+  values.set("private_key", key);
+  values.set("clear_private_key", "on");
+  expect(validateFormData(values, wireGuardConfigFormRule, undefined).map((issue) => issue.field)).toEqual([
+    "name", "tunnel_ips", "dns", "clear_private_key",
+  ]);
+  const peer = form({ public_key: key, preshared_key: key, clear_preshared_key: "on" });
+  expect(validateFormData(peer, wireGuardPeerFormRule, undefined)[0]?.field).toBe("clear_preshared_key");
+});
+
 describe("手动 WireGuard 配置", () => {
   it("创建时使用单个请求提交接口和完整对端，更新接口时不带对端", () => {
     const values = form({

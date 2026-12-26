@@ -12,8 +12,7 @@ export default function ConfigNavigation() {
     const header = root.current?.closest(".modalHeader");
     const panel = root.current?.closest<HTMLElement>(".modalPanel");
     if (!header || !panel) return;
-    const targets = Array.from(panel.querySelectorAll<HTMLElement>("[data-jump]"));
-    setSections(targets);
+    let targets: HTMLElement[] = [];
 
     function update() {
       if (!panel || !header || !targets.length) return;
@@ -28,11 +27,25 @@ export default function ConfigNavigation() {
       update();
     });
     observer.observe(header);
-    for (const target of targets) observer.observe(target);
+    // 切换导入接口会重建部分表单。始终按当前 DOM 导航，避免保留已经卸载的区块引用。
+    function syncSections() {
+      if (!panel) return;
+      const next = Array.from(panel.querySelectorAll<HTMLElement>("[data-jump]"));
+      if (next.length === targets.length && next.every((item, index) => item === targets[index])) return;
+      for (const target of targets) observer.unobserve(target);
+      targets = next;
+      for (const target of targets) observer.observe(target);
+      setSections(targets);
+      update();
+    }
+    const changes = new MutationObserver(syncSections);
+    changes.observe(panel, { childList: true, subtree: true });
+    syncSections();
     panel.addEventListener("scroll", update, { passive: true });
     return () => {
       panel.removeEventListener("scroll", update);
       panel.style.removeProperty("scroll-padding-top");
+      changes.disconnect();
       observer.disconnect();
     };
   }, []);

@@ -170,6 +170,7 @@ export default function BirdPanel({ available, theme, execute, notify, onDirtyCh
     } catch (error) {
       const message = formatUserError(error);
       if (message) showError(message);
+      return undefined;
     } finally {
       setPending(null);
       running.current = false;

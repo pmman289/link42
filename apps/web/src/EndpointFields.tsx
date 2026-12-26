@@ -50,6 +50,7 @@ export function EndpointListInput({
   onChange,
   placeholder,
   onDuplicate,
+  disabled = false,
   draft,
   setDraft,
 }: {
@@ -59,6 +60,7 @@ export function EndpointListInput({
   onChange: (value: string[]) => void;
   placeholder?: string;
   onDuplicate?: (endpoint: string) => void;
+  disabled?: boolean;
 }) {
   // 将草稿输入追加到入口地址列表。
   function addDraft() {
@@ -99,6 +101,7 @@ export function EndpointListInput({
       <div className="endpointListRow endpointListDraft">
         <input
           name="endpoint_ip_draft"
+          disabled={disabled}
           value={draft}
           onChange={(event) => setDraft(event.currentTarget.value)}
           onKeyDown={(event) => {
@@ -109,7 +112,7 @@ export function EndpointListInput({
           placeholder={placeholder}
           aria-label="新增入口地址"
         />
-        <button type="button" className="endpointListButton endpointListAddButton" onClick={addDraft} disabled={!draft.trim()} title="添加入口地址">
+        <button type="button" className="endpointListButton endpointListAddButton" onClick={addDraft} disabled={disabled || !draft.trim()} title="添加入口地址">
           <Plus size={16} />
         </button>
       </div>
@@ -120,11 +123,15 @@ export function EndpointListInput({
           <div className="endpointListRow" key={index}>
             <input
               value={endpoint}
+              disabled={disabled}
               onChange={(event) => updateEndpoint(index, event.currentTarget.value)}
               placeholder={placeholder}
               aria-label={`入口地址 ${index + 1}`}
             />
-            <button type="button" className="endpointListButton endpointListRemoveButton" onClick={() => removeEndpoint(index)} title="移除入口地址">
+            <button type="button" disabled={disabled} className="endpointListButton endpointListRemoveButton" onClick={(event) => {
+              removeEndpoint(index);
+              event.currentTarget.form?.dispatchEvent(new Event("change", { bubbles: true }));
+            }} title="移除入口地址">
               <X size={15} />
             </button>
           </div>

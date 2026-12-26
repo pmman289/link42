@@ -1,3 +1,5 @@
+import type { Notify } from "./types";
+
 export type FormValues = Record<string, FormDataEntryValue | FormDataEntryValue[]>;
 
 export type FormValidationIssue = {
@@ -34,7 +36,7 @@ export class FormValidationError extends Error {
 
 /** 把 FormData 转换成按字段名索引的值对象，并保留同名多值字段。 */
 export function formDataValues(formData: FormData): FormValues {
-  const values: FormValues = {};
+  const values: FormValues = Object.create(null);
   for (const [name, value] of formData.entries()) {
     const existing = values[name];
     if (existing === undefined) {
@@ -84,11 +86,32 @@ export function validateFormData<Context>(
 
 /** 清除表单控件上一次留下的自定义错误状态。 */
 export function clearFormValidation(form: HTMLFormElement): void {
+  for (const message of form.querySelectorAll<HTMLElement>(".fieldError:not([hidden])")) {
+    message.textContent = "";
+    message.hidden = true;
+  }
   for (const control of Array.from(form.elements)) {
     if (isValidatableControl(control)) {
       control.setCustomValidity("");
       control.removeAttribute("aria-invalid");
+      control.removeAttribute("aria-errormessage");
     }
+  }
+}
+
+/** 先校验，再进入互斥写入。失败时不禁用表单，避免原生提示和键盘焦点随禁用丢失。 */
+export function prepareForm<Context = undefined>(
+  form: HTMLFormElement,
+  rule: FormRule<Context>,
+  notify: Notify,
+  context: Context = undefined as Context,
+): FormData | null {
+  try {
+    return validateForm(form, rule, context);
+  } catch (error) {
+    if (!(error instanceof FormValidationError)) throw error;
+    notify("error", error.message);
+    return null;
   }
 }
 
@@ -109,19 +132,29 @@ export function validateForm<Context = undefined>(
     if (!control) continue;
     control.setCustomValidity(issue.message);
     control.setAttribute("aria-invalid", "true");
+    // 自定义规则留在字段旁。Firefox 原生浮层可能盖住下方的提交按钮并吃掉下一次点击。
+    const message = control.closest(".field")?.querySelector<HTMLElement>(":scope > .fieldError");
+    if (message) {
+      message.textContent = issue.message;
+      message.hidden = false;
+      control.setAttribute("aria-errormessage", message.id);
+    }
   }
   form.addEventListener("input", clearAfterChange);
   form.addEventListener("change", clearAfterChange);
   const firstField = issues.find((issue) => issue.field)?.field;
   const firstControl = firstField ? namedFormControl(form, firstField) : null;
   firstControl?.focus();
-  form.reportValidity();
   throw new FormValidationError(issues);
 }
 
 /** 查找指定名称下第一个可校验的表单控件。 */
 function namedFormControl(form: HTMLFormElement, name: string): HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement | null {
   const item = form.elements.namedItem(name);
+  // 选择器的命名值由隐藏字段提交，原生错误提示和焦点应落在用户实际操作的组合框。
+  if (item instanceof HTMLInputElement && item.type === "hidden") {
+    return item.closest(".endpointSelect")?.querySelector<HTMLInputElement>("input[role=combobox]:not(:disabled)") ?? null;
+  }
   if (isValidatableControl(item)) return item;
   if (item instanceof RadioNodeList) {
     for (const entry of Array.from(item)) {

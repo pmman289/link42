@@ -2,11 +2,12 @@ import { lazy, useEffect, useRef, useState, type FormEvent } from "react";
 import { Activity, Check, ChevronDown, RefreshCw, SlidersHorizontal, Trash2, X } from "lucide-react";
 import { api } from "./api";
 import { AsyncPanel } from "./AsyncPanel";
+import { useNotify } from "./console/useOperations";
 import { formatUserError } from "./errors";
 import { Field } from "./Fields";
 import { linkMonitorFormRule } from "./formRules";
-import { validateForm } from "./formValidation";
-import { suggestedIp } from "./monitorTarget";
+import { prepareForm } from "./formValidation";
+import { monitorRequest, suggestedIp } from "./monitorTarget";
 import { displayNumber } from "./networkOverview";
 import { formatLoss } from "./topologyState";
 import type { ConnectionItem, LinkMonitor, LinkMonitorSamplesResponse, LinkMonitorSummary, MonitorDialogTarget } from "./types";
@@ -18,6 +19,7 @@ type Result = { range: string; detail: LinkMonitorSamplesResponse | null };
 
 type Props = {
   target: MonitorDialogTarget;
+  online: boolean;
   refreshInterval: number;
   pending: "save" | "delete" | null;
   run: (action: "save" | "delete", request: () => Promise<void>) => void;
@@ -33,37 +35,38 @@ function useMonitorData(target: MonitorDialogTarget, range: string, interval: nu
   const [attempt, setAttempt] = useState(0);
   useEffect(() => {
     if (paused) return;
-    let current = true;
+    const controller = new AbortController();
+    const { signal } = controller;
     let loading = false;
     async function read() {
       if (loading) return;
       loading = true;
       try {
-        const monitor = await api<LinkMonitor | null>(target.apiPath);
-        if (!current) return;
+        const monitor = await api<LinkMonitor | null>(target.apiPath, { signal });
+        if (signal.aborted) return;
         // 从链路列表直接进入未配置的监测时才需要补查推荐 IP。推荐失败仍允许手动输入。
         if (!monitor && hint.current === undefined) {
-          const list = await api<ConnectionItem[]>(`/api/nodes/${target.nodeId}/connections`).catch(() => []);
-          if (!current) return;
+          const list = await api<ConnectionItem[]>(`/api/nodes/${target.nodeId}/connections`, { signal }).catch(() => []);
+          if (signal.aborted) return;
           const item = list.find((link) => link.endpoints.some((ep) => ep.endpoint_ref === target.key));
           hint.current = item ? suggestedIp(item, target.key) : "";
         }
         const detail = monitor
-          ? await api<LinkMonitorSamplesResponse>(`/api/link-monitors/${monitor.id}/samples?window=${range}`)
+          ? await api<LinkMonitorSamplesResponse>(`/api/link-monitors/${monitor.id}/samples?window=${range}`, { signal })
           : null;
-        if (current) {
+        if (!signal.aborted) {
           setResult({ detail, range });
           setError("");
         }
       } catch (failure) {
-        if (current) setError(formatUserError(failure));
+        if (!signal.aborted) setError(formatUserError(failure));
       } finally {
         loading = false;
       }
     }
     setError("");
     const stop = pollWhileVisible(read, interval, true);
-    return () => { current = false; stop(); };
+    return () => { controller.abort(); stop(); };
   }, [target, range, interval, paused, attempt]);
   return { result, setResult, hint: hint.current, error, retry: () => setAttempt((value) => value + 1) };
 }
@@ -85,13 +88,17 @@ function MonitorStats({ summary }: { summary: LinkMonitorSummary }) {
   );
 }
 
-export default function MonitorDialog({ target, refreshInterval, pending, run, changed, close }: Props) {
+export default function MonitorDialog({ target, online, refreshInterval, pending, run, changed, close }: Props) {
+  const notify = useNotify();
+  const [revision, setRevision] = useState(0);
   const [range, setRange] = useState("1h");
   const [editing, setEditing] = useState(false);
+  const [initial, setInitial] = useState<LinkMonitor>();
   const [confirming, setConfirming] = useState(false);
   const settings = useRef<HTMLDivElement>(null);
   const { result, setResult, hint, error, retry } = useMonitorData(target, range, refreshInterval, !!pending);
   const monitor = result?.detail?.monitor;
+  const draft = initial?.id === monitor?.id && initial ? initial : monitor;
   const current = result?.range === range ? result.detail : undefined;
   const summary = current?.summary;
   const showForm = !monitor || editing;
@@ -102,20 +109,15 @@ export default function MonitorDialog({ target, refreshInterval, pending, run, c
 
   function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (confirming) return;
-    const form = event.currentTarget;
+    if (confirming || !online) return;
+    const values = prepareForm(event.currentTarget, linkMonitorFormRule, notify);
+    if (!values) return;
     run("save", async () => {
-      const values = validateForm(form, linkMonitorFormRule);
-      const saved = await api<LinkMonitor>(target.apiPath, {
-        method: "POST",
-        body: JSON.stringify({
-          target_host: String(values.get("target_host")).trim(),
-          interval_seconds: Number(values.get("interval_seconds")),
-          retention_days: Number(values.get("retention_days")),
-          enabled: values.get("enabled") === "on",
-        }),
-      });
+      const { path, method, settings } = monitorRequest(target.apiPath, values, draft);
+      const saved = await api<LinkMonitor>(path, { method, body: JSON.stringify(settings) });
       setResult({ range, detail: { monitor: saved, summary: null, samples: [] } });
+      setRevision((current) => current + 1);
+      setInitial(undefined);
       setEditing(false);
       changed("链路监测已保存。");
     });
@@ -126,6 +128,7 @@ export default function MonitorDialog({ target, refreshInterval, pending, run, c
     run("delete", async () => {
       await api(`/api/link-monitors/${monitor.id}`, { method: "DELETE" });
       setResult({ range, detail: null });
+      setInitial(undefined);
       setConfirming(false);
       setEditing(false);
       changed("链路监测已删除。");
@@ -138,9 +141,9 @@ export default function MonitorDialog({ target, refreshInterval, pending, run, c
         <header className="modalHeader">
           <div>
             <h2 id="monitor-title"><Activity size={19} /> 链路监测</h2>
-            <p className="muted">{target.nodeName} / {target.subject}{monitor && <> · {monitor.target_host}</>}</p>
+            <p className="muted">{target.nodeName} / {target.subject}{monitor && <> · {monitor.name} · {monitor.target_host}</>}</p>
           </div>
-          <button data-close-dialog aria-label="关闭" type="button" className="iconButton" onClick={close}><X size={18} /></button>
+          <button data-close-dialog aria-label="关闭" disabled={!!pending} type="button" className="iconButton" onClick={close}><X size={18} /></button>
         </header>
         {error && <div className="syncIssue" role="alert">
           <span>{error}{result && "，当前数据可能已过期。"}</span>
@@ -149,7 +152,7 @@ export default function MonitorDialog({ target, refreshInterval, pending, run, c
         {!result && !error && <div className="empty" role="status">正在读取监测数据…</div>}
         {monitor && <>
           <div className="monitorToolbar">
-            <h3>延迟趋势{current && <small>{current.samples.length.toLocaleString()} 个样本</small>}</h3>
+            <h3>延迟趋势{current && <small>{current.samples.length >= 20000 ? "最近 " : ""}{current.samples.length.toLocaleString()} 个样本</small>}</h3>
             <div className="filterSegments" role="group" aria-label="监测时间范围">
               {Object.entries(windows).map(([value, label]) => (
                 <button type="button" key={value} aria-pressed={range === value} disabled={!!pending}
@@ -171,40 +174,46 @@ export default function MonitorDialog({ target, refreshInterval, pending, run, c
         {result && <div className="monitorSettings" ref={settings}>
           {monitor ? (
             <button className="monitorSettingsToggle" type="button" disabled={!!pending} aria-expanded={editing} aria-controls="monitor-form"
-              onClick={() => { setEditing(!editing); setConfirming(false); }}>
+              onClick={() => {
+                if (!editing && initial?.id !== monitor.id) setInitial(monitor);
+                setEditing(!editing);
+                setConfirming(false);
+              }}>
               <SlidersHorizontal size={16} />监测设置
               <span>{monitor.enabled ? `每 ${monitor.interval_seconds} 秒` : "已暂停"} · 保留 {monitor.retention_days} 天</span>
               <ChevronDown size={16} />
             </button>
           ) : <h3>设置监测目标</h3>}
-          <form key={monitor?.id ?? "new"} id="monitor-form" onSubmit={save} hidden={!showForm}>
-            <fieldset className="monitorFields" disabled={!!pending || confirming}>
+          {!online && <p className="formNotice">节点已离线，恢复在线后才能保存监测设置。</p>}
+          <form key={(monitor?.id ?? "new") + "-" + revision} id="monitor-form" onSubmit={save} hidden={!showForm}>
+            <fieldset className="monitorFields" disabled={!online || !!pending || confirming}>
+              <Field label="监测名称" wide hint={monitor ? "留空保留原名称。" : "留空时使用接口名称生成。"}>
+                <input name="name" maxLength={80} defaultValue={draft?.name ?? ""} />
+              </Field>
               <Field label="目标 IP" hint="建议使用对端隧道 IP。">
-                <input name="target_host" placeholder="10.42.0.2" defaultValue={monitor?.target_host || hint || ""} required />
+                <input name="target_host" placeholder="10.42.0.2" defaultValue={draft?.target_host || hint || ""} required />
               </Field>
               <Field label="检测间隔（秒）" hint="可填 1 至 300">
-                <input name="interval_seconds" inputMode="numeric" defaultValue={monitor?.interval_seconds ?? 10} required />
+                <input name="interval_seconds" inputMode="numeric" defaultValue={draft?.interval_seconds ?? 10} required />
               </Field>
-              <Field label="历史保留时间">
-                <select name="retention_days" defaultValue={monitor?.retention_days ?? 7}>
-                  {[1, 7, 30, 90].map((days) => <option key={days} value={days}>{days} 天</option>)}
-                </select>
+              <Field label="历史保留时间（天）" hint="可填 1 至 90">
+                <input name="retention_days" inputMode="numeric" defaultValue={draft?.retention_days ?? 7} required />
               </Field>
             </fieldset>
             {confirming && (
               <div className="monitorActions" role="group" aria-label="确认删除监测">
-                <strong>删除此监测和历史样本？</strong>
+                <strong>删除“{monitor?.name}”及全部历史样本？删除后无法恢复。</strong>
                 <button type="button" className="secondary" disabled={!!pending} onClick={() => setConfirming(false)}>取消</button>
                 <button type="button" className="danger" disabled={!!pending} onClick={remove}>{pending ? "删除中…" : "确认删除"}</button>
               </div>
             )}
             <div className="monitorActions" hidden={confirming}>
               <label className="checkField">
-                <input name="enabled" type="checkbox" disabled={!!pending} defaultChecked={monitor?.enabled ?? true} />启用监测
+                <input name="enabled" type="checkbox" disabled={!online || !!pending} defaultChecked={draft?.enabled ?? true} />启用监测
               </label>
               {monitor && <button type="button" className="deleteMonitor" disabled={!!pending}
                 onClick={() => setConfirming(true)}><Trash2 size={15} />删除监测</button>}
-              <button type="submit" disabled={!!pending}><Check size={16} />{pending ? "保存中…" : "保存监测"}</button>
+              <button type="submit" disabled={!online || !!pending}><Check size={16} />{pending ? "保存中…" : "保存监测"}</button>
             </div>
           </form>
         </div>}

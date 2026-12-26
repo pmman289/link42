@@ -1,3 +1,5 @@
+import type { ConnectionEndpointItem, NodeItem } from "./types";
+import { isNodeSelectable, greProtocolString } from "./networkOverview";
 import { ipVersion } from "./formRules";
 import { formText, optionalInt, splitList } from "./formValues";
 
@@ -43,5 +45,33 @@ export function manualGrePayload(form: FormData) {
     tunnel_ips: splitList(formText(form, "tunnel_ips")),
     routes: splitList(formText(form, "routes")),
     ...greOptions(form, local),
+  };
+}
+
+export function supportsGre(node: NodeItem | undefined) {
+  return !!node && isNodeSelectable(node) && node.agent_capabilities.includes("gre");
+}
+
+export function assertGreCapability(nodes: NodeItem[], address: string) {
+  if (!nodes.every(supportsGre)) throw new Error("请确认连接中的节点在线并已上报 GRE 能力。");
+  if (ipVersion(address) === 6 && !nodes.every((node) => node.agent_capabilities.includes("gre.ipv6.encaplimit"))) {
+    throw new Error("GRE over IPv6 需要连接中的节点都支持 IPv6 外层。");
+  }
+}
+
+/** 对方实际连接的地址是本端对外地址。网卡绑定地址不同时按高级映射回显。 */
+export function greOuterDefaults(local: ConnectionEndpointItem | null, peer: ConnectionEndpointItem | null) {
+  const localBind = greProtocolString(local, "outer_local_ip");
+  const remote = greProtocolString(local, "outer_remote_ip");
+  const peerBind = greProtocolString(peer, "outer_local_ip");
+  const peerRemote = greProtocolString(peer, "outer_remote_ip");
+  const localAddress = peerRemote || localBind;
+  const peerAddress = remote || peerBind;
+  return {
+    localAddress, peerAddress,
+    local_bind_ip: localBind === localAddress ? "" : localBind,
+    local_remote_ip: remote === peerAddress ? "" : remote,
+    peer_bind_ip: peerBind === peerAddress ? "" : peerBind,
+    peer_remote_ip: peerRemote === localAddress ? "" : peerRemote,
   };
 }

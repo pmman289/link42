@@ -84,7 +84,8 @@ function isIpv4Address(value: string): boolean {
 /** 校验 IPv6 字面量。 */
 function isIpv6Address(value: string): boolean {
   if (!value.includes(":") || !/^[\da-f:.]+(?:%[a-z0-9_.-]{1,15})?$/i.test(value)) return false;
-  const [address] = value.split("%");
+  const [address, zone] = value.split("%");
+  if (zone?.startsWith("-") || zone === "." || zone === "..") return false;
   try {
     new URL(`http://[${address}]/`);
     return true;
@@ -107,7 +108,8 @@ export function ipVersion(value: string): 0 | 4 | 6 {
 
 /** 校验 CIDR 列表文本。 */
 export function isCidrList(value: string): boolean {
-  return splitList(value).every((item) => {
+  const entries = splitList(value);
+  return entries.length > 0 && entries.every((item) => {
     const [address, prefix, ...rest] = item.split("/");
     if (!address || !prefix || rest.length || /[\s%]/.test(address) || !/^\d+$/.test(prefix)) return false;
     const version = ipVersion(address);
@@ -142,7 +144,7 @@ function wireGuardKeyRule(label: string): FieldValidator {
 
 /** 校验 Linux WireGuard 接口名。 */
 function linuxInterfaceRule(label: string): FieldValidator {
-  return (value) => /^(?!\.{1,2}$)[A-Za-z0-9_.-]{1,15}$/.test(stringValue(value))
+  return (value) => /^(?!-|\.{1,2}$)[A-Za-z0-9_.-]{1,15}$/.test(stringValue(value))
     ? null
     : `${label}最多 15 个字符，只能包含英文字母、数字、下划线、点和短横线`;
 }
@@ -159,7 +161,7 @@ function siteLogoRule(value: FormDataEntryValue | FormDataEntryValue[] | undefin
 
 /** 校验 GRE 接口名。 */
 function greInterfaceRule(label: string): FieldValidator {
-  return (value) => /^[A-Za-z0-9_-]{1,15}$/.test(stringValue(value))
+  return (value) => /^(?!-)[A-Za-z0-9_-]{1,15}$/.test(stringValue(value))
     ? null
     : `${label}最多 15 个字符，只能包含字母、数字、下划线和连字符`;
 }
@@ -239,10 +241,10 @@ function validateUdp2Raw(values: FormValues): FormValidationIssue[] {
   const serverSessionPort = fieldString(values, "udp2raw_server_listen_port");
   const clientListenPort = fieldString(values, "udp2raw_client_listen_port");
   const issues: FormValidationIssue[] = [];
-  if (clientWireGuardPort && clientWireGuardPort === clientListenPort) {
+  if (clientWireGuardPort && Number(clientWireGuardPort) === Number(clientListenPort)) {
     issues.push({ field: clientWireGuardField, message: "udp2raw 客户端本地监听端口不能与同机 WireGuard 监听端口相同" });
   }
-  if (rawMode === "udp" && serverWireGuardPort && serverWireGuardPort === serverSessionPort) {
+  if (rawMode === "udp" && serverWireGuardPort && Number(serverWireGuardPort) === Number(serverSessionPort)) {
     issues.push({ field: serverWireGuardField, message: "UDP 模式下，udp2raw 服务端会话端口不能与同机 WireGuard 监听端口相同" });
   }
   return issues;
@@ -260,10 +262,16 @@ export const settingsFormRule: FormRule = {
     field({ name: "site_logo_file", label: "Logo", validate: siteLogoRule }),
     field({ name: "new_password", label: "新密码", validate: (value) => stringValue(value).length >= 6 ? null : "新密码至少需要 6 个字符" }),
   ],
+  validate: (values) => values.new_password && !fieldString(values, "new_password")
+    ? [{ field: "new_password", message: "新密码不能只包含空白字符" }] : [],
 };
 
 export const lookingGlassTokenFormRule: FormRule = {
-  fields: [field({ name: "lg_name", label: "Token 名称", required: true })],
+  fields: [
+    field({ name: "lg_name", label: "令牌名称", required: true,
+      validate: (value) => stringValue(value).length <= 120 ? null : "令牌名称不能超过 120 字" }),
+    field({ name: "lg_scopes", label: "令牌权限", required: true }),
+  ],
 };
 
 export const portInventoryEntryFormRule: FormRule = {
@@ -275,9 +283,10 @@ export const portInventoryEntryFormRule: FormRule = {
 
 export const linkMonitorFormRule: FormRule = {
   fields: [
+    field({ name: "name", label: "监测名称", validate: (value) => stringValue(value).length <= 80 ? null : "监测名称不能超过 80 字" }),
     field({ name: "target_host", label: "目标 IP", required: true, validate: (value) => isIpAddress(stringValue(value)) ? null : "目标必须填写 IPv4 或 IPv6 地址" }),
     field({ name: "interval_seconds", label: "检测间隔", required: true, validate: integerRule("检测间隔", 1, 300) }),
-    field({ name: "retention_days", label: "保留时间", required: true, validate: (value) => ["1", "7", "30", "90"].includes(stringValue(value)) ? null : "请选择有效的历史保留时间" }),
+    field({ name: "retention_days", label: "保留时间", required: true, validate: integerRule("保留时间", 1, 90) }),
   ],
 };
 
@@ -285,22 +294,51 @@ function validateNodeEndpoints(values: FormValues, context: NodeFormContext): Fo
   const entries = submittedEndpoints(context.endpointIps, fieldString(values, "endpoint_ip_draft"));
   if (!entries.length) return [{ field: "endpoint_ip_draft", message: "请至少填写一个节点入口地址" }];
   if (entries.length > 32) return [{ field: "endpoint_ip_draft", message: "入口地址最多填写 32 个" }];
-  if (entries.some((item) => item.length > 255 || !/^[A-Za-z0-9_.:%\-\[\]]+$/.test(item))) {
-    return [{ message: "请检查入口地址，填写 IP 或域名，单个地址最长 255 个字符" }];
+  if (entries.some((item) => !validEndpointHost(item))) {
+    return [{ field: "endpoint_ip_draft", message: "请检查入口地址，填写 IP 或域名，单个地址最长 255 个字符" }];
   }
   return [];
 }
 
+const internalAddresses: FieldValidator = (value) => {
+  const addresses = splitList(stringValue(value)).map((item) => item.replace(/\/32$/, ""));
+  if (!addresses.length || addresses.some((item) => !isIpv4Address(item))) return "固定内网地址只支持 IPv4 地址或 /32 前缀";
+  if (new Set(addresses).size !== addresses.length) return "固定内网地址不能重复";
+  if (addresses.length > 128) return "固定内网地址最多填写 128 个";
+  return null;
+};
+
+const proxyUrl: FieldValidator = (value) => {
+  const text = stringValue(value);
+  const message = "请填写有效的 HTTP 或 HTTPS 代理地址，不可包含凭据、查询参数或片段";
+  if (text.length > 500 || !/^https?:\/\/[^/]/i.test(text) || /[\s\x00-\x1f\x7f"'\\#?]/.test(text)) return message;
+  try {
+    const url = new URL(text);
+    return !url.hostname || text.split("/")[2].includes("@") || url.port === "0" ? message : null;
+  } catch {
+    return message;
+  }
+};
+
+const nodeFields: FormFieldRule<NodeFormContext>[] = [
+  field({ name: "name", label: "节点名称", required: true,
+    validate: (value) => stringValue(value).length <= 80 ? null : "节点名称不能超过 80 字" }),
+  field({ name: "region", label: "区域", validate: (value) => stringValue(value).length <= 80 ? null : "区域不能超过 80 字" }),
+  field({ name: "internal_ipv4s", label: "固定内网地址", validate: internalAddresses }),
+  field({ name: "topology_endpoint", label: "拓扑展示地址",
+    validate: (value) => stringValue(value).length <= 255 ? null : "拓扑展示地址最多 255 个字符" }),
+];
+
 export const nodeCreateFormRule: FormRule<NodeFormContext> = {
   fields: [
-    field({ name: "name", label: "节点名称", required: true }),
+    ...nodeFields,
     field({ name: "controller_url", label: "主控地址", required: true, validate: httpUrlRule("主控地址") }),
   ],
   validate: validateNodeEndpoints,
 };
 
 export const nodeEditFormRule: FormRule<NodeFormContext> = {
-  fields: [field({ name: "name", label: "节点名称", required: true })],
+  fields: [...nodeFields, field({ name: "github_proxy_url", label: "GitHub 代理地址", validate: proxyUrl })],
   validate: validateNodeEndpoints,
 };
 
@@ -309,12 +347,29 @@ function validatePeerEndpoint(values: FormValues, prefix = ""): FormValidationIs
   const port = fieldString(values, prefix + "endpoint_port");
   if (host && !port) return [{ field: prefix + "endpoint_port", message: "填写对端入口地址时必须同时填写入口端口" }];
   if (!host && port) return [{ field: prefix + "endpoint_host", message: "填写对端入口端口时必须同时填写入口地址" }];
+  if (host && !validEndpointHost(host)) return [{ field: prefix + "endpoint_host", message: "对端入口地址应填写 IP 或域名，不含协议和端口" }];
   return [];
 }
 
+function validEndpointHost(host: string) {
+  if (host.length > 255) return false;
+  const address = host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : host;
+  return isIpAddress(address) || /^[A-Za-z0-9_.-]+$/.test(host);
+}
+
+const wireGuardDns: FieldValidator = (value) => {
+  const entries = splitList(stringValue(value));
+  if (entries.length > 64) return "DNS 最多填写 64 项";
+  if (!entries.length || entries.some((item) => /[\x00-\x1f\x7f\u0085\u2028\u2029]/.test(item))) {
+    return "请用逗号分隔 DNS 地址或搜索域";
+  }
+  return null;
+};
+
 function wireGuardOptionsRule(value: FormDataEntryValue | FormDataEntryValue[] | undefined): string | null {
   const text = stringValue(value);
-  if (text.includes("\0") || /^\s*(?:\[|(?:privatekey|publickey|presharedkey)\s*=)/im.test(text)) {
+  if (text.length > 65536) return "高级配置最多 65536 个字符";
+  if (text.includes("\0") || /^\s*(?:\[|(?:privatekey|publickey|presharedkey)\s*(?:=|$))/im.test(text)) {
     return "高级配置只接受当前段的选项和注释，请通过专用字段填写密钥";
   }
   return null;
@@ -324,6 +379,7 @@ export const wireGuardConfigFormRule: FormRule = {
   fields: [
     field({ name: "name", label: "接口名称", required: true, validate: linuxInterfaceRule("接口名称") }),
     field({ name: "tunnel_ips", label: "本端隧道地址", validate: cidrListRule("本端隧道地址") }),
+    field({ name: "dns", label: "DNS", validate: wireGuardDns }),
     field({ name: "listen_port", label: "监听端口", validate: portRule("监听端口") }),
     field({ name: "mtu", label: "MTU", validate: mtuRule }),
     field({ name: "public_key", label: "本端公钥", validate: wireGuardKeyRule("本端公钥") }),
@@ -339,6 +395,9 @@ export const wireGuardConfigFormRule: FormRule = {
   validate: (values) => {
     const issues = validateWireGuardMtu(values, ["tunnel_ips"]);
     issues.push(...validatePeerEndpoint(values, "peer_"));
+    if (fieldString(values, "private_key") && fieldChecked(values, "clear_private_key")) {
+      issues.push({ field: "clear_private_key", message: "不能同时替换并清除本端私钥" });
+    }
     const peerFields = [
       "peer_name",
       "peer_preshared_key",
@@ -364,7 +423,13 @@ export const wireGuardPeerFormRule: FormRule = {
     field({ name: "endpoint_port", label: "对端入口端口", validate: portRule("对端入口端口") }),
     field({ name: "persistent_keepalive", label: "保活间隔", validate: integerRule("保活间隔", 0, 65535) }),
   ],
-  validate: (values) => validatePeerEndpoint(values),
+  validate: (values) => {
+    const issues = validatePeerEndpoint(values);
+    if (fieldString(values, "preshared_key") && fieldChecked(values, "clear_preshared_key")) {
+      issues.push({ field: "clear_preshared_key", message: "不能同时替换并清除预共享密钥" });
+    }
+    return issues;
+  },
 };
 
 export const managedWireGuardFormRule: FormRule<ManagedWireGuardFormContext> = {
@@ -414,6 +479,11 @@ export const managedWireGuardFormRule: FormRule<ManagedWireGuardFormContext> = {
   ],
   validate: (values, context) => {
     const issues = validateWireGuardMtu(values, ["local_tunnel_ips", "peer_tunnel_ips"]);
+    for (const side of ["local", "peer"]) {
+      const name = side + "_endpoint_host";
+      const host = fieldString(values, name);
+      if (host && !validEndpointHost(host)) issues.push({ field: name, message: "入口地址应填写 IP 或域名，不含协议和端口" });
+    }
     const udp2rawHost = context.middlewareType === "udp2raw" && fieldString(values, "udp2raw_server_connect_host");
     if (!udp2rawHost && !fieldString(values, "local_endpoint_host") && !fieldString(values, "peer_endpoint_host")) {
       issues.push({ field: "local_endpoint_host", message: "本端或对端至少需要填写一个入口地址" });

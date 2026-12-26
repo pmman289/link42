@@ -1,4 +1,4 @@
-import { useContext, useEffect, useMemo, useState } from "react";
+import { useContext, useEffect, useMemo, useRef, useState } from "react";
 import CreatableSelect from "react-select/creatable";
 import type { SingleValue, StylesConfig } from "react-select";
 import type { EndpointOption, EndpointProps } from "./EndpointFields";
@@ -25,6 +25,7 @@ export default function EndpointPicker({
   locked = false,
 }: EndpointProps) {
   const fieldLabel = useContext(FieldLabelContext);
+  const field = useRef<HTMLInputElement>(null);
   const [value, setValue] = useState(defaultValue);
   const [inputValue, setInputValue] = useState("");
   const selectedOption = useMemo<EndpointOption | null>(() => {
@@ -45,12 +46,14 @@ export default function EndpointPicker({
   function handleChange(option: SingleValue<EndpointOption>) {
     setValue(option?.value || "");
     setInputValue("");
+    field.current?.dispatchEvent(new Event("change", { bubbles: true }));
   }
 
   // 处理用户创建新的 Endpoint 值。
   function handleCreate(inputValue: string) {
     setValue(inputValue.trim());
     setInputValue("");
+    field.current?.dispatchEvent(new Event("change", { bubbles: true }));
   }
 
   // 失焦时提交仍停留在输入框里的手动值。
@@ -97,6 +100,7 @@ export default function EndpointPicker({
         )}
       />
       <input
+        ref={field}
         type="hidden"
         name={name}
         value={inputValue.trim() || value}

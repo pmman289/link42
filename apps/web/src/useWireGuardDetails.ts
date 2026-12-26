@@ -47,7 +47,7 @@ export function useWireGuardDetails(config: ConfigItem | null) {
     return () => requests.current.invalidate();
   }, [refreshDetails]);
 
-  function acceptPeer(peer: PeerItem) {
+  function acceptPeer(peer: PeerItem | null) {
     requests.current.invalidate();
     setError("");
     setDetails({ key, peer, managedLink: null });

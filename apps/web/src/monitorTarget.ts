@@ -1,5 +1,23 @@
 import { isIpAddress } from "./formRules";
-import type { ConnectionItem, MonitorDialogTarget } from "./types";
+import type { ConnectionItem, LinkMonitor, MonitorDialogTarget } from "./types";
+
+type MonitorSettings = Pick<LinkMonitor, "id" | "name" | "target_host" | "interval_seconds" | "retention_days" | "enabled">;
+
+/** 新建时绑定当前方向，编辑时只提交相对首次打开设置的修改，避免覆盖其他人刚改的保留期。 */
+export function monitorRequest(apiPath: string, values: FormData, initial?: MonitorSettings) {
+  const name = String(values.get("name") ?? "").trim();
+  const settings = {
+    ...(name ? { name } : {}),
+    target_host: String(values.get("target_host") ?? "").trim(),
+    interval_seconds: Number(values.get("interval_seconds")),
+    retention_days: Number(values.get("retention_days")),
+    enabled: values.has("enabled"),
+  };
+  if (!initial) return { path: apiPath, method: "POST", settings };
+  const changes = Object.fromEntries(Object.entries(settings).filter(([key, value]) =>
+    initial[key as keyof MonitorSettings] !== value));
+  return { path: `/api/link-monitors/${initial.id}`, method: "PATCH", settings: changes };
+}
 
 /** 拓扑中的端点 ID 对应 WireGuard 接口或 GRE 端点，两种协议的 ID 可能重合。 */
 export function monitorTarget(

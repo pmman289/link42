@@ -1,5 +1,7 @@
 @import "./styles/theme.css";
 @import "./styles/shell.css";
+@import "./styles/login.css";
+@import "./styles/tasks.css";
 @import "./styles/dashboard.css";
 @import "./styles/topology.css";
 @import "./styles/dialogs.css";
@@ -29,7 +31,7 @@ button {
   min-height: 36px;
   padding: 8px 14px;
   border: 1px solid transparent;
-  border-radius: 8px;
+  border-radius: 6px;
   font-size: 13px;
   font-weight: 550;
   line-height: 1.4;
@@ -68,7 +70,7 @@ button.danger:enabled:hover { background: var(--danger-hover); }
   width: 100%;
   min-width: 0;
   border: 1px solid var(--border-strong);
-  border-radius: 8px;
+  border-radius: 6px;
   background: var(--surface-solid);
   min-height: 38px;
   padding: 8px 11px;
@@ -83,7 +85,7 @@ button.danger:enabled:hover { background: var(--danger-hover); }
   border-color: var(--accent);
   box-shadow: var(--focus);
 }
-input::placeholder, textarea::placeholder { color: color-mix(in srgb, var(--muted) 78%, transparent); }
+input::placeholder, textarea::placeholder { color: var(--muted); }
 :where(input, textarea, select):disabled {
   background: var(--surface-muted);
   color: var(--muted);

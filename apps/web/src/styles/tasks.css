@@ -1,0 +1,99 @@
+.taskCenter {
+  container-type: inline-size;
+  --task-columns: minmax(60px, .6fr) minmax(142px, 1.5fr) minmax(98px, 1fr) 82px minmax(147px, 1.1fr) minmax(70px, .7fr) 16px;
+  font-variant-numeric: tabular-nums;
+}
+.taskLive { padding: 7px 10px; min-height: 33px; }
+.taskFilters {
+  display: grid;
+  grid-template-columns: minmax(0, 1.2fr) minmax(0, 1.6fr) repeat(2, minmax(110px, 1fr)) 60px;
+  padding: 2px var(--panel-inset) 18px;
+  gap: 10px;
+}
+.taskFilters select { font-size: 13px; min-height: 37px; text-overflow: ellipsis; }
+.taskFilters .searchBox { background: var(--surface); border-color: var(--border-strong); }
+.taskCenter .syncIssue { border-radius: 0; }
+.activityHead, .activityRow summary {
+  display: grid;
+  grid-template-columns: var(--task-columns);
+  gap: 14px;
+  align-items: center;
+  font-size: 13px;
+  padding: 12px var(--panel-inset);
+}
+.activityHead {
+  border-block: 1px solid var(--border);
+  background: var(--surface-muted);
+  color: var(--muted-strong);
+  padding-block: 10px;
+  font-size: 12px;
+}
+.activityRow + .activityRow { border-top: 1px solid var(--border); }
+.activityRow summary { list-style: none; }
+.activityRow summary::-webkit-details-marker { display: none; }
+.activityRow summary:focus-visible { outline-offset: -2px; }
+.activityRow summary:hover, .activityRow[open] { background: var(--surface-muted); }
+.activityRow[open] summary > svg { transform: rotate(90deg); }
+.activityRow summary > svg, .taskTime, .taskSubject small { color: var(--muted); }
+.taskId, .taskRuntime { font: 12px/1.6 var(--mono); color: var(--muted-strong); overflow-wrap: anywhere; }
+.taskSubject { display: grid; gap: 4px; min-width: 0; overflow-wrap: anywhere; }
+.taskSubject strong { color: var(--text-strong); font-weight: 600; font-size: 14px; }
+.taskSubject small { font-size: 12px; }
+.taskNode { overflow-wrap: anywhere; }
+.taskStatus { display: inline-flex; align-items: center; gap: 6px; font-weight: 500; color: var(--muted); }
+.taskStatus i { width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+.taskStatus[data-state=running] { color: var(--info); }
+.taskStatus[data-state=succeeded] { color: var(--success); }
+.taskStatus[data-state=late] { color: var(--warning); }
+.taskStatus[data-state=failed] { color: var(--danger); }
+.taskDetails { padding: 0 var(--panel-inset) 16px; font-size: 13px; overflow-wrap: anywhere; }
+.taskDetails dl { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(158px, 100%), 1fr)); gap: 12px; }
+.taskDetails dt { font-size: 12px; margin-bottom: 3px; color: var(--muted); }
+.taskDetails code { font-size: 12px; }
+.taskContext { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; color: var(--muted-strong); }
+.taskContext:not(:empty) { margin-top: 14px; }
+.taskContext p { max-width: 65ch; }
+.taskContext button { min-height: 30px; margin-left: auto; }
+.taskPager {
+  display: flex;
+  align-items: center;
+  justify-content: end;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 15px var(--panel-inset);
+  color: var(--muted);
+  font-size: 13px;
+  border-top: 1px solid var(--border);
+}
+.taskPager span { margin-right: auto; }
+.taskPager button { padding-inline: 10px; }
+@container (max-width: 845px) {
+  .activityHead, .activityRow summary { grid-template-columns: 65px minmax(0, 1.4fr) minmax(0, 1fr) 74px 138px 15px; gap: 10px; }
+  .activityHead span:nth-child(6), .taskRuntime { display: none; }
+  .taskTime { font-size: 12px; }
+}
+@container (max-width: 655px) {
+  .taskFilters { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .taskFilters .textButton { min-height: 32px; grid-column: 1 / -1; }
+  .activityHead { display: none; }
+  .activityRow { border-top: 1px solid var(--border); }
+  .activityRow summary {
+    grid-template-columns: minmax(0, 1fr) auto 15px;
+    grid-template-areas: "subject status more" "node id more" "time runtime more";
+    gap: 5px 12px;
+  }
+  .taskId { grid-area: id; justify-self: end; }
+  .taskSubject { grid-area: subject; }
+  .taskSubject small { font-size: 11px; }
+  .taskStatus { grid-area: status; justify-self: end; }
+  .taskNode { grid-area: node; }
+  .taskTime { grid-area: time; }
+  .taskRuntime { display: block; grid-area: runtime; justify-self: end; }
+  .activityRow summary > svg { grid-area: more; }
+  .taskCenter .noResults { flex-direction: column; }
+}
+@container (max-width: 380px) {
+  .taskPager { gap: 6px; font-size: 12px; }
+  .taskPager button { padding: 6px 9px; }
+  .taskPager button svg { display: none; }
+}

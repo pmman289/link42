@@ -2,7 +2,7 @@ import { nodeEndpointOptions } from "./nodeForms";
 import { topologySingleEdgeTone } from "./topologyState";
 import type { ConnectionEndpointItem, ConnectionItem, NodeItem, TopologyEdge, TopologyNode } from "./types";
 
-export type NetworkView = "overview" | "links" | "nodes";
+export type NetworkView = "overview" | "links" | "nodes" | "tasks";
 export type NodeFilter = "all" | "online" | "unavailable";
 export type Direction = "local" | "peer";
 export type LinkFilter = "all" | "attention" | "unmonitored";

@@ -10,8 +10,7 @@
   position: relative;
   height: clamp(335px, 42dvh, 550px);
   overflow: hidden;
-  background: radial-gradient(ellipse at center, color-mix(in srgb, var(--accent-soft) 48%, transparent), transparent 86%),
-    color-mix(in srgb, var(--surface-muted) 60%, var(--surface));
+  background: var(--surface-muted);
 }
 .topologyCanvas .react-flow { width: 100%; height: 100%; }
 .topologyCanvas .react-flow__attribution { display: none; }
@@ -37,7 +36,7 @@
   align-items: center;
   padding: 12px 13px;
   background: var(--surface);
-  border-radius: 12px;
+  border-radius: 8px;
   border: 1px solid var(--border-strong);
   box-shadow: 0 3px 8px var(--shadow), 0 6px 20px var(--shadow);
   transition: border-color .16s, box-shadow .16s;

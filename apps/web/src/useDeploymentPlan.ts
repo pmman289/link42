@@ -3,6 +3,7 @@ import { api } from "./api";
 import { formatTaskResultForUser, formatUserError } from "./errors";
 import { RequestGeneration, StaleRequestError } from "./requestGeneration";
 import type { ChangePlan, Toast } from "./types";
+import { pollWhileVisible } from "./visiblePolling";
 
 const runningStates = new Set(["confirmed", "dispatching", "running"]);
 
@@ -11,6 +12,7 @@ export function useDeploymentPlan(notify: (type: Toast["type"], message: string)
   const [plan, setPlan] = useState<ChangePlan | null>(null);
   const requests = useRef(new RequestGeneration());
   const activeId = useRef<number | null>(null);
+  useEffect(() => () => requests.current.invalidate(), []);
 
   function clearPlan() {
     requests.current.invalidate();
@@ -36,21 +38,24 @@ export function useDeploymentPlan(notify: (type: Toast["type"], message: string)
     const assertCurrent = requests.current.capture();
     let cancelled = false;
     let inFlight = false;
-    const timer = window.setInterval(async () => {
+    let failed = false;
+    const stop = pollWhileVisible(async () => {
       if (cancelled || inFlight || activeId.current !== id) return;
       inFlight = true;
       try {
         const updated = await api<ChangePlan>(`/api/change-plans/${id}`);
         if (cancelled || activeId.current !== id) return;
         assertCurrent();
+        failed = false;
         setPlan(updated);
         if (!runningStates.has(updated.status)) {
-          window.clearInterval(timer);
+          stop();
           if (updated.status === "succeeded") notify("success", "Agent 已完成部署任务。");
           else notify("error", formatTaskResultForUser(updated.task_result, "Agent 任务执行失败"));
         }
       } catch (error) {
-        if (!cancelled && activeId.current === id && !(error instanceof StaleRequestError)) {
+        if (!failed && !cancelled && activeId.current === id && !(error instanceof StaleRequestError)) {
+          failed = true;
           notify("error", formatUserError(error));
         }
       } finally {
@@ -59,9 +64,9 @@ export function useDeploymentPlan(notify: (type: Toast["type"], message: string)
     }, 2000);
     return () => {
       cancelled = true;
-      window.clearInterval(timer);
+      stop();
     };
-  }, [plan?.id, plan?.status]);
+  }, [plan?.id, plan?.status, notify]);
 
   return { plan, clearPlan, requestPlan, deploying: Boolean(plan && runningStates.has(plan.status)) };
 }

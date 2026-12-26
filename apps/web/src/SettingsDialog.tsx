@@ -21,7 +21,7 @@ type Props = {
   close: () => void;
 };
 
-function LogoPicker({ logo }: { logo: string }) {
+function LogoPicker({ logo, disabled }: { logo: string; disabled: boolean }) {
   const [image, setImage] = useState<{ url: string; name: string } | null>(null);
   useEffect(() => () => { if (image) URL.revokeObjectURL(image.url); }, [image]);
   return (
@@ -29,13 +29,13 @@ function LogoPicker({ logo }: { logo: string }) {
       <SiteLogo logo={image?.url || logo} />
       <label>
         <Upload size={15} /><span>{image?.name || "选择图片"}</span>
-        <input name="site_logo_file" aria-label="选择站点图标" type="file" accept="image/png,image/jpeg,image/webp"
+        <input name="site_logo_file" disabled={disabled} aria-label="选择站点图标" type="file" accept="image/png,image/jpeg,image/webp"
           onChange={(event) => {
             const file = event.currentTarget.files?.[0];
             setImage(file ? { url: URL.createObjectURL(file), name: file.name } : null);
           }} />
       </label>
-      {image && <button className="toolButton" type="button" aria-label="取消更换图标" onClick={(event) => {
+      {image && <button className="toolButton" disabled={disabled} type="button" aria-label="取消更换图标" onClick={(event) => {
         const file = event.currentTarget.form?.elements.namedItem("site_logo_file");
         if (file instanceof HTMLInputElement) file.value = "";
         setImage(null);
@@ -61,19 +61,19 @@ export default function SettingsDialog({ branding, username, controllerUrl, read
           {ready ? (
             <form className="gridForm" onSubmit={save}>
               <Field label="主控访问地址" hint="用于生成 Agent 安装命令，请填写节点能访问的完整地址。" wide>
-                <input name="controller_url" defaultValue={controllerUrl} placeholder="https://link42.example.com" required />
+                <input name="controller_url" defaultValue={controllerUrl} placeholder="https://link42.example.com" disabled={saving} maxLength={255} required />
               </Field>
               <Field label="站点标题" hint="用于浏览器标题、登录页和顶部栏。">
-                <input name="site_title" defaultValue={branding.title} required />
+                <input name="site_title" defaultValue={branding.title} disabled={saving} maxLength={80} required />
               </Field>
               <Field label="站点图标" hint="支持 PNG、JPEG、WebP，最大 3 MiB。">
-                <LogoPicker logo={branding.logo} />
+                <LogoPicker logo={branding.logo} disabled={saving} />
               </Field>
               <Field label="用户名" hint="修改后下次登录生效。">
-                <input name="username" autoComplete="username" defaultValue={username} required />
+                <input name="username" autoComplete="username" defaultValue={username} disabled={saving} maxLength={80} required />
               </Field>
               <Field label="新密码" hint="至少 6 个字符，修改后需要重新登录。">
-                <input name="new_password" type="password" autoComplete="new-password" minLength={6} placeholder="留空保持当前密码" />
+                <input name="new_password" type="password" autoComplete="new-password" disabled={saving} minLength={6} maxLength={255} placeholder="留空保持当前密码" />
               </Field>
               <button type="submit" disabled={saving}><Check size={16} />{saving ? "保存中…" : "保存设置"}</button>
             </form>

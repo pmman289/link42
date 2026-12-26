@@ -27,6 +27,7 @@ type Props = LinkActions & {
   onMonitorView: () => void;
   onAdd: () => void;
   onNodes: () => void;
+  onSelectNode?: (node: NodeItem) => void;
 };
 
 export function ProtocolTag({ protocol }: { protocol: string }) {
@@ -47,24 +48,20 @@ function NetworkStats({ nodes, edges, showAlerts }: {
   return (
     <section className="networkStats" aria-label="全网统计">
       <div>
-        <span className="statIcon violet"><Server size={21} /></span>
-        <dl><dt>在线节点</dt><dd>{online}<small className="statTotal">/ {nodes.length}</small></dd></dl>
+        <dl><dt><Server size={15} />在线节点</dt><dd>{online}<small className="statTotal">/ {nodes.length}</small></dd></dl>
       </div>
       <div>
-        <span className="statIcon blue"><Link2 size={22} /></span>
-        <dl><dt>受管链路</dt><dd>{edges.length}
+        <dl><dt><Link2 size={15} />受管链路</dt><dd>{edges.length}
           {alerts > 0 && (showAlerts
             ? <button type="button" className="statAlert" aria-label={`查看 ${alerts} 条需关注的链路`} onClick={showAlerts}>{attention}</button>
             : <small className="statAlert" title={`${alerts} 条链路需关注`}>{attention}</small>)}
         </dd></dl>
       </div>
       <div title="取各监测方向最近一次成功返回的延迟，未返回的方向不参与平均">
-        <span className="statIcon mint"><Activity size={22} /></span>
-        <dl><dt>平均延迟</dt><dd>{displayNumber(latency)}{latency !== null && <small>ms</small>}</dd></dl>
+        <dl><dt><Activity size={15} />平均延迟</dt><dd>{displayNumber(latency)}{latency !== null && <small>ms</small>}</dd></dl>
       </div>
       <div title="按各监测方向的样本数计算全网丢包比例">
-        <span className="statIcon amber"><ChartNoAxesColumn size={21} /></span>
-        <dl><dt>平均丢包率</dt><dd>{loss === null ? "—" : <>{formatLoss(loss).slice(0, -1)}<small>%</small></>}</dd></dl>
+        <dl><dt><ChartNoAxesColumn size={15} />平均丢包率</dt><dd>{loss === null ? "—" : <>{formatLoss(loss).slice(0, -1)}<small>%</small></>}</dd></dl>
       </div>
     </section>
   );
@@ -79,8 +76,11 @@ export function TopologyLegend() {
   );
 }
 
-function EmptyLinks({ nodes, onNodes, onAdd }: Pick<Props, "nodes" | "onNodes" | "onAdd">) {
-  const ready = nodes.filter(isNodeSelectable).length;
+function EmptyLinks({ nodes, onNodes, onAdd, onSelectNode }: Pick<Props, "nodes" | "onNodes" | "onAdd" | "onSelectNode">) {
+  const online = nodes.filter(isNodeSelectable);
+  const ready = online.length;
+  const [source, setSource] = useState("");
+  const selected = online.find((node) => String(node.id) === source) ?? online[0];
   return (
     <div className="emptyLinks">
       <Unplug size={23} />
@@ -89,9 +89,14 @@ function EmptyLinks({ nodes, onNodes, onAdd }: Pick<Props, "nodes" | "onNodes" |
         <p>{ready > 1 ? "选择一个在线节点，创建到另一节点的受管连接。" :
           nodes.length > 1 ? "至少两个节点在线后，即可创建受管连接。" : "添加第二个节点后，即可建立受管连接。"}</p>
       </div>
-      <button type="button" className="textButton" onClick={nodes.length < 2 ? onAdd : onNodes}>
+      {ready > 1 && onSelectNode ? <div className="quickNode">
+        <select aria-label="选择起始节点" value={selected.id} onChange={(event) => setSource(event.currentTarget.value)}>
+          {online.map((node) => <option key={node.id} value={node.id}>{node.name}</option>)}
+        </select>
+        <button type="button" className="secondary" onClick={() => onSelectNode(selected)}>进入节点<ArrowRight size={14} /></button>
+      </div> : <button type="button" className="textButton" onClick={nodes.length < 2 ? onAdd : onNodes}>
         {nodes.length < 2 ? "添加节点" : "查看节点"}<ArrowRight size={14} />
-      </button>
+      </button>}
     </div>
   );
 }
@@ -241,7 +246,7 @@ function MonitoringList({ edges, nodes, configure, monitor, filter, setFilter }:
 
 export function NetworkOverview({
   topology, nodes, canvas, showMonitoring, canResetLayout, onReset, onFullscreen,
-  onMonitorView, onNodes, onAdd, configure, monitor,
+  onMonitorView, onNodes, onAdd, onSelectNode, configure, monitor,
 }: Props) {
   const [filter, setFilter] = useState<LinkFilter>("all");
   useEffect(() => { if (!showMonitoring) setFilter("all"); }, [showMonitoring]);
@@ -254,12 +259,16 @@ export function NetworkOverview({
 
   if (!nodes.length) return (
     <section className="dashboardCard welcomePanel">
-      <div className="welcomeArt" aria-hidden="true">
-        <span><Server size={23} /></span><i /><span><Waypoints size={32} /></span><i /><span><Server size={23} /></span>
+      <div className="setupIntro">
+        <h2>接入第一个节点</h2>
+        <p>将 Linux 主机接入主控，集中管理链路。</p>
+        <button type="button" onClick={onAdd}><Plus size={16} />添加节点</button>
       </div>
-      <h2>接入第一个节点</h2>
-      <p>先添加节点，再复制面板提供的安装命令到节点上执行。节点上线后，即可创建或导入连接。</p>
-      <button type="button" onClick={onAdd}><Plus size={16} />添加节点</button>
+      <ol className="setupSteps">
+        <li><strong>登记主机</strong><p>填写节点名称与地域，获取专属的安装命令。</p></li>
+        <li><strong>安装 Agent</strong><p>在对应主机上执行安装命令，等待节点上线。</p></li>
+        <li><strong>连接与监测</strong><p>导入已有配置，或接入第二个节点，创建 WireGuard 或 GRE 链路。</p></li>
+      </ol>
     </section>
   );
 
@@ -292,7 +301,7 @@ export function NetworkOverview({
               {edges.length > 0 && <button className="textButton" type="button" onClick={onMonitorView}>查看监测<ArrowRight size={15} /></button>}
             </div>
             {edges.length > 0 ? <LinkList nodes={map} edges={preview} configure={configure} monitor={monitor} /> :
-              <EmptyLinks nodes={nodes} onNodes={onNodes} onAdd={onAdd} />}
+              <EmptyLinks nodes={nodes} onNodes={onNodes} onAdd={onAdd} onSelectNode={onSelectNode} />}
           </section>
         )}
     </>

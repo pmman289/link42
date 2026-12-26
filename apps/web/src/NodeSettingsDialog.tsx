@@ -7,7 +7,7 @@ import { EndpointListInput, EndpointSelect, endpointOptionsFrom } from "./Endpoi
 import { formatUserError, translateApiDetail, translateTaskText } from "./errors";
 import { Field } from "./Fields";
 import { nodeEditFormRule } from "./formRules";
-import { validateForm } from "./formValidation";
+import { prepareForm } from "./formValidation";
 import { statusNames } from "./networkOverview";
 import { nodeEndpointOptions, nodeFormPayload } from "./nodeForms";
 import { mimicPluginStatus, nodeServiceManager, nodeSystemLabel, workflowStatusLabel } from "./nodePlatform";
@@ -98,9 +98,9 @@ export default function NodeSettingsDialog({
 
   function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    const form = event.currentTarget;
+    const values = prepareForm(event.currentTarget, nodeEditFormRule, notify, { endpointIps: endpoints });
+    if (!values) return;
     run("save", async () => {
-      const values = validateForm(form, nodeEditFormRule, { endpointIps: endpoints });
       const updated = await api<NodeItem>(`/api/nodes/${node.id}`, {
         method: "PATCH",
         body: JSON.stringify(nodeFormPayload(values, endpoints, node)),

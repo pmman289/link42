@@ -32,6 +32,7 @@ export function Field({
       </span>
       <FieldLabelContext.Provider value={{ labelId, hintId }}>{children}</FieldLabelContext.Provider>
       {hint && <small id={hintId}>{hint}</small>}
+      <small id={`${fieldId}-error`} className="fieldError" hidden />
     </>
   );
   return canUseNativeLabel

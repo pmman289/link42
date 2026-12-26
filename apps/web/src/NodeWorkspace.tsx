@@ -22,11 +22,14 @@ type Props = {
   readError: string;
   retry: () => void;
   pluginCount: number;
+  pluginError?: string;
+  loadingPlugins?: boolean;
   canOpenPlugins: boolean;
   importMessage: string;
   candidates: ImportCandidate[];
   expanded: boolean;
   scanning: boolean;
+  importBusy?: boolean;
   pending: (candidate: ImportCandidate) => boolean;
   toggleCandidates: () => void;
   onImport: (candidate: ImportCandidate) => void;
@@ -150,16 +153,19 @@ export default function NodeWorkspace(props: Props) {
         <div className="nodeUtility">
           <span className="statIcon violet"><Import size={18} /></span>
           <div><h3>导入配置</h3><p>{importMessage || "扫描本机已有的 WireGuard 配置"}</p></div>
-          {!importMessage && <button type="button" className="secondary" onClick={props.onScan} disabled={!online || scanning}>
+          {!importMessage && <button type="button" className="secondary" onClick={props.onScan} disabled={!online || scanning || props.importBusy}>
             <Upload size={15} />{scanning ? "扫描中" : "扫描现有 wg-quick"}
           </button>}
         </div>
         <div className="nodeUtility">
           <span className="statIcon blue"><Plug size={18} /></span>
-          <div><h3>节点插件</h3><p>{props.pluginCount > 0 ? `${props.pluginCount} 个可用插件` : "暂无可用插件"}</p></div>
-          <button type="button" className="secondary" onClick={props.onPlugins} disabled={!online || !props.canOpenPlugins}>
-            打开插件<ChevronRight size={15} />
-          </button>
+          <div><h3>节点插件</h3><p>{props.pluginError || (props.loadingPlugins ? "正在读取插件…"
+            : props.pluginCount > 0 ? `${props.pluginCount} 个可用插件` : "暂无可用插件")}</p></div>
+          {props.pluginError
+            ? <button type="button" className="secondary" onClick={props.retry} disabled={!online || props.loadingPlugins}>重新读取插件</button>
+            : <button type="button" className="secondary" onClick={props.onPlugins} disabled={!online || !props.canOpenPlugins}>
+              打开插件<ChevronRight size={15} />
+            </button>}
         </div>
       </section>
       {!importMessage && candidates.length > 0 && (
@@ -174,7 +180,7 @@ export default function NodeWorkspace(props: Props) {
                 <strong>{candidate.interface_name}</strong><span>{candidate.path}</span>
                 {candidate.warnings.length > 0 && <small>{candidate.warnings.join("、")}</small>}
               </div>
-              <button type="button" disabled={candidate.imported || !online || props.pending(candidate)}
+              <button type="button" disabled={candidate.imported || !online || scanning || props.importBusy || props.pending(candidate)}
                 onClick={() => props.onImport(candidate)}>
                 {candidate.imported ? "已导入" : props.pending(candidate) ? "导入中" : "导入"}
               </button>

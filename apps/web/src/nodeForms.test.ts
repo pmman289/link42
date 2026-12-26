@@ -45,3 +45,24 @@ it("长域名保存在入口列表，兼容字段只镜像能容纳的短地址"
   expect(payload.management_ip).toBeNull();
   expect(nodeFormPayload(draft("new.local"), [], { ...existing, public_ip: existing.endpoint_ips[0] }).public_ip).toBe("new.local");
 });
+
+it("固定 IPv4 校验识别重复地址与非单主机前缀", () => {
+  const form = draft("edge.example.org");
+  for (const value of ["10.0.0.1,10.0.0.1/32", "2001:db8::1", "10.0.0.1/24", "10.0.0.256", ", "]) {
+    form.set("internal_ipv4s", value);
+    expect(validateFormData(form, nodeCreateFormRule, { endpointIps: [] })[0]?.field).toBe("internal_ipv4s");
+  }
+  form.set("internal_ipv4s", "10.0.0.1, 10.0.0.2/32");
+  expect(validateFormData(form, nodeEditFormRule, { endpointIps: [] })).toEqual([]);
+});
+
+it("代理允许路径，拒绝凭据、非法端口、查询参数与 URL 片段", () => {
+  const form = draft("edge.example.org");
+  const issues = () => validateFormData(form, nodeEditFormRule, { endpointIps: [] });
+  for (const value of ["file:///tmp/file", "https://user:secret@host", "http://host:0", "https://host?x=1", "https://host/#top"]) {
+    form.set("github_proxy_url", value);
+    expect(issues()[0]?.field).toBe("github_proxy_url");
+  }
+  form.set("github_proxy_url", "https://mirror.example.org/gh/");
+  expect(issues()).toEqual([]);
+});

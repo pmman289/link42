@@ -49,6 +49,7 @@ export function manualInterfacePayload(form: FormData, mode: "create" | "update"
   return {
     name: formText(form, "name"),
     tunnel_ips: splitList(formText(form, "tunnel_ips")),
+    ...(form.has("dns") ? { dns: splitList(formText(form, "dns")) } : {}),
     listen_port: optionalInt(form.get("listen_port"), "监听端口"),
     private_key: formText(form, "private_key") || null,
     public_key: formText(form, "public_key") || null,

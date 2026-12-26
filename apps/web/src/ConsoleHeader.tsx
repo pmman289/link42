@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import {
-  Activity, CheckCircle2, ChevronDown, CircleAlert, Info, LayoutDashboard,
+  Activity, CheckCircle2, ChevronDown, CircleAlert, Info, ListChecks, Network,
   LogOut, Moon, RefreshCw, Server, Settings, Sun, X,
 } from "lucide-react";
 import type { NetworkView } from "./networkOverview";
@@ -66,9 +66,10 @@ type HeaderProps = ThemeControl & {
 };
 
 const views = [
-  { key: "overview", title: "网络概览", icon: LayoutDashboard },
+  { key: "overview", title: "网络概览", icon: Network },
   { key: "nodes", title: "节点列表", icon: Server },
   { key: "links", title: "链路监测", icon: Activity },
+  { key: "tasks", title: "任务中心", icon: ListChecks },
 ] as const;
 
 export function ConsoleHeader({
@@ -95,7 +96,6 @@ export function ConsoleHeader({
   const syncTime = lastSync?.toLocaleTimeString("zh-CN", { hour12: false });
   return (
     <header className="consoleHeader">
-      <h1 className="srOnly">{nodeName ? `节点详情 · ${nodeName}` : views.find((item) => item.key === view)?.title}</h1>
       <div className="headerBrand">
         <button type="button" className="brandButton" onClick={() => onNavigate("overview")} aria-label={branding.title + " 网络概览"}>
           <Brand branding={branding} />
@@ -109,7 +109,9 @@ export function ConsoleHeader({
           </button>
         ))}
       </nav>
-      <div className="headerTools">
+      <div className="topBar">
+        <h1>{nodeName ? <><span>节点</span><i>/</i>{nodeName}</> : views.find((item) => item.key === view)?.title}</h1>
+        <div className="headerTools">
         <span className={`syncTime${syncFailed ? " failed" : ""}`} title={syncTime ? "上次刷新成功于 " + syncTime : ""}>
           <i className="liveDot" />
           {syncFailed ? "同步失败" : syncTime ? `已同步 ${syncTime}` : "正在同步"}
@@ -144,6 +146,7 @@ export function ConsoleHeader({
               </button>
             </div>
           )}
+        </div>
         </div>
       </div>
     </header>

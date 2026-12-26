@@ -4,7 +4,7 @@ import { api } from "./api";
 import { formatUserError } from "./errors";
 import { Field } from "./Fields";
 import { portInventoryEntryFormRule } from "./formRules";
-import { validateForm } from "./formValidation";
+import { prepareForm } from "./formValidation";
 import type { LatestWrites } from "./latestWrites";
 import { acknowledgePurpose, filterPorts, insertPort, isPortResult, parsePortRange, portKey, portSourceLabel } from "./portInventoryState";
 import { StaleRequestError } from "./requestGeneration";
@@ -110,8 +110,9 @@ export default function PortInventoryPanel({ nodeId, available, writes, execute,
   function addManualEntry(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const element = event.currentTarget;
+    const form = prepareForm(element, portInventoryEntryFormRule, notify);
+    if (!form) return;
     run("create", async () => {
-      const form = validateForm(element, portInventoryEntryFormRule);
       const protocol = form.get("protocol") === "UDP" ? "UDP" : "TCP";
       await addEntry({ protocol, port: Number(form.get("port")), purpose: String(form.get("purpose") || "").trim() });
       element.reset();

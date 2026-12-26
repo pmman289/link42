@@ -5,11 +5,47 @@ import { StaleRequestError } from "./requestGeneration";
 import { formatDateTime, parseApiDate } from "./dateTime";
 
 afterEach(() => {
+  vi.useRealTimers();
   vi.unstubAllGlobals();
   authRequests.invalidate();
 });
 
 describe("API 请求", () => {
+  it("调用者主动终止与会话切换一样丢弃解析中的正文", async () => {
+    const controller = new AbortController();
+    const fetch = vi.fn().mockResolvedValue({
+      ok: true, status: 200, json: async () => { controller.abort(); return { value: 1 }; },
+    });
+    vi.stubGlobal("fetch", fetch);
+    await expect(api("/api/items", { signal: controller.signal })).rejects.toBeInstanceOf(StaleRequestError);
+    await expect(api("/api/items", { signal: controller.signal })).rejects.toBeInstanceOf(StaleRequestError);
+    expect(fetch).toHaveBeenCalledOnce();
+  });
+
+  it.each(["GET", "PATCH"])("%s 正文读取超时会取消并提示，不重复提交", async (method) => {
+    vi.useFakeTimers();
+    const fetch = vi.fn().mockImplementation(async (_path, options) => ({
+      ok: true, status: 200,
+      json: () => new Promise((_resolve, reject) => {
+        options.signal.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+      }),
+    }));
+    vi.stubGlobal("fetch", fetch);
+    const response = api("/api/items", { method, timeoutMs: 100 });
+    const check = expect(response).rejects.toThrow(method === "GET" ? /超时.*重试/ : /核对操作结果/);
+    await vi.advanceTimersByTimeAsync(101);
+    await check;
+    expect(fetch).toHaveBeenCalledOnce();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("JSON 异常不会把网关响应作为控制台提示，也不会残留定时器", async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response("<html>proxy error</html>")));
+    await expect(api("/api/items")).rejects.toThrow("主控返回的数据格式异常");
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   it("沿用自定义请求头，携带凭据并支持无响应体的删除", async () => {
     const fetch = vi.fn().mockResolvedValue(new Response(null, { status: 204 }));
     vi.stubGlobal("fetch", fetch);

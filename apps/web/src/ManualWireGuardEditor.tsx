@@ -10,6 +10,7 @@ const clean = { local: false, peer: false };
 /** 保留编辑状态，不在 React 状态中复制密钥。提交期间发生的输入只与刚提交的版本比较。 */
 export function useManualEdits() {
   const [dirty, setDirty] = useState(clean);
+  const [peerVersion, resetFields] = useState(0);
   function track(side: Side, form: HTMLFormElement, submitted?: FormData) {
     if (!form.isConnected) return;
     const changed = Array.from(form.elements).some((field) => {
@@ -27,10 +28,14 @@ export function useManualEdits() {
     });
     setDirty((current) => current[side] === changed ? current : { ...current, [side]: changed });
   }
-  return { dirty, track, reset: () => setDirty(clean) };
+  function discardPeer() {
+    resetFields((current) => current + 1);
+    setDirty((current) => ({ ...current, peer: false }));
+  }
+  return { dirty, track, peerVersion, discardPeer };
 }
 
-type Props = Pick<ReturnType<typeof useManualEdits>, "dirty" | "track"> & {
+type Props = Pick<ReturnType<typeof useManualEdits>, "dirty" | "track" | "peerVersion"> & {
   config: ConfigItem;
   peer: PeerItem | null;
   online: boolean;
@@ -39,103 +44,111 @@ type Props = Pick<ReturnType<typeof useManualEdits>, "dirty" | "track"> & {
   savingPeer: boolean;
   onSaveLocal: FormEventHandler<HTMLFormElement>;
   onSavePeer: FormEventHandler<HTMLFormElement>;
+  onRemovePeer: () => void;
 };
 
-export default function ManualWireGuardEditor({
-  config, peer, online, busy, savingLocal, savingPeer, onSaveLocal, onSavePeer, dirty, track,
-}: Props) {
-  return (
-    <>
-      <section data-jump="本端接口" className="modalSection">
-        <p className="formNotice">本端与对端分别保存。保存后，请在“部署与连接”中预览差异并确认下发。</p>
-        <h3>本端接口{dirty.local && <small className="editMark">未保存</small>}</h3>
-        <form
-          onChange={(event) => track("local", event.currentTarget)}
-          onSubmit={onSaveLocal}
-          className="gridForm describedForm"
-        >
-          <Field label="接口名称" hint="当前节点上的 WireGuard 接口名，例如 wg0；修改名称后会在下次部署时清理旧接口。">
-            <input name="name" placeholder="wg0" defaultValue={config.name} required disabled={!online} />
-          </Field>
-          <Field label="本端隧道地址" hint="分配给当前 WireGuard 接口的虚拟 IP，例如 10.42.0.1/32 或 fd42::1/64；多个地址用逗号分隔。">
-            <input name="tunnel_ips" placeholder="10.42.0.1/24" defaultValue={config.tunnel_ips.join(", ")} disabled={!online} />
-          </Field>
-          <Field label="监听端口" hint="当前节点接收 WireGuard 报文的本机 UDP 端口；仅主动连接对端时可以留空。">
-            <input name="listen_port" placeholder="51820" defaultValue={config.listen_port || ""} disabled={!online} />
-          </Field>
-          <Field label="MTU" hint="WireGuard 接口的最大报文大小；通常使用 1420，出现分片或使用中间层时再降低。">
-            <input name="mtu" placeholder="1420" defaultValue={config.mtu || 1420} disabled={!online} />
-          </Field>
-          <RouteModeField defaultValue={config.table_name || ""} disabled={!online} />
-          <Field label="本端公钥" hint="当前接口的 WireGuard 公钥，44 位 base64；通常由私钥计算，不要填写对端公钥。">
-            <input name="public_key" placeholder="粘贴本端公钥" defaultValue={config.public_key || ""} disabled={!online} />
-          </Field>
-          <Field label="本端私钥" hint={config.has_private_key ? "当前私钥已保存；留空保持不变，填写新值会替换原私钥。" : "当前尚未保存私钥；接口启动前需要提供有效私钥。"} wide>
-            <input type="password" autoComplete="new-password" name="private_key" placeholder={config.has_private_key ? "留空保持现有私钥" : "粘贴本端私钥"} disabled={!online} />
-          </Field>
-          <label className="checkField wideField">
-            <input name="clear_private_key" type="checkbox" disabled={!online || !config.has_private_key} />
-            <span>清除已保存的本端私钥</span>
-          </label>
-          <Field label="接口高级配置" hint="可选；追加到本端 [Interface] 区块，例如 PostUp、PostDown。内容错误可能导致接口启动失败。" wide>
-            <textarea name="interface_custom_config" placeholder="PostUp = ..." defaultValue={config.interface_custom_config || ""} disabled={!online} />
-          </Field>
-          <button type="submit" disabled={!online || busy}>
-            <Check size={16} /> {savingLocal ? "保存中" : "保存配置修改"}
-          </button>
-        </form>
-      </section>
+type FieldsProps = { online: boolean; config?: ConfigItem; peer?: PeerItem | null };
 
-      <section data-jump="对端配置" className="modalSection">
-        <h3>对端配置{dirty.peer && <small className="editMark">未保存</small>}</h3>
-        <form
-          onChange={(event) => track("peer", event.currentTarget)}
-          onSubmit={onSavePeer}
-          className="gridForm describedForm"
-        >
-          <Field label="对端名称" hint="只用于在面板中识别这个对端，不会写入 WireGuard 配置。">
-            <input name="name" placeholder="对端名称" defaultValue={peer?.name || ""} disabled={!online} />
-          </Field>
-          <Field label="对端公钥" hint="对端 WireGuard 接口的公钥，44 位 base64；每个配置只能有一个对端。">
-            <input name="public_key" placeholder="粘贴对端公钥" defaultValue={peer?.public_key || ""} required disabled={!online} />
-          </Field>
-          <Field label="预共享密钥" hint={peer?.has_preshared_key ? "当前密钥已保存；留空保持不变，填写新值会替换原密钥。" : "可选；双方 Peer 必须填写相同的 44 位预共享密钥。"}>
-            <input type="password" autoComplete="new-password" name="preshared_key" placeholder={peer?.has_preshared_key ? "留空保持现有密钥" : "粘贴预共享密钥"} disabled={!online} />
-          </Field>
-          <label className="checkField wideField">
-            <input name="clear_preshared_key" type="checkbox" disabled={!online || !peer?.has_preshared_key} />
-            <span>清除已保存的预共享密钥</span>
-          </label>
-          <Field label="经对端路由" hint="指定哪些目标地址通过这个对端发送（WireGuard AllowedIPs）；多个 CIDR 用逗号分隔。">
-            <input name="allowed_ips" placeholder="10.42.0.2/32" defaultValue={peer?.allowed_ips.join(", ") || ""} disabled={!online} />
-          </Field>
-          <Field label="对端入口地址" hint="当前节点主动连接对端时使用的 IP 或域名；由对端主动连接本机时可以留空。">
-            <input name="endpoint_host" placeholder="203.0.113.20" defaultValue={peer?.endpoint_host || ""} disabled={!online} />
-          </Field>
-          <Field label="对端入口端口" hint="对端 WireGuard 实际监听的 UDP 端口；填写入口地址时必须同时填写。">
-            <input name="endpoint_port" placeholder="51820" defaultValue={peer?.endpoint_port || ""} disabled={!online} />
-          </Field>
-          <Field label="保活间隔" hint="当前节点定期向对端发送保活包的秒数；穿越 NAT 时常用 25，直连环境可留空。">
-            <input name="persistent_keepalive" placeholder="25" defaultValue={peer?.persistent_keepalive ?? ""} disabled={!online} />
-          </Field>
-          <Field label="对端高级配置" hint="可选；追加到本端配置的 [Peer] 区块。内容错误可能导致接口启动失败。" wide>
-            <textarea name="peer_custom_config" placeholder="自定义对端配置行" defaultValue={peer?.peer_custom_config || ""} disabled={!online} />
-          </Field>
-          <button type="submit" disabled={!online || busy}>
-            <Check size={16} /> {savingPeer ? "保存中" : "保存唯一对端"}
-          </button>
-        </form>
-        <div className="peerList">
-          {peer ? (
-            <div className="peer">
-              <strong>{peer.name || peer.public_key.slice(0, 12)}</strong>
-              <span>{peer.allowed_ips.join(", ") || "未配置允许路由"}</span>
-            </div>
-          ) : (
-            <div className="empty">尚未设置对端。每个 WireGuard 配置需要且只能有一个对端。</div>
-          )}
-        </div>
-      </section>
-    </>
-  );
+/** 创建和更新使用相同字段。已保存的密钥只报告存在性，不填回输入框。 */
+export function InterfaceFields({ config, online }: FieldsProps) {
+  return <>
+    <Field label="接口名称" hint="最多 15 个字符。改名后将在下次部署时清理旧接口。">
+      <input name="name" placeholder="wg0" defaultValue={config?.name} required disabled={!online} />
+    </Field>
+    <Field label="本端隧道地址" hint="填写 IPv4 或 IPv6 虚拟地址和前缀，多个地址用逗号分隔。">
+      <input name="tunnel_ips" placeholder="10.42.0.1/32, fd42::1/64" defaultValue={config?.tunnel_ips.join(", ")} disabled={!online} />
+    </Field>
+    <Field label="监听端口" hint="接收 WireGuard 报文的 UDP 端口，仅主动连接时可以留空。">
+      <input name="listen_port" placeholder="51820" defaultValue={config?.listen_port ?? ""} inputMode="numeric" disabled={!online} />
+    </Field>
+    <Field label="MTU" hint="默认 1420，使用 IPv6 隧道地址时至少为 1280。">
+      <input name="mtu" placeholder="1420" defaultValue={config?.mtu ?? 1420} inputMode="numeric" disabled={!online} />
+    </Field>
+    <RouteModeField defaultValue={config ? config.table_name : "off"} disabled={!online} />
+    <Field label="DNS" hint="可选，多个 DNS 服务器或搜索域用逗号分隔。请先确认节点支持此项。">
+      <input name="dns" defaultValue={config?.dns?.join(", ") ?? ""} placeholder="10.42.0.53" disabled={!online} />
+    </Field>
+    <Field label="本端公钥" hint="当前接口的 44 位 Base64 公钥。请勿填写对端公钥。">
+      <input name="public_key" placeholder="粘贴本端公钥" defaultValue={config?.public_key ?? ""} disabled={!online} />
+    </Field>
+    <Field label="本端私钥" hint={config?.has_private_key ? "留空保持不变，填写新值会替换原私钥。" : "接口启动前需要提供有效私钥。"}>
+      <input type="password" autoComplete="new-password" name="private_key"
+        placeholder={config?.has_private_key ? "留空保持现有私钥" : "粘贴本端私钥"} disabled={!online} />
+    </Field>
+    {config?.has_private_key && <label className="checkField wideField">
+      <input name="clear_private_key" type="checkbox" disabled={!online} />
+      <span>清除已保存的本端私钥</span>
+    </label>}
+    <Field label="接口高级配置" hint="追加到本端 [Interface] 区块，例如 PostUp 或 PostDown。错误命令可能导致接口启动失败。" wide>
+      <textarea name="interface_custom_config" placeholder="PostUp = ..." defaultValue={config?.interface_custom_config ?? ""} disabled={!online} />
+    </Field>
+  </>;
+}
+
+/** 创建时对端可选，单独编辑时公钥必填。 */
+export function PeerFields({ peer, online, create = false }: FieldsProps & { create?: boolean }) {
+  const prefix = create ? "peer_" : "";
+  return <>
+    <Field label="对端名称" hint="仅用于面板显示。">
+      <input name={prefix + "name"} maxLength={80} placeholder="对端名称" defaultValue={peer?.name ?? ""} disabled={!online} />
+    </Field>
+    <Field label="对端公钥" hint="对端接口的 44 位 Base64 公钥。填写其他对端信息时必须提供。">
+      <input name={prefix + "public_key"} placeholder="粘贴对端公钥"
+        defaultValue={peer?.public_key ?? ""} required={!create} disabled={!online} />
+    </Field>
+    <Field label="经对端路由" hint="经对端发送的目标网段（AllowedIPs），多个 CIDR 用逗号分隔。">
+      <input name={prefix + "allowed_ips"} placeholder="10.42.0.2/32" defaultValue={peer?.allowed_ips.join(", ")} disabled={!online} />
+    </Field>
+    <Field label="保活间隔" hint="穿越 NAT 时常用 25 秒。填 0 关闭保活。">
+      <input name={prefix + "persistent_keepalive"} placeholder="25" inputMode="numeric"
+        defaultValue={peer?.persistent_keepalive ?? ""} disabled={!online} />
+    </Field>
+    <Field label="对端入口地址" hint="主动连接对端的 IP 或域名，由对端发起连接时可以留空。">
+      <input name={prefix + "endpoint_host"} placeholder="203.0.113.20" defaultValue={peer?.endpoint_host ?? ""} disabled={!online} />
+    </Field>
+    <Field label="对端入口端口" hint="填写入口地址时须同时提供目标 UDP 端口。">
+      <input name={prefix + "endpoint_port"} placeholder="51820" inputMode="numeric"
+        defaultValue={peer?.endpoint_port ?? ""} disabled={!online} />
+    </Field>
+    <Field label="预共享密钥" wide hint={peer?.has_preshared_key ? "留空保持不变，填写新值会替换原密钥。" : "可选，双方使用相同的 44 位 Base64 预共享密钥。"}>
+      <input type="password" autoComplete="new-password" name={prefix + "preshared_key"}
+        placeholder={peer?.has_preshared_key ? "留空保持现有密钥" : "粘贴预共享密钥"} disabled={!online} />
+    </Field>
+    {peer?.has_preshared_key && <label className="checkField wideField">
+      <input name="clear_preshared_key" type="checkbox" disabled={!online} />
+      <span>清除已保存的预共享密钥</span>
+    </label>}
+    <Field label="对端高级配置" hint="追加到本端配置的 [Peer] 区块。错误参数可能导致接口启动失败。" wide>
+      <textarea name="peer_custom_config" placeholder="自定义对端配置行" defaultValue={peer?.peer_custom_config ?? ""} disabled={!online} />
+    </Field>
+  </>;
+}
+
+export default function ManualWireGuardEditor({
+  config, peer, online, busy, savingLocal, savingPeer, onSaveLocal, onSavePeer, onRemovePeer, dirty, track, peerVersion,
+}: Props) {
+  return <>
+    <section data-jump="本端接口" className="modalSection">
+      <p className="formNotice">本端与对端分别保存。保存后，请在“部署与连接”中预览差异并确认下发。</p>
+      <h3>本端接口{dirty.local && <small className="editMark">未保存</small>}</h3>
+      <form onChange={(event) => track("local", event.currentTarget)} onSubmit={onSaveLocal} className="gridForm describedForm">
+        <InterfaceFields config={config} online={online} />
+        <button type="submit" disabled={!online || busy}><Check size={16} />{savingLocal ? "保存中" : "保存配置修改"}</button>
+      </form>
+    </section>
+    <section data-jump="对端配置" className="modalSection">
+      <h3>对端配置{dirty.peer && <small className="editMark">未保存</small>}</h3>
+      <form key={peerVersion} onChange={(event) => track("peer", event.currentTarget)} onSubmit={onSavePeer} className="gridForm describedForm">
+        <PeerFields peer={peer} online={online} />
+        <button type="submit" disabled={!online || busy}><Check size={16} />{savingPeer ? "保存中" : "保存唯一对端"}</button>
+      </form>
+      <div className="peerList">
+        {peer ? <div className="peer">
+          <strong>{peer.name || peer.public_key.slice(0, 12)}</strong>
+          <span>{peer.allowed_ips.join(", ") || "未配置允许路由"}</span>
+          <button type="button" className="danger" disabled={!online || busy} onClick={onRemovePeer}>移除对端</button>
+        </div> : <div className="empty">尚未设置对端。部署前须为此配置设置唯一对端。</div>}
+      </div>
+    </section>
+  </>;
 }

@@ -60,8 +60,8 @@ def panel(browser, monkeypatch, request, engine):
         monkeypatch.setattr(main.settings, "web_dist_dir", str(dist))
         main.mount_web_panel()
     keys = iter([("private-one", "public-one"), ("private-two", "public-two")])
-    monkeypatch.setattr(main, "generate_wireguard_keypair", lambda: next(keys))
-    monkeypatch.setattr(main, "generate_preshared_key", lambda: "test-shared")
+    monkeypatch.setattr("link42_api.routes.managed_links.generate_wireguard_keypair", lambda: next(keys))
+    monkeypatch.setattr("link42_api.routes.managed_links.generate_preshared_key", lambda: "test-shared")
     paired = getattr(request, "param", "paired") == "paired"
     if paired:
         register(browser, "杭州", "192.0.2.1", capabilities=["node_plugin.port_inventory"])
@@ -115,9 +115,14 @@ def test_first_node_and_one_time_token(panel):
     command = dialog.locator(".agentCredentials .tokenBox").last
     expect(command).to_contain_text("https://controller.example.org")
     expect(command).to_contain_text("sudo env")
+    original = token.inner_text()
+    assert original and original not in command.inner_text()
+    expect(command).to_contain_text("LINK42_AGENT_TOKEN_PROMPT=1")
+    expect(command).not_to_contain_text("LINK42_AGENT_TOKEN=")
     dialog.get_by_label("节点系统").select_option("openwrt")
     expect(command).not_to_contain_text("sudo env")
-    original = token.inner_text()
+    expect(command).to_contain_text("LINK42_AGENT_TOKEN_PROMPT=1")
+    assert original not in command.inner_text()
     dialog.get_by_role("button", name="完成").click()
     assert original and original not in page.content()
     page.get_by_role("button", name="节点列表", exact=True).click()
@@ -128,6 +133,8 @@ def test_first_node_and_one_time_token(panel):
     dialog.get_by_role("button", name="确认轮换").click()
     replacement = token.inner_text()
     assert replacement and replacement != original
+    expect(command).to_contain_text("LINK42_AGENT_TOKEN_PROMPT=1")
+    assert replacement not in command.inner_text()
     page.keyboard.press("Escape")
     expect(dialog).to_have_count(0)
     assert replacement not in page.content()

@@ -1,11 +1,11 @@
 import { useState, type FormEvent } from "react";
 import { Check, Copy, Plus, Server, X } from "lucide-react";
-import { buildAgentInstallCommand } from "./agentInstall";
+import { buildAgentPromptCommand } from "./agentInstall";
 import { api } from "./api";
 import { EndpointListInput } from "./EndpointFields";
 import { Field } from "./Fields";
 import { nodeCreateFormRule } from "./formRules";
-import { validateForm } from "./formValidation";
+import { prepareForm } from "./formValidation";
 import { formText } from "./formValues";
 import { nodeFormPayload } from "./nodeForms";
 import type { NodeCreateResult, NodeItem, Toast } from "./types";
@@ -22,7 +22,7 @@ type CredentialsProps = {
 /** 创建和轮换都只展示一次，不把令牌写进全局通知、浏览器缓存或 URL。 */
 export function AgentCredentials({ nodeId, token, controllerUrl, defaultOpenWrt = false, notify }: CredentialsProps) {
   const [openWrt, setOpenWrt] = useState(defaultOpenWrt);
-  const command = buildAgentInstallCommand(controllerUrl, nodeId, token, openWrt);
+  const command = buildAgentPromptCommand(controllerUrl, nodeId, openWrt);
 
   async function copy(value: string, label: string) {
     try {
@@ -35,7 +35,7 @@ export function AgentCredentials({ nodeId, token, controllerUrl, defaultOpenWrt 
 
   return (
     <div className="agentCredentials">
-      <p>关闭后无法再次查看令牌。请先复制安装命令或单独保存令牌。</p>
+      <p>请先执行安装命令，等终端提示输入 Agent 令牌时再粘贴下方令牌。输入时不会回显，关闭窗口后无法再次查看令牌。</p>
       <div className="actionRow">
         <strong>Agent 令牌</strong>
         <button type="button" className="secondary" onClick={() => void copy(token, "令牌")}><Copy size={15} /> 复制令牌</button>
@@ -50,8 +50,15 @@ export function AgentCredentials({ nodeId, token, controllerUrl, defaultOpenWrt 
       </div>
       {command ? (
         <>
+          {controllerUrl.trim().startsWith("http://") &&
+            <p className="formNotice dangerText">此主控使用 HTTP。建议先配置 HTTPS，再通过网络下载脚本和提交凭据。</p>}
           <pre className="tokenBox" dir="ltr">{command}</pre>
           <button type="button" onClick={() => void copy(command, "安装命令")}><Copy size={15} /> 复制安装命令</button>
+          <details className="advancedDetails">
+            <summary>非交互安装</summary>
+            <p>将命令中的 <code>LINK42_AGENT_TOKEN_PROMPT=1</code> 替换为 <code>LINK42_AGENT_TOKEN_FILE=/private/path</code>，
+              路径改为节点上的令牌文件。权限设为 0600，文件由 root 或运行安装脚本的用户持有。</p>
+          </details>
         </>
       ) : <p className="muted">请保存令牌，并在系统设置中填写节点可访问的完整主控地址。</p>}
     </div>
@@ -74,9 +81,9 @@ export function NodeCreateDialog({ controllerUrl, pending, notify, submit, onCre
 
   function createNode(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    const element = event.currentTarget;
+    const form = prepareForm(event.currentTarget, nodeCreateFormRule, notify, { endpointIps: endpoints });
+    if (!form) return;
     void submit(async () => {
-      const form = validateForm(element, nodeCreateFormRule, { endpointIps: endpoints });
       const response = await api<NodeCreateResult>("/api/nodes", {
         method: "POST", body: JSON.stringify(nodeFormPayload(form, endpoints)),
       });
@@ -109,13 +116,14 @@ export function NodeCreateDialog({ controllerUrl, pending, notify, submit, onCre
         ) : (
           <form onSubmit={createNode} className="gridForm">
             <Field label="节点名称" hint="用于节点列表、拓扑图和连接表单中识别这台机器，例如 guangzhou-01。">
-              <input name="name" placeholder="node-a" required />
+              <input name="name" placeholder="node-a" disabled={pending} maxLength={80} required />
             </Field>
-            <Field label="主控地址" hint="写入该节点的 Agent 安装命令；必须是这台节点能够访问到的完整 HTTP/HTTPS 地址。">
-              <input name="controller_url" placeholder="http://192.168.123.20:8000" defaultValue={controllerUrl} required />
+            <Field label="主控地址" hint="用于生成 Agent 安装命令。请填写节点可访问的完整 HTTP 或 HTTPS 地址。">
+              <input name="controller_url" placeholder="http://192.168.123.20:8000" defaultValue={controllerUrl} disabled={pending} required />
             </Field>
             <Field label="入口地址" hint="记录其它节点可用于连接本机的地址，可添加多个公网 IP、内网 IP 或域名。可直接保存，也可按回车继续添加。" wide requiredMark>
               <EndpointListInput
+                disabled={pending}
                 value={endpoints}
                 onChange={setEndpoints}
                 draft={draft}
@@ -124,14 +132,14 @@ export function NodeCreateDialog({ controllerUrl, pending, notify, submit, onCre
                 onDuplicate={(endpoint) => notify("info", `已有该入口地址：${endpoint}`)}
               />
             </Field>
-            <Field label="固定内网 IPv4（/32，可多条）" hint="仅登记地址；请自行配置节点系统。" wide>
-              <input name="internal_ipv4s" placeholder="10.0.0.1/32" />
+            <Field label="固定内网 IPv4（/32，可多条）" hint="只在主控登记地址，节点系统仍需单独配置。" wide>
+              <input name="internal_ipv4s" placeholder="10.0.0.1/32" disabled={pending} />
             </Field>
-            <Field label="节点地域" hint="用于节点筛选和地域分组，例如 广州、东京、家庭网络；不影响连接配置。">
-              <input name="region" placeholder="广州" />
+            <Field label="节点地域" hint="用于节点筛选和地域分组，例如广州、东京或家庭网络。">
+              <input name="region" placeholder="广州" disabled={pending} maxLength={80} />
             </Field>
-            <Field label="拓扑展示地址" hint="只用于拓扑节点卡片上的地址文字，不参与连接；留空显示第一个入口地址。">
-              <input name="topology_endpoint" placeholder="10.10.0.1" />
+            <Field label="拓扑展示地址" hint="只用于拓扑卡片。留空时显示第一个入口地址。">
+              <input name="topology_endpoint" placeholder="10.10.0.1" disabled={pending} maxLength={255} />
             </Field>
             <button type="submit" disabled={pending}><Plus size={16} /> {pending ? "创建中" : "创建节点"}</button>
           </form>

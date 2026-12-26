@@ -24,7 +24,7 @@ export function useModalFocus() {
     document.body.classList.remove("modal-scroll-lock");
   }
 
-  useLayoutEffect(() => {
+  function syncPanel() {
     const panels = document.querySelectorAll<HTMLElement>(".modalPanel[role='dialog']");
     const panel = panels[panels.length - 1] ?? null;
     const previous = active.current;
@@ -56,9 +56,23 @@ export function useModalFocus() {
         ? restore : focusableItems(panel)[0] ?? panel;
       target.focus({ preventScroll: true });
     }
-  });
+  }
 
   useLayoutEffect(() => {
+    // 子面板独立挂载和卸载，不依赖父组件重新渲染。忽略画布和表格的常规更新。
+    const observer = new MutationObserver((records) => {
+      if (active.current && !active.current.isConnected) return syncPanel();
+      for (const record of records) {
+        if (record.target instanceof HTMLElement && record.target.matches(".app")) return syncPanel();
+        for (const element of Array.from(record.addedNodes)) {
+          if (element instanceof Element && (element.matches(".modalPanel") || element.querySelector(".modalPanel"))) {
+            return syncPanel();
+          }
+        }
+      }
+    });
+    observer.observe(document.getElementById("root") ?? document.body, { childList: true, subtree: true });
+    syncPanel();
     function handleKeyDown(event: KeyboardEvent) {
       const panel = active.current;
       if (!panel || event.defaultPrevented || event.isComposing) return;
@@ -83,6 +97,7 @@ export function useModalFocus() {
     }
     document.addEventListener("keydown", handleKeyDown);
     return () => {
+      observer.disconnect();
       document.removeEventListener("keydown", handleKeyDown);
       active.current = null;
       releaseBackground();

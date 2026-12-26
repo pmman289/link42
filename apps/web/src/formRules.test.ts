@@ -16,6 +16,19 @@ function formData(values: Record<string, string>): FormData {
 }
 
 describe("统一表单规则", () => {
+  it("不能把全空白新密码误当作留空", () => {
+    const data = formData({ controller_url: "https://example.org", username: "operator", site_title: "Link42", new_password: "      " });
+    expect(validateFormData(data, settingsFormRule, undefined)).toEqual([expect.objectContaining({ field: "new_password" })]);
+    data.set("new_password", "");
+    expect(validateFormData(data, settingsFormRule, undefined)).toEqual([]);
+  });
+
+  it("按数值检测有前导零的 UDP 端口冲突", () => {
+    const data = managedWireGuardData({ local_listen_port: "023001", udp2raw_raw_mode: "udp", udp2raw_server_listen_port: "051821" });
+    const issues = validateFormData(data, managedWireGuardFormRule, { middlewareType: "udp2raw", requirePeerNode: true });
+    expect(issues.map((issue) => issue.field)).toEqual(expect.arrayContaining(["local_listen_port", "peer_listen_port"]));
+  });
+
   it("会聚合登录表单的必填错误", () => {
     const issues = validateFormData(formData({}), loginFormRule, undefined);
 

@@ -177,6 +177,11 @@
   line-height: 1.45;
 }
 
+.field > .fieldError {
+  color: var(--danger);
+  font-weight: 600;
+}
+
 .wideField {
   grid-column: 1 / -1;
 }
@@ -767,6 +772,7 @@
 }
 
 .tokenMeta {
+  overflow-wrap: anywhere;
   display: grid;
   gap: 4px;
   min-width: 0;
@@ -779,6 +785,7 @@
 }
 
 .tokenActions {
+  max-width: 265px;
   display: flex;
   flex-wrap: wrap;
   justify-content: flex-end;
@@ -789,7 +796,7 @@
   .gridForm, .advancedGrid, .formSectionGrid, .protocolChoice, .tokenCreateGrid, .tokenListItem {
     grid-template-columns: minmax(0, 1fr);
   }
-  .tokenActions { justify-content: stretch; }
+  .tokenActions { justify-content: stretch; max-width: none; }
   .tokenActions button, .gridForm > button[type=submit] { width: 100%; }
   .modalBackdrop { padding: 10px; }
   .modalPanel { --modal-inset: 17px; max-height: calc(100dvh - 20px); border-radius: 14px; }

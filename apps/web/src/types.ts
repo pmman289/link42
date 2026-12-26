@@ -36,6 +36,7 @@ export type ConfigItem = {
   managed: boolean;
   enabled: boolean;
   table_name: string | null;
+  dns: string[];
   interface_custom_config: string | null;
   runtime_status: string;
   primary_peer_endpoint_host: string | null;
@@ -425,3 +426,5 @@ export type Toast = {
   type: "success" | "error" | "info";
   text: string;
 };
+
+export type Notify = (type: Toast["type"], message: string) => void;

@@ -66,7 +66,7 @@
   .monitorSettingsToggle { font-size: 13px; padding-inline: 10px; gap: 6px; }
   .monitorResults { margin: 12px 0; }
   .monitorFields { grid-template-columns: 1fr 1fr; }
-  .monitorFields > :first-child, .monitorActions > :first-child { grid-column: 1 / -1; }
+  .monitorFields > :nth-child(-n+2), .monitorActions > :first-child { grid-column: 1 / -1; }
   .monitorActions { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
   .monitorActions > :only-of-type:is(button) { grid-column: 1 / -1; }
 }

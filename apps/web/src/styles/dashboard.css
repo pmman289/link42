@@ -7,9 +7,15 @@
   border-right: 1px solid var(--border);
 }
 .directoryTools .syncIssue { display: none; }
-.directoryTools { display: grid; gap: 15px; padding: 23px 20px 12px; }
+.directoryTools { display: grid; gap: 15px; padding: 17px 18px 10px; }
 .directoryTitle, .cardHeader { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
-.directoryTitle h2 { font-size: 17px; }
+.directoryTitle h2 { font-size: 15px; }
+@media (min-width: 851px) {
+  .nodeDirectory { border-top: 1px solid var(--border); }
+  .directoryTools { gap: 12px; }
+  .directoryTitle .addNode { padding: 4px 8px; font-size: 12px; min-height: 30px; color: var(--accent); border-color: var(--border-strong); background: transparent; }
+  .directoryTitle .addNode:hover { color: var(--text-strong); background: var(--accent-soft); border-color: var(--accent-line); }
+}
 .addNode { font-size: 13px; gap: 5px; padding: 7px 11px; min-height: 34px; }
 .searchBox {
   display: flex;
@@ -19,7 +25,7 @@
   background: var(--surface-muted);
   border: 1px solid var(--border);
   color: var(--muted);
-  border-radius: 8px;
+  border-radius: 6px;
   min-width: 0;
   padding: 0 10px;
   transition: border-color .14s, box-shadow .14s;
@@ -41,7 +47,7 @@
   border: 1px solid var(--border);
   background: var(--surface);
 }
-.filterSegments { --item-gap: 3px; padding: 3px; border-radius: 8px; background: var(--surface-subtle); }
+.filterSegments { --item-gap: 3px; padding: 3px; border-radius: 6px; background: var(--surface-subtle); }
 .filterSegments button {
   gap: 5px;
   border: 0;
@@ -89,7 +95,7 @@
   grid-template-columns: minmax(0, 1fr) 32px;
   align-items: center;
   padding-right: 4px;
-  border-radius: 9px;
+  border-radius: 6px;
   position: relative;
   transition: background .14s;
 }
@@ -113,7 +119,7 @@
   height: 34px;
   place-items: center;
   position: relative;
-  border-radius: 10px;
+  border-radius: 7px;
   color: var(--muted);
   background: var(--surface-subtle);
 }
@@ -144,13 +150,13 @@
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
   align-items: center;
-  padding: 21px 0;
+  padding: 17px 0;
   font-variant-numeric: tabular-nums;
 }
 .networkStats > div {
   display: flex;
   align-items: center;
-  gap: clamp(12px, 1.2vw, 20px);
+
   padding-inline: clamp(18px, 2.2vw, 40px) 12px;
 }
 .networkStats > div + div { border-left: 1px solid var(--border); }
@@ -166,9 +172,11 @@
 .statIcon.blue, .protocolTag.gre { color: var(--info); background: var(--info-soft); }
 .statIcon.mint { color: var(--success); background: var(--success-soft); }
 .statIcon.amber { color: var(--warning); background: var(--warning-soft); }
-.networkStats dt { color: var(--muted-strong); font-size: 13px; font-weight: 500; }
+.networkStats dt { display: flex; align-items: center; gap: 7px; color: var(--muted-strong); font-size: 13px; font-weight: 500; }
+.networkStats dt .lucide { color: var(--accent); }
 .networkStats dd {
-  font-size: 27px;
+  font-size: 28px;
+  overflow-wrap: anywhere;
   line-height: 1.13;
   font-weight: 650;
   letter-spacing: -.65px;
@@ -236,29 +244,43 @@
 .emptyLinks p { margin-top: 4px; }
 .emptyLinks button { margin-left: auto; flex-shrink: 0; }
 .noResults { justify-content: center; }
+.quickNode { display: flex; gap: 10px; margin-left: auto; min-width: min(246px, 100%); max-width: 100%; }
+.quickNode select { text-overflow: ellipsis; }
 .welcomePanel {
   display: grid;
-  place-items: center;
-  align-content: center;
-  padding: 37px;
-  min-height: min(65dvh, 680px);
-  text-align: center;
+  grid-template-columns: minmax(0, 1fr) minmax(285px, 1fr);
+  gap: clamp(32px, 6vw, 100px);
+  align-items: center;
+  padding: clamp(28px, 4.6vw, 90px);
+  min-height: min(59dvh, 590px);
 }
-.welcomeArt { display: flex; align-items: center; margin-bottom: 28px; }
-.welcomeArt span {
+.setupIntro h2 { font-size: clamp(22px, 2vw, 30px); letter-spacing: -.04em; }
+.welcomePanel .setupIntro p { margin: 12px 0 25px; max-width: none; text-wrap: pretty; }
+.welcomePanel p { color: var(--muted); line-height: 1.8; max-width: 46ch; text-wrap: pretty; }
+.setupSteps { margin: 0; list-style: none; padding: 0; counter-reset: setup; }
+.setupSteps li { position: relative; counter-increment: setup; padding: 3px 0 0 48px; }
+.setupSteps li:not(:last-child) { padding-bottom: 28px; }
+.setupSteps li:not(:last-child)::after { content: ""; position: absolute; left: 16px; top: 34px; bottom: 0; border-left: 1px solid var(--accent-line); }
+.setupSteps li::before {
+  content: counter(setup, decimal-leading-zero);
+  position: absolute;
+  left: 0;
+  top: 0;
   display: grid;
   place-items: center;
-  height: 52px;
-  width: 52px;
-  border-radius: 16px;
+  width: 33px;
+  height: 33px;
   color: var(--accent);
-  border: 1px solid var(--accent-line);
   background: var(--accent-soft);
+  font: 600 13px var(--mono);
+  border-radius: 50%;
 }
-.welcomeArt span:nth-child(3) { width: 68px; height: 68px; background: var(--primary); color: white; border: 0; border-radius: 22px; }
-.welcomeArt i { border-bottom: 2px dashed var(--accent-line); width: 42px; }
-.welcomePanel h2 { font-size: 21px; }
-.welcomePanel p { margin: 11px 0 24px; color: var(--muted); line-height: 1.8; max-width: 380px; }
+.setupSteps strong { font-size: 15px; font-weight: 600; }
+.setupSteps p { font-size: 13px; margin-top: 6px; }
+@media (max-width: 1050px) {
+  .welcomePanel { grid-template-columns: minmax(0, 1fr); gap: 34px; min-height: auto; }
+  .welcomePanel p { max-width: none; }
+}
 .welcomePanel button { padding: 10px 18px; }
 
 
@@ -370,7 +392,7 @@
 .endpointName small svg { margin-right: 4px; vertical-align: -2px; }
 .connectionOpen > .lucide { position: absolute; right: 6px; }
 .observeLabel { background: var(--surface-subtle); color: var(--muted-strong); padding: 2px 6px; font-size: 11px; margin-left: 8px; font-weight: 500; border-radius: 5px; }
-.connectionMonitor { border-radius: 8px; padding: 10px 8px; justify-content: space-between; color: var(--muted-strong); }
+.connectionMonitor { border-radius: 6px; padding: 10px 8px; justify-content: space-between; color: var(--muted-strong); }
 .connectionMonitor.warning { color: var(--warning); }
 .connectionMonitor.critical { color: var(--danger); }
 .metricColumns { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
@@ -381,7 +403,7 @@
 .nodeUtility { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; padding-inline: var(--panel-inset); }
 .nodeUtility + .nodeUtility { border-left: 1px solid var(--border); }
 .nodeUtility p { font-size: 12px; color: var(--muted); margin-top: 3px; }
-.nodeUtility .statIcon { width: 38px; height: 38px; flex-basis: 38px; border-radius: 10px; }
+.nodeUtility .statIcon { width: 38px; height: 38px; flex-basis: 38px; border-radius: 7px; }
 .nodeUtility > div { flex: 1 1 122px; }
 .nodeUtility button { margin-left: auto; }
 .dashboardCard.candidateList { padding: 12px; margin: 0; }
@@ -443,7 +465,7 @@
   .directionReading { --reading-columns: minmax(0, 1fr) 54px 50px 14px; }
 }
 @media (max-width: 1160px) {
-  .networkStats > div { gap: 10px; padding-inline: 14px 6px; }
+  .networkStats > div { padding-inline: 14px 6px; }
   .networkStats dd .statAlert { font-size: 10px; margin-left: 5px; padding-inline: 4px; }
   .statIcon { width: 37px; height: 37px; flex-basis: 37px; }
   .networkStats dd { font-size: 23px; }
@@ -454,8 +476,10 @@
   .statAlert svg { display: block; }
   .statAlert span { display: none; }
 }
-@media (min-width: 851px) and (max-width: 970px) {
-  .networkStats .statIcon { display: none; }
+@media (min-width: 851px) and (max-width: 980px) {
+  .statAlert svg { display: block; }
+  .statAlert span { display: none; }
+  .emptyLinks { flex-wrap: wrap; }
 }
 @media (max-width: 850px) {
   .nodeDirectory { border: 0; }
@@ -476,7 +500,7 @@
 }
 @media (max-width: 660px) {
   .networkStats { grid-template-columns: repeat(2, minmax(0, 1fr)); row-gap: 20px; }
-  .networkStats > div { padding-left: 18px; gap: 12px; }
+  .networkStats > div { padding-left: 18px; }
   .networkStats > div:nth-child(3) { border-left: 0; }
   .networkStats dt { font-size: 12px; }
   .networkStats dd { font-size: 22px; }
@@ -493,11 +517,12 @@
   .nodeUtility .statIcon { display: none; }
   .emptyLinks { flex-wrap: wrap; }
   .emptyLinks > svg { display: none; }
-  .welcomeArt i { width: 25px; }
+  .quickNode { width: 100%; }
+  .welcomePanel { padding: 28px 20px; }
   .workspaceHint { padding: 0 2px; font-size: 12px; }
 }
 @media (max-width: 375px) {
-  .networkStats > div { padding-left: 10px; gap: 8px; }
+  .networkStats > div { padding-left: 10px; }
   .networkStats dd { font-size: 20px; }
-  .networkStats .statIcon { flex-basis: 30px; height: 30px; }
+
 }
