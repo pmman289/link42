@@ -36,7 +36,7 @@ def test_inventory_read_cost_and_read_only(db):
     inventory = main.get_port_inventory(1, db=db)
     assert len(inventory.entries) == 100
     assert inventory.setting == schemas.PortInventorySettingRead()
-    assert (statements.count("SELECT"), len(statements)) == (2, 2)
+    assert statements == ["BEGIN", "SELECT", "SELECT"]
     assert db.scalar(select(models.PortInventorySetting)) is None
 
     db.get(models.Node, 1).name = "uncommitted"

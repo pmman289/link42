@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { Check, ListChecks, Plus, Radar, RefreshCw, SlidersHorizontal, Trash2 } from "lucide-react";
-import { api, authRequests, revisionHeaders } from "./api";
+import { api, apiWithRevision, authRequests, revisionHeaders } from "./api";
 import { formatUserError } from "./errors";
 import { Field } from "./Fields";
 import { portInventoryEntryFormRule } from "./formRules";
@@ -39,6 +39,7 @@ export default function PortInventoryPanel({
   const [drafts, setDrafts] = useState<Record<number, string>>({});
   // 同一行的连续编辑按队列串行提交，后一次使用上一次实际保存的版本。
   const revisions = useRef(new Map<number, string | null | undefined>());
+  const rangeRevision = useRef<string | null>(null);
   const submitted = useRef(new Map<number, { purpose: string }>());
   const [failures, setFailures] = useState<Partial<Record<InventoryField, string>>>({});
   const [savedRange, setSavedRange] = useState({ start: "", end: "" });
@@ -65,8 +66,9 @@ export default function PortInventoryPanel({
       // 节点被移除等情况会强制卸载面板，重开时先等待先前的写入。
       await writes.flush();
       if (cancelled) return;
-      const data = await api<PortInventory>(base);
+      const { data, revision } = await apiWithRevision<PortInventory>(base, { headers: revisionHeaders(nodeRevision) });
       if (cancelled) return;
+      rangeRevision.current = revision;
       revisions.current.clear();
       setEntries(data.entries);
       acceptRange(data.setting);
@@ -75,7 +77,7 @@ export default function PortInventoryPanel({
       if (!cancelled && !(error instanceof StaleRequestError)) setLoadError(formatUserError(error));
     });
     return () => { cancelled = true; active.current = false; };
-  }, [attempt, base, writes]);
+  }, [attempt, base, nodeRevision, writes]);
 
   const keys = useMemo(() => new Set(entries?.map(portKey)), [entries]);
   const filteredPortEntries = useMemo(() => filterPorts(entries ?? [], portSearch, editingId), [entries, portSearch, editingId]);
@@ -135,8 +137,12 @@ export default function PortInventoryPanel({
   async function saveRange() {
     const range = parsePortRange(rangeDraft.start, rangeDraft.end);
     await writeInventory("range", `${base}/range`, "保存端口范围", async () => {
-      const saved = await api<PortInventorySetting>(`${base}/range`, { method: "PUT", headers: revisionHeaders(nodeRevision), body: JSON.stringify(range) });
-      if (active.current) acceptRange(saved);
+      const saved = await apiWithRevision<PortInventorySetting>(`${base}/range`, {
+        method: "PUT", headers: revisionHeaders(rangeRevision.current), body: JSON.stringify(range),
+      });
+      if (!active.current) return;
+      rangeRevision.current = saved.revision;
+      acceptRange(saved.data);
     });
     if (!active.current) return;
     notify("success", "端口范围已保存。");

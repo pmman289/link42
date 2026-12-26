@@ -283,3 +283,25 @@ def test_port_revision_protects_reused_entry_ids_and_other_editors(browser):
     assert replacement["id"] == original["id"]
     stale(browser.delete(item, headers=latest))
     assert browser.get(NODE + "/port-inventory").json()["entries"] == [replacement]
+
+
+def test_inventory_range_binds_empty_and_saved_values_to_the_node(browser):
+    register(browser)
+    path = NODE + "/port-inventory"
+    owner = {INPUT: browser.get(NODE).json()["revision"]}
+    empty = bound(browser.get(path, headers=owner))
+    first = {"range_start": 4000, "range_end": 4900}
+    second = {"range_start": 5000, "range_end": 5500}
+    saved = bound(browser.put(path + "/range", json=first, headers=empty))
+    assert saved != empty
+    stale(browser.put(path + "/range", json=second, headers=empty))
+    browser.post(path + "/entries", json={"port": 4444, "protocol": "TCP"}, headers=owner).raise_for_status()
+    assert bound(browser.get(path, headers=owner)) == saved
+    changed = bound(browser.put(path + "/range", json=second, headers=saved))
+    stale(browser.put(path + "/range", json=first, headers=saved))
+    assert browser.get(path).json()["setting"] == second
+    browser.post(NODE + "/rotate-agent-token", headers=owner).raise_for_status()
+    stale(browser.get(path, headers=owner))
+    stale(browser.put(path + "/range", json=first, headers=changed))
+    # 未携带条件头的原版客户端依然可以写入。
+    browser.put(path + "/range", json=first).raise_for_status()

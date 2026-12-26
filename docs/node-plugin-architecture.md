@@ -111,6 +111,8 @@ BIRD 的 `reload` 为 JSON 布尔值，默认 `true`。显式设为 `false` 只�
 | PATCH | `/entries/{entry_id}` | 只提供要修改的字段，如 `{"purpose":"备用隧道"}` |
 | DELETE | `/entries/{entry_id}` | 删除指定台账记录 |
 
+多个窗口操作同一节点时，界面读取台账和新增条目时用 `X-Link42-If-Revision` 传入打开插件时的节点版本。保存范围时传入上一次读取台账或保存范围返回的 `X-Link42-Revision`，编辑或删除单条记录时传入该行的 `revision`。修改用途不会造成范围冲突。若返回 412，界面保留草稿，请先复制需要保留的内容，再重新打开台账核对新值。旧客户端可省略条件头。
+
 ## 维护清单
 
 - **主控**　在[插件注册表](../apps/api/link42_api/node_plugins/registry.py)注册 `NodePlugin` 实现，列明动作、风险、能力和版本。按动作显式清洗字段并构造任务。[动作路由](../apps/api/link42_api/routes/plugins.py)统一处理鉴权后的节点检查、去重和任务受理。`requires_confirm` 是界面元数据，服务端仍须独立验证请求。

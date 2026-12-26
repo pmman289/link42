@@ -377,3 +377,29 @@ def test_expired_session_does_not_block_login_while_password_response_is_late(pa
     expect(page).to_have_title("新会话标题")
     expect(dialog).to_have_count(0)
     expect(page.locator("#login-user")).to_have_count(0)
+
+
+@pytest.mark.expects_http_error("PUT", PORTS + "/range", 412)
+def test_stale_port_range_preserves_draft_and_newer_setting(panel):
+    page = panel
+    dialog = open_ports(page)
+    start = dialog.get_by_label("起始端口")
+    end = dialog.get_by_label("结束端口")
+    start.fill("23000")
+    end.fill("23099")
+    save = button(dialog, "保存范围")
+    with confirmation(page, "是否立即扫描"):
+        with page.expect_response(write_to(PORTS + "/range", "PUT")) as first:
+            save.click()
+        expect(save).to_be_enabled()
+    version = first.value.headers["x-link42-revision"]
+    other = {"range_start": 24000, "range_end": 24999}
+    assert page.request.put(first.value.url, headers={"X-Link42-CSRF": "1"}, data=other).ok
+    end.fill("23100")
+    with page.expect_response(write_to(PORTS + "/range", "PUT")) as conflict:
+        save.click()
+    assert conflict.value.request.headers["x-link42-if-revision"] == version
+    assert conflict.value.status == 412
+    expect(dialog.get_by_role("alert")).to_contain_text("已保留输入")
+    expect(end).to_have_value("23100")
+    assert page.request.get(first.value.url.removesuffix("/range")).json()["setting"] == other

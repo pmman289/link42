@@ -2,11 +2,11 @@
 
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import String, or_, select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload
 
 from . import models, schemas
 from .database import ensure_sqlite_transaction, get_db
-from .revisions import RevisionHeader, check_revision, node_revision, resource_revision
+from .revisions import HttpResponse, RevisionHeader, check_revision, node_revision, resource_revision, set_revision
 from .schemas.validation import PathId
 from .write_conflicts import commit_unique_or_conflict, flush_unique_or_conflict
 
@@ -21,7 +21,13 @@ def _entry_read(entry: Entry) -> schemas.PortInventoryEntryRead:
     return result
 
 
-def _lock_node(db: Session, node_id: int, revision: str | None = None) -> None:
+def _range_revision(node_version: str, start: int | None, end: int | None) -> str:
+    """空范围也绑定当前节点，编辑单条用途不会使范围草稿过期。"""
+
+    return resource_revision("port-range", node_version, start, end)
+
+
+def _lock_node(db: Session, node_id: int, revision: str | None = None) -> models.Node:
     """同一节点的范围修改和条目写入共享校验边界。"""
 
     ensure_sqlite_transaction(db, immediate=True)
@@ -30,6 +36,7 @@ def _lock_node(db: Session, node_id: int, revision: str | None = None) -> None:
         raise HTTPException(status_code=404, detail="node not found")
     if revision is not None:
         check_revision(revision, node_revision(node))
+    return node
 
 
 def _require_entry(db: Session, node_id: int, entry_id: int, revision: str | None) -> Entry:
@@ -50,17 +57,25 @@ def _validate_port(db: Session, node_id: int, port: int) -> None:
 
 
 @router.get("", response_model=schemas.PortInventoryRead)
-def get_port_inventory(node_id: PathId, q: str | None = None, db: Session = Depends(get_db)) -> schemas.PortInventoryRead:
-    """直接从查询结果生成响应，避免提交后逐条重新加载。"""
+def get_port_inventory(
+    node_id: PathId, q: str | None = None, db: Session = Depends(get_db),
+    revision: RevisionHeader = None, response: HttpResponse = None,
+) -> schemas.PortInventoryRead:
+    """在同一快照中读取插件打开时的节点、范围和条目。"""
 
-    setting = db.execute(
-        select(Setting.range_start, Setting.range_end)
-        .select_from(models.Node)
+    ensure_sqlite_transaction(db)
+    row = db.execute(
+        select(models.Node, Setting.range_start, Setting.range_end)
+        .options(joinedload(models.Node.ipv4_addresses))
         .outerjoin(Setting, Setting.node_id == models.Node.id)
         .where(models.Node.id == node_id)
-    ).one_or_none()
-    if setting is None:
+    ).unique().one_or_none()
+    if row is None:
         raise HTTPException(status_code=404, detail="node not found")
+    node, start, end = row
+    version = node_revision(node)
+    check_revision(revision, version)
+    set_revision(response, _range_revision(version, start, end))
     query = select(Entry).where(Entry.node_id == node_id)
     if keyword := (q or "").strip():
         columns = (
@@ -69,7 +84,7 @@ def get_port_inventory(node_id: PathId, q: str | None = None, db: Session = Depe
         )
         query = query.where(or_(*(column.icontains(keyword, autoescape=True) for column in columns)))
     return schemas.PortInventoryRead(
-        setting=schemas.PortInventorySettingRead(range_start=setting.range_start, range_end=setting.range_end),
+        setting=schemas.PortInventorySettingRead(range_start=start, range_end=end),
         entries=[_entry_read(item) for item in db.scalars(query.order_by(Entry.port, Entry.protocol))],
     )
 
@@ -80,18 +95,24 @@ def update_port_inventory_range(
     payload: schemas.PortInventorySettingUpdate,
     db: Session = Depends(get_db),
     revision: RevisionHeader = None,
+    response: HttpResponse = None,
 ) -> schemas.PortInventorySettingRead:
     """缩小范围时保留历史条目。"""
 
-    _lock_node(db, node_id, revision)
+    node = _lock_node(db, node_id)
     if payload.range_start > payload.range_end:
         raise HTTPException(status_code=400, detail="range_start must be less than or equal to range_end")
     setting = db.scalar(select(Setting).where(Setting.node_id == node_id))
+    version = node_revision(node)
+    check_revision(revision, _range_revision(
+        version, setting.range_start if setting else None, setting.range_end if setting else None,
+    ))
     if setting is None:
         setting = Setting(node_id=node_id)
         db.add(setting)
     setting.range_start = payload.range_start
     setting.range_end = payload.range_end
+    set_revision(response, _range_revision(version, payload.range_start, payload.range_end))
     commit_unique_or_conflict(db, "port inventory setting already exists")
     return schemas.PortInventorySettingRead(**payload.model_dump())
 
