@@ -65,10 +65,12 @@ def panel(browser, monkeypatch, request, engine):
         register(browser, "上海", "192.0.2.2")
     browser.post("/api/auth/logout").raise_for_status()
     errors = []
+    expiry = request.node.get_closest_marker("expires_session")
+    expected_unauthorized = {"/api/auth/me", *(expiry.args if expiry else ())}
 
     def check_response(response):
         url = urlsplit(response.url)
-        if response.status >= 400 and (response.status, url.path) != (401, "/api/auth/me"):
+        if response.status >= 400 and not (response.status == 401 and url.path in expected_unauthorized):
             errors.append(f"{response.request.method} {url.path} {response.status}")
 
     with serve_panel(browser.app) as origin:

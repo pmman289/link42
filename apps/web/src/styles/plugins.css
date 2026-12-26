@@ -92,6 +92,7 @@
 .portInventoryRow:last-child, .portInventoryScanRow:last-child { border-bottom: 0; }
 .portInventoryRow:hover, .portInventoryScanRow:hover { background: var(--surface-muted); }
 .portInventoryRow input { min-height: 34px; padding: 5px 8px; }
+.portInventoryPlugin .syncIssue { grid-column: 1 / -1; overflow-wrap: anywhere; }
 .portInventoryRow:not(:hover) input:not(:focus) { border-color: transparent; background: transparent; }
 .portInventoryPort { display: inline-flex; align-items: center; gap: 7px; min-width: 0; }
 .portInventoryPort span {

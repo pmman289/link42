@@ -19,4 +19,5 @@ export type Dialog =
   | { kind: "links"; ids: string[] }
   | { kind: "reset" };
 
+/** 只允许替换发起操作时的弹窗。异步回调须沿用发起时的 open。 */
 export type OpenDialog = (dialog: Dialog | null) => void;

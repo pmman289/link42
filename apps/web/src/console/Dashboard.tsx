@@ -1,4 +1,4 @@
-import { lazy, useEffect, useRef, useState, type ReactNode } from "react";
+import { lazy, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { RefreshCw } from "lucide-react";
 import { AsyncPanel } from "../AsyncPanel";
 import { ConsoleHeader, type ThemeControl } from "../ConsoleHeader";
@@ -29,7 +29,12 @@ type WorkspaceProps = DashboardProps & {
 export default function Dashboard(props: DashboardProps) {
   const navigation = useNavigation();
   const { route } = navigation;
-  const [dialog, open] = useState<Dialog | null>(null);
+  // 每次开关都生成独立状态，即使中间的弹窗已关闭，旧请求也不能再抢占焦点。
+  const [panel, setPanel] = useState<{ dialog: Dialog | null }>({ dialog: null });
+  const { dialog } = panel;
+  const open = useCallback<OpenDialog>((next) => {
+    setPanel((current) => current === panel ? { dialog: next } : current);
+  }, [panel]);
   const configTarget = dialog?.kind === "wireguard" || dialog?.kind === "gre"
     || (dialog?.kind === "newConnection" && dialog.mode === "managed") ? dialog : null;
   const network = useNetworkData({

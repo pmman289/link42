@@ -1,4 +1,4 @@
-import { lazy, useEffect, useMemo, useState, type KeyboardEvent } from "react";
+import { lazy, useEffect, useMemo, useState, useSyncExternalStore, type KeyboardEvent } from "react";
 import { Plug, X } from "lucide-react";
 import { api } from "../api";
 import { AsyncPanel } from "../AsyncPanel";
@@ -21,20 +21,21 @@ export default function PluginsDialog({ node, plugins, theme, close }: Props) {
   const requests = useMemo(() => new RequestGeneration(), []);
   const [error, showError] = useState("");
   const [dirty, setDirty] = useState(false);
+  const savingPorts = useSyncExternalStore(portWrites.subscribe, portWrites.size) > 0;
   const [tab, setTab] = useState(() => (plugins.find((plugin) => plugin.available) ?? plugins[0])?.type);
   const active = plugins.find((plugin) => plugin.type === tab);
   const online = node.status === "online";
   const available = !!active?.available && online;
   useEffect(() => () => requests.invalidate(), [requests]);
   useEffect(() => {
-    if (!dirty) return;
+    if (!dirty && !savingPorts) return;
     function preventLoss(event: BeforeUnloadEvent) {
       event.preventDefault();
       event.returnValue = "";
     }
     window.addEventListener("beforeunload", preventLoss);
     return () => window.removeEventListener("beforeunload", preventLoss);
-  }, [dirty]);
+  }, [dirty, savingPorts]);
 
   async function execute(action: string, payload: Record<string, unknown> = {}) {
     if (!available || !active) return;
@@ -62,7 +63,14 @@ export default function PluginsDialog({ node, plugins, theme, close }: Props) {
 
   function select(type?: string) {
     if (type && type === tab) return;
-    if (dirty && !window.confirm("当前 BIRD 配置有未保存修改，是否放弃这些修改？")) return;
+    if (tab === "port-inventory") {
+      // 历史导航和键盘触发的 click 不一定转移焦点，先让正在编辑的用途提交。
+      if (document.activeElement instanceof HTMLInputElement) document.activeElement.blur();
+      if (portWrites.size()) return;
+    }
+    if (dirty && !window.confirm(tab === "port-inventory"
+      ? "端口台账有未保存的内容，是否放弃这些修改？"
+      : "当前 BIRD 配置有未保存修改，是否放弃这些修改？")) return;
     requests.invalidate();
     if (!type) return close();
     setDirty(false);
@@ -83,10 +91,12 @@ export default function PluginsDialog({ node, plugins, theme, close }: Props) {
 
   return <>
     <Modal className="nodePluginModal" title={<><Plug size={18} />节点插件</>}
-      subtitle={`${node.name} / ${online ? "在线" : "离线"}`} close={() => select()}>
+      busy={savingPorts} close={() => select()}
+      subtitle={`${node.name} / ${online ? "在线" : "离线"}${savingPorts ? " · 正在保存端口台账…" : ""}`}>
       <div className="nodePluginTabs" role="tablist" aria-label="节点插件">
         {plugins.map((plugin, index) => (
           <button key={plugin.type} type="button" role="tab" id={"node-plugin-tab-" + plugin.type}
+            disabled={savingPorts}
             className={plugin.type === tab ? "nodePluginTab active" : "nodePluginTab"}
             aria-selected={plugin.type === tab} aria-controls={"node-plugin-panel-" + plugin.type}
             tabIndex={plugin.type === tab ? 0 : -1} onKeyDown={(event) => move(event, index)}
@@ -114,6 +124,7 @@ export default function PluginsDialog({ node, plugins, theme, close }: Props) {
         {tab === "port-inventory" && (
           <AsyncPanel name="端口台账">
             <PortInventoryPanel nodeId={node.id} writes={portWrites} available={available}
+              saving={savingPorts} onDirtyChange={setDirty}
               execute={(payload) => execute("scan", payload)} notify={notify}
               runAction={(operation, key) => run(key, operation)} actionPending={pending} />
           </AsyncPanel>

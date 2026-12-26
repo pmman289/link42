@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { formatUserError } from "../errors";
 import { RequestGeneration, StaleRequestError } from "../requestGeneration";
 import type { Notify, Toast } from "../types";
@@ -45,7 +45,14 @@ export function useOperations<Key extends string = string>(parallel = false) {
   const lifetime = useMemo(() => new RequestGeneration(), []);
   const pending = useRef(new Set<Key>());
   const [active, setActive] = useState<ReadonlySet<Key>>(new Set());
-  useEffect(() => () => lifetime.invalidate(), [lifetime]);
+  useLayoutEffect(() => () => lifetime.invalidate(), [lifetime]);
+
+  // 会话过期时操作组件仍然挂载。换一组锁，使旧请求的 finally 不能解锁新的同名操作。
+  const reset = useCallback(() => {
+    lifetime.invalidate();
+    pending.current = new Set();
+    setActive(new Set());
+  }, [lifetime]);
 
   const run = useCallback(async (key: Key | undefined, operation: () => Promise<void>) => {
     const keys = pending.current;
@@ -59,11 +66,11 @@ export function useOperations<Key extends string = string>(parallel = false) {
     } catch (error) {
       if (!(error instanceof StaleRequestError)) notify("error", formatUserError(error));
     } finally {
-      if (key) {
+      if (key && keys === pending.current) {
         keys.delete(key);
         setActive(new Set(keys));
       }
     }
   }, [lifetime, notify, parallel]);
-  return { run, pending: (key: Key) => active.has(key), busy: active.size > 0, lifetime };
+  return { run, pending: (key: Key) => active.has(key), busy: active.size > 0, lifetime, reset };
 }

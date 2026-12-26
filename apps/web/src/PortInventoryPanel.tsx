@@ -1,6 +1,6 @@
-import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { Check, ListChecks, Plus, Radar, RefreshCw, SlidersHorizontal, Trash2 } from "lucide-react";
-import { api } from "./api";
+import { api, authRequests } from "./api";
 import { formatUserError } from "./errors";
 import { Field } from "./Fields";
 import { portInventoryEntryFormRule } from "./formRules";
@@ -14,6 +14,8 @@ type Props = {
   nodeId: number;
   available: boolean;
   writes: LatestWrites<string>;
+  saving: boolean;
+  onDirtyChange: (dirty: boolean) => void;
   execute: (payload: Record<string, unknown>) => Promise<AgentTaskStatus | undefined>;
   notify: (type: Toast["type"], text: string) => void;
   runAction: (action: () => Promise<void>, key?: string) => Promise<void>;
@@ -21,8 +23,11 @@ type Props = {
 };
 
 const PAGE_SIZE = 10;
+type InventoryField = "range" | "create" | number | `delete:${number}` | `add:${string}`;
 
-export default function PortInventoryPanel({ nodeId, available, writes, execute, notify, runAction, actionPending }: Props) {
+export default function PortInventoryPanel({
+  nodeId, available, writes, saving, onDirtyChange, execute, notify, runAction, actionPending,
+}: Props) {
   const base = `/api/nodes/${nodeId}/port-inventory`;
   const active = useRef(false);
   const [attempt, setAttempt] = useState(0);
@@ -31,18 +36,22 @@ export default function PortInventoryPanel({ nodeId, available, writes, execute,
   const [editingId, setEditingId] = useState<number>();
   const [deleteId, setDeleteId] = useState<number>();
   const [drafts, setDrafts] = useState<Record<number, string>>({});
+  const submitted = useRef(new Map<number, { purpose: string }>());
+  const [failures, setFailures] = useState<Partial<Record<InventoryField, string>>>({});
   const [portRangeStart, setPortRangeStart] = useState("");
   const [portRangeEnd, setPortRangeEnd] = useState("");
   const [portSearch, setPortSearch] = useState("");
   const [page, setPage] = useState(1);
   const [portScanResults, setPortScanResults] = useState<PortScanResult[] | null>(null);
   const [partial, setPartial] = useState(false);
+  const dirty = !!(Object.keys(drafts).length || failures.range || failures.create);
+  useLayoutEffect(() => onDirtyChange(dirty), [dirty, onDirtyChange]);
 
   useEffect(() => {
     let cancelled = false;
     active.current = true;
     async function load() {
-      // 关闭后立刻重开时，先等待上次离开输入框触发的保存。
+      // 节点被移除等情况会强制卸载面板，重开时先等待先前的写入。
       await writes.flush();
       if (cancelled) return;
       const data = await api<PortInventory>(base);
@@ -66,6 +75,40 @@ export default function PortInventoryPanel({ nodeId, available, writes, execute,
   const run = (key: string, action: () => Promise<void>) => void runAction(action, `${base}:${key}`);
   const rangeBusy = busy("range") || busy("scan");
 
+  function clearFailure(field: InventoryField) {
+    setFailures((current) => {
+      if (!current[field]) return current;
+      const next = { ...current };
+      delete next[field];
+      return next;
+    });
+  }
+
+  // 表单输入只在成功后清空。错误保留在对应控件旁，用户可以核对后重试。
+  async function writeInventory(field: InventoryField, url: string, label: string, write: () => Promise<void>) {
+    clearFailure(field);
+    const currentSession = authRequests.capture();
+    try {
+      await writes.save(url, async () => {
+        // 同一行的下一次修改可能在等待时遇到会话失效。
+        currentSession();
+        await write();
+      });
+    } catch (error) {
+      if (!active.current || error instanceof StaleRequestError) throw error;
+      const hasInput = typeof field === "number" || field === "create" || field === "range";
+      const message = `${label}失败${hasInput ? "，已保留输入" : ""}。${formatUserError(error)}`;
+      setFailures((current) => ({ ...current, [field]: message }));
+      throw new Error(message);
+    }
+  }
+
+  function changePage(next: number) {
+    if (writes.size()) return;
+    setPage(next);
+    setDeleteId(undefined);
+  }
+
   async function scan() {
     if (!available) return;
     const range = parsePortRange(portRangeStart, portRangeEnd);
@@ -80,7 +123,7 @@ export default function PortInventoryPanel({ nodeId, available, writes, execute,
 
   async function saveRange() {
     const range = parsePortRange(portRangeStart, portRangeEnd);
-    await writes.save(`${base}/range`, async () => {
+    await writeInventory("range", `${base}/range`, "保存端口范围", async () => {
       await api<PortInventorySetting>(`${base}/range`, { method: "PUT", body: JSON.stringify(range) });
     });
     if (!active.current) return;
@@ -93,8 +136,11 @@ export default function PortInventoryPanel({ nodeId, available, writes, execute,
     setPartial(false);
   }
 
-  async function addEntry(entry: PortScanResult) {
-    await writes.save(`${base}/new/${portKey(entry)}`, async () => {
+  async function addEntry(entry: PortScanResult, manual = false) {
+    const url = `${base}/new/${portKey(entry)}`;
+    if (writes.has(url)) throw new Error(`${entry.protocol} ${entry.port} 正在登记，请稍候。`);
+    const label = manual ? "添加端口条目" : `登记 ${entry.protocol} ${entry.port} 记录`;
+    await writeInventory(manual ? "create" : `add:${portKey(entry)}`, url, label, async () => {
       const created = await api<PortInventoryEntry>(`${base}/entries`, {
         method: "POST",
         body: JSON.stringify({
@@ -115,7 +161,7 @@ export default function PortInventoryPanel({ nodeId, available, writes, execute,
     if (!form) return;
     run("create", async () => {
       const protocol = form.get("protocol") === "UDP" ? "UDP" : "TCP";
-      await addEntry({ protocol, port: Number(form.get("port")), purpose: String(form.get("purpose") || "").trim() });
+      await addEntry({ protocol, port: Number(form.get("port")), purpose: String(form.get("purpose") || "").trim() }, true);
       element.reset();
     });
   }
@@ -123,23 +169,34 @@ export default function PortInventoryPanel({ nodeId, available, writes, execute,
   function savePurpose(entry: PortInventoryEntry, purpose: string) {
     const url = `${base}/entries/${entry.id}`;
     if (drafts[entry.id] === undefined) return;
+    if (writes.has(url) && submitted.current.get(entry.id)?.purpose === purpose) return;
     if (purpose === entry.purpose && !writes.has(url)) {
+      clearFailure(entry.id);
       setDrafts((current) => acknowledgePurpose(current, entry.id, purpose));
       return;
     }
-    void runAction(() => writes.save(url, async () => {
+    const version = { purpose };
+    submitted.current.set(entry.id, version);
+    void runAction(() => writeInventory(entry.id, url, `保存 ${entry.protocol} ${entry.port} 用途`, async () => {
       const updated = await api<PortInventoryEntry>(url, { method: "PATCH", body: JSON.stringify({ purpose }) });
       setEntries((current) => current?.map((item) => item.id === entry.id ? updated : item) ?? null);
-      setDrafts((current) => acknowledgePurpose(current, entry.id, purpose));
-    }));
+      if (submitted.current.get(entry.id) === version) {
+        setDrafts((current) => acknowledgePurpose(current, entry.id, purpose));
+      }
+    })).finally(() => {
+      if (submitted.current.get(entry.id) === version) submitted.current.delete(entry.id);
+    });
   }
 
-  function deleteEntry(id: number) {
+  function deleteEntry({ id, protocol, port }: PortInventoryEntry) {
     const url = `${base}/entries/${id}`;
-    run(`delete:${id}`, () => writes.save(url, async () => {
+    if (writes.has(url)) return;
+    const key = `delete:${id}` as const;
+    run(key, () => writeInventory(key, url, `删除 ${protocol} ${port} 记录`, async () => {
       await api(url, { method: "DELETE" });
       if (!active.current) return;
       setDeleteId(undefined);
+      clearFailure(id);
       setEntries((current) => current?.filter((item) => item.id !== id) ?? null);
       setDrafts((current) => {
         const next = { ...current };
@@ -190,6 +247,7 @@ export default function PortInventoryPanel({ nodeId, available, writes, execute,
             </button>
           </div>
         </div>
+        {failures.range && <div className="syncIssue" role="alert">{failures.range}</div>}
       </section>
 
       {partial && <p role="status">扫描结果不完整。未列出的端口仍可能被占用，请核对节点的监听工具、配置文件权限或缩小扫描范围。</p>}
@@ -206,6 +264,7 @@ export default function PortInventoryPanel({ nodeId, available, writes, execute,
             {portScanResults.map((result, index) => {
               // 判断扫描结果是否已经登记在端口台账中。
               const exists = keys.has(portKey(result));
+              const key = `add:${portKey(result)}` as const;
               return (
                 <div className="portInventoryScanRow" key={`${portKey(result)}-${index}`}>
                   <div className="portInventoryPort">
@@ -219,11 +278,12 @@ export default function PortInventoryPanel({ nodeId, available, writes, execute,
                   <button
                     type="button"
                     className="secondary"
-                    disabled={exists || busy(`add:${portKey(result)}`)}
-                    onClick={() => run(`add:${portKey(result)}`, () => addEntry(result))}
+                    disabled={exists || busy(key) || writes.has(`${base}/new/${portKey(result)}`)}
+                    onClick={() => run(key, () => addEntry(result))}
                   >
                     <Plus size={15} /> {exists ? "已登记" : "登记"}
                   </button>
+                  {!exists && failures[key] && <div className="syncIssue" role="alert">{failures[key]}</div>}
                 </div>
               );
             })}
@@ -237,7 +297,8 @@ export default function PortInventoryPanel({ nodeId, available, writes, execute,
             <h3><ListChecks size={17} />端口记录 <span className="portInventoryCount">{filteredPortEntries.length} 条</span></h3>
             <p>点击用途即可编辑。按回车或移开焦点保存，按 Esc 撤销输入。</p>
           </div>
-          <input className="portInventorySearch" aria-label="搜索端口台账" value={portSearch} type="search" onChange={(event) => { setPortSearch(event.currentTarget.value); setPage(1); setDeleteId(undefined); }} placeholder="搜索端口、用途、来源" />
+          <input className="portInventorySearch" aria-label="搜索端口台账" value={portSearch} type="search" disabled={saving}
+            onChange={(event) => { setPortSearch(event.currentTarget.value); changePage(1); }} placeholder="搜索端口、用途、来源" />
         </div>
         <form className="portInventoryEntryForm" onSubmit={addManualEntry}>
           <select name="protocol" disabled={busy("create")} defaultValue="TCP" aria-label="传输协议" title="选择该端口使用 TCP 还是 UDP">
@@ -248,6 +309,7 @@ export default function PortInventoryPanel({ nodeId, available, writes, execute,
           <input name="purpose" disabled={busy("create")} maxLength={255} placeholder="用途，例如 WireGuard" aria-label="端口用途" />
           <button type="submit" disabled={busy("create")}><Plus size={16} /> 添加条目</button>
         </form>
+        {failures.create && <div className="syncIssue" role="alert">{failures.create}</div>}
         <div className="portInventoryList">
           {filteredPortEntries.length > 0 && (
             <div className="portInventoryListHead">
@@ -259,61 +321,78 @@ export default function PortInventoryPanel({ nodeId, available, writes, execute,
           )}
           {filteredPortEntries.length === 0 ? (
             <div className="empty">{portSearch.trim() ? "没有匹配的端口记录。" : "暂无端口记录。"}</div>
-          ) : pagedPortEntries.map((entry) => (
-            <div className="portInventoryRow" key={entry.id}>
-              <div className="portInventoryPort">
-                <span>{entry.protocol}</span>
-                <strong>{entry.port}</strong>
-              </div>
-              <input
-                aria-label={`${entry.protocol} ${entry.port} 端口用途`}
-                maxLength={255}
-                disabled={busy(`delete:${entry.id}`)}
-                value={drafts[entry.id] ?? entry.purpose}
-                onChange={(event) => {
-                  const purpose = event.currentTarget.value;
-                  setDrafts((current) => ({ ...current, [entry.id]: purpose }));
-                }}
-                onKeyDown={(event) => {
-                  if (event.nativeEvent.isComposing) return;
-                  if (event.key === "Escape" && drafts[entry.id] !== undefined) {
-                    event.preventDefault();
-                    const purpose = event.currentTarget.value;
-                    setDrafts((current) => acknowledgePurpose(current, entry.id, purpose));
-                  }
-                  if (event.key === "Enter") event.currentTarget.blur();
-                }}
-                onFocus={() => setEditingId(entry.id)}
-                onBlur={(event) => {
-                  setEditingId(undefined);
-                  savePurpose(entry, event.currentTarget.value);
-                }}
-                placeholder="填写用途"
-              />
-              <div className="portInventoryMeta">
-                <strong>{entry.detected_process || portSourceLabel(entry.detected_source || entry.source)}</strong>
-                {entry.detected_process && <small>{portSourceLabel(entry.detected_source || entry.source)}</small>}
-              </div>
-              <button
-                type="button"
-                className="iconButton portDelete"
-                title="删除记录"
-                aria-label={`删除 ${entry.protocol} ${entry.port} 记录`}
-                aria-expanded={deleteId === entry.id}
-                disabled={busy(`delete:${entry.id}`)}
-                onClick={() => setDeleteId(deleteId === entry.id ? undefined : entry.id)}
-              >
-                <Trash2 size={16} />
-              </button>
-              {deleteId === entry.id && (
-                <div className="portDeleteConfirm">
-                  <span>删除 {entry.protocol} {entry.port} 的台账记录？</span>
-                  <button type="button" className="secondary" disabled={busy(`delete:${entry.id}`)} onClick={() => setDeleteId(undefined)}>取消</button>
-                  <button type="button" className="danger" disabled={busy(`delete:${entry.id}`)} onClick={() => deleteEntry(entry.id)}>确认删除</button>
+          ) : pagedPortEntries.map((entry) => {
+            const url = `${base}/entries/${entry.id}`;
+            const deleting = `delete:${entry.id}` as const;
+            const rowBusy = writes.has(url) || busy(deleting);
+            return (
+              <div className="portInventoryRow" key={entry.id}>
+                <div className="portInventoryPort">
+                  <span>{entry.protocol}</span>
+                  <strong>{entry.port}</strong>
                 </div>
-              )}
-            </div>
-          ))}
+                <input
+                  aria-label={`${entry.protocol} ${entry.port} 端口用途`}
+                  aria-describedby={failures[entry.id] ? `purpose-error-${entry.id}` : undefined}
+                  maxLength={255}
+                  disabled={busy(deleting)}
+                  value={drafts[entry.id] ?? entry.purpose}
+                  onChange={(event) => {
+                    const purpose = event.currentTarget.value;
+                    setDrafts((current) => ({ ...current, [entry.id]: purpose }));
+                  }}
+                  onKeyDown={(event) => {
+                    if (event.nativeEvent.isComposing) return;
+                    if (event.key === "Escape" && drafts[entry.id] !== undefined) {
+                      event.preventDefault();
+                      // 已提交的请求不能撤销，但可撤回此后尚未提交的编辑。
+                      const sent = submitted.current.get(entry.id);
+                      if (sent) {
+                        setDrafts((current) => ({ ...current, [entry.id]: sent.purpose }));
+                        return;
+                      }
+                      clearFailure(entry.id);
+                      const purpose = event.currentTarget.value;
+                      setDrafts((current) => acknowledgePurpose(current, entry.id, purpose));
+                    }
+                    if (event.key === "Enter") event.currentTarget.blur();
+                  }}
+                  onFocus={() => setEditingId(entry.id)}
+                  onBlur={(event) => {
+                    setEditingId(undefined);
+                    savePurpose(entry, event.currentTarget.value);
+                  }}
+                  placeholder="填写用途"
+                />
+                <div className="portInventoryMeta">
+                  <strong>{entry.detected_process || portSourceLabel(entry.detected_source || entry.source)}</strong>
+                  {entry.detected_process && <small>{portSourceLabel(entry.detected_source || entry.source)}</small>}
+                </div>
+                <button
+                  type="button"
+                  className="iconButton portDelete"
+                  title="删除记录"
+                  aria-label={`删除 ${entry.protocol} ${entry.port} 记录`}
+                  aria-expanded={deleteId === entry.id}
+                  disabled={rowBusy}
+                  onClick={() => setDeleteId(deleteId === entry.id ? undefined : entry.id)}
+                >
+                  <Trash2 size={16} />
+                </button>
+                {failures[entry.id] && <div className="syncIssue" role="alert" id={`purpose-error-${entry.id}`}>
+                  {failures[entry.id]} 核对后可在用途框按回车重试，或按 Esc 撤销。
+                </div>}
+                {deleteId === entry.id && (
+                  <div className="portDeleteConfirm">
+                    <span>删除 {entry.protocol} {entry.port} 的台账记录？</span>
+                    <button type="button" className="secondary" disabled={busy(deleting)} onClick={() => setDeleteId(undefined)}>取消</button>
+                    <button type="button" className="danger" disabled={rowBusy} onClick={() => deleteEntry(entry)}>确认删除</button>
+                    {failures[deleting] && <div className="syncIssue" role="alert">{failures[deleting]}</div>}
+                  </div>
+                )}
+              </div>
+            );
+          })}
         </div>
         {filteredPortEntries.length > PAGE_SIZE && (
           <div className="portInventoryPagination">
@@ -325,16 +404,16 @@ export default function PortInventoryPanel({ nodeId, available, writes, execute,
               <button
                 type="button"
                 className="secondary"
-                disabled={currentPage <= 1}
-                onClick={() => { setPage(currentPage - 1); setDeleteId(undefined); }}
+                disabled={saving || currentPage <= 1}
+                onClick={() => changePage(currentPage - 1)}
               >
                 上一页
               </button>
               <button
                 type="button"
                 className="secondary"
-                disabled={currentPage >= pageCount}
-                onClick={() => { setPage(currentPage + 1); setDeleteId(undefined); }}
+                disabled={saving || currentPage >= pageCount}
+                onClick={() => changePage(currentPage + 1)}
               >
                 下一页
               </button>

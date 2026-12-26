@@ -41,12 +41,18 @@ type Props = {
   close: () => void;
 };
 
+function topologyDefault(node: NodeItem) {
+  return node.topology_endpoint === node.endpoint_ips[0] ? "" : node.topology_endpoint || "";
+}
+
 export default function NodeSettingsDialog({
   node, plan, controllerUrl, pending, run, saved, remove, upgrade, refreshPlan, copyCommand, installMimic, notify, close,
 }: Props) {
   const [page, setPage] = useState<Page>("node-info");
   const [endpoints, setEndpoints] = useState(() => nodeEndpointOptions(node));
   const [draft, setDraft] = useState("");
+  // 表单初值只在成功保存后更新，心跳和目录轮询不能重置手动输入。
+  const [topology, setTopology] = useState(() => topologyDefault(node));
   const [token, setToken] = useState("");
   const [confirm, setConfirm] = useState<"rotate-token" | "delete" | RetirementPreview | null>(null);
   const [typedName, setTypedName] = useState("");
@@ -105,8 +111,9 @@ export default function NodeSettingsDialog({
         method: "PATCH",
         body: JSON.stringify(nodeFormPayload(values, endpoints, node)),
       });
-      setEndpoints((items) => items === endpoints ? updated.endpoint_ips : items);
-      setDraft((value) => value === draft ? "" : value);
+      setEndpoints(updated.endpoint_ips);
+      setDraft("");
+      setTopology(topologyDefault(updated));
       saved(updated);
       notify("success", "节点信息已保存。");
     });
@@ -140,25 +147,25 @@ export default function NodeSettingsDialog({
             <button type="button" className="textButton" disabled={busy} onClick={previewRetirement}>查看退役选项</button>
           </div>}
           <Field label="节点名称">
-            <input name="name" placeholder="node-a" defaultValue={node.name} required />
+            <input name="name" placeholder="node-a" disabled={busy} defaultValue={node.name} required />
           </Field>
           <Field label="节点地域">
-            <input name="region" placeholder="例如广州或家庭网络" defaultValue={node.region || ""} />
+            <input name="region" placeholder="例如广州或家庭网络" disabled={busy} defaultValue={node.region || ""} />
           </Field>
           <Field label="入口地址" hint="其他节点通过这些地址连接本机。移除在用地址前，请先修改对应连接。" wide requiredMark>
-            <EndpointListInput value={endpoints} draft={draft} setDraft={setDraft} onChange={setEndpoints}
+            <EndpointListInput disabled={busy} value={endpoints} draft={draft} setDraft={setDraft} onChange={setEndpoints}
               placeholder="输入 IP 或域名，回车添加" onDuplicate={(endpoint) => notify("info", `已添加 ${endpoint}`)} />
           </Field>
           <Field label="固定内网 IPv4" hint="多个 /32 地址用逗号分隔，需自行配置节点系统。">
-            <input name="internal_ipv4s" defaultValue={(node.internal_ipv4s || []).join(", ")} placeholder="10.0.0.1/32" />
+            <input name="internal_ipv4s" disabled={busy} defaultValue={(node.internal_ipv4s || []).join(", ")} placeholder="10.0.0.1/32" />
           </Field>
           <Field label="拓扑展示地址" hint="仅用于展示，留空使用第一个入口地址。">
-            <EndpointSelect name="topology_endpoint" options={endpointOptionsFrom(null, endpoints, node.topology_endpoint)}
-              defaultValue={node.topology_endpoint === node.endpoint_ips[0] ? "" : node.topology_endpoint || ""}
+            <EndpointSelect name="topology_endpoint" disabled={busy} options={endpointOptionsFrom(null, endpoints, topology)}
+              defaultValue={topology}
               placeholder={endpoints[0] || "选择或输入展示地址"} />
           </Field>
           <Field label="GitHub 代理 URL" hint="下载 Agent 和插件时使用，留空直接访问 GitHub。" wide>
-            <input name="github_proxy_url" placeholder="https://gh-proxy.example.com/" defaultValue={node.github_proxy_url || ""} />
+            <input name="github_proxy_url" disabled={busy} placeholder="https://gh-proxy.example.com/" defaultValue={node.github_proxy_url || ""} />
           </Field>
           <button type="submit" disabled={busy}><Check size={16} />{pending("save") ? "保存中…" : "保存节点"}</button>
         </form>

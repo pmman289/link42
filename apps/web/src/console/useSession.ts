@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { api, ApiError, AUTH_EXPIRED_EVENT, authRequests, DEFAULT_CONTROLLER_URL } from "../api";
 import { formatUserError } from "../errors";
 import { loginFormRule, settingsFormRule } from "../formRules";
@@ -15,7 +15,8 @@ const fallback = { site_title: "Link42", site_logo_url: "/logo.png" };
 /** 只依赖 HttpOnly Cookie。验证会话后再挂载工作区，注销时卸载所有业务状态与草稿。 */
 export function useSession(clearNotices: () => void) {
   const notify = useNotify();
-  const { run, pending } = useOperations<"login" | "logout" | "settings">();
+  const { run, pending, reset } = useOperations<"login" | "logout" | "settings">();
+  const logoutRequest = useRef<AbortController | null>(null);
   const [session, setSession] = useState<Session>({ state: "checking" });
   const [loginError, setLoginError] = useState("");
   const [username, setUsername] = useState("pmman");
@@ -23,22 +24,22 @@ export function useSession(clearNotices: () => void) {
   const settings = useResource<ControllerSettings>(active ? "/api/settings" : null);
   const [brand, setBrand] = useState<BrandingSettings>(fallback);
 
-  const signOut = useCallback(() => {
+  const signOut = useCallback((resetRoute = true) => {
     authRequests.invalidate();
+    // 轮询可能先于改密或注销返回 401。立即释放登录入口，迟到的注销响应也不能清除新 Cookie。
+    reset();
+    logoutRequest.current?.abort();
+    logoutRequest.current = null;
     clearNotices();
     setLoginError("");
     setSession({ state: "signedOut" });
-    if (location.hash) history.replaceState(null, "", location.pathname + location.search);
-  }, [clearNotices]);
+    if (resetRoute && location.hash) history.replaceState(null, "", location.pathname + location.search);
+  }, [clearNotices, reset]);
 
   useEffect(() => {
     const controller = new AbortController();
-    const expire = () => {
-      // 初次打开时常见的未登录响应保留链接中的导航目标。
-      authRequests.invalidate();
-      clearNotices();
-      setSession({ state: "signedOut" });
-    };
+    // 初次打开时常见的未登录响应保留链接中的导航目标。
+    const expire = () => signOut(false);
     window.addEventListener(AUTH_EXPIRED_EVENT, expire);
     void api<{ authenticated: boolean; username: string | null }>("/api/auth/me", { signal: controller.signal })
       .then((result) => {
@@ -54,7 +55,7 @@ export function useSession(clearNotices: () => void) {
       controller.abort();
       window.removeEventListener(AUTH_EXPIRED_EVENT, expire);
     };
-  }, [clearNotices]);
+  }, [signOut]);
 
   useEffect(() => {
     if (session.state !== "signedOut") return;
@@ -95,7 +96,8 @@ export function useSession(clearNotices: () => void) {
 
   function logout() {
     void run("logout", async () => {
-      await api("/api/auth/logout", { method: "POST" });
+      logoutRequest.current = new AbortController();
+      await api("/api/auth/logout", { method: "POST", signal: logoutRequest.current.signal });
       signOut();
     });
   }

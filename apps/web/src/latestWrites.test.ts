@@ -41,3 +41,29 @@ it("写入失败不阻止后续拖动，退出登录时丢弃等待中的操作"
   await old;
   expect(save).toHaveBeenCalledTimes(1);
 });
+
+it("失焦当场上锁，同一用途的排队写入和其他端口全部结束后才允许离开", async () => {
+  const queue = new LatestWrites<string>();
+  const started = gate();
+  const finish = gate();
+  const sizes: number[] = [];
+  const unsubscribe = queue.subscribe(() => sizes.push(queue.size()));
+  const first = queue.save("purpose", async () => { started.open(); await finish.wait; });
+  expect(queue.size()).toBe(1);
+  expect(sizes).toEqual([1]);
+  await started.wait;
+  const last = queue.save("purpose", async () => { throw new Error("保存失败"); });
+  await queue.save("range", async () => {});
+  expect(sizes).toContain(2);
+  expect(queue.size()).toBe(1);
+  expect(sizes).not.toContain(0);
+  finish.open();
+  await first;
+  await expect(last).rejects.toThrow("保存失败");
+  expect(sizes.filter((size) => !size)).toHaveLength(1);
+  expect(queue.size()).toBe(0);
+  unsubscribe();
+  const count = sizes.length;
+  await queue.save("retry", async () => {});
+  expect(sizes).toHaveLength(count);
+});

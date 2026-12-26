@@ -54,6 +54,7 @@ export default function NodeWorkspacePanel({ node, open, back, retry }: Props) {
     saveConfig(config);
     void candidates.refresh(true);
     notify("success", `已导入 ${config.name}，当前仍为观察记录。`);
+    // 沿用导入时的弹窗入口。期间若已打开其他表单，仅刷新数据并通知。
     open({ kind: "wireguard", nodeId: node.id, configId: config.id });
   }
 
