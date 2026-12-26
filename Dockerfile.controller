@@ -62,10 +62,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     LINK42_INSTALL_ASSET_DIR=/opt/link42 \
     LINK42_CONFIG_DIR=/link42/config \
     FORWARDED_ALLOW_IPS=""
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends wireguard-tools \
-    && rm -rf /var/lib/apt/lists/* \
-    && groupadd --gid 10001 link42 \
+RUN groupadd --gid 10001 link42 \
     && useradd --uid 10001 --gid 10001 --home-dir /link42 --no-create-home --shell /usr/sbin/nologin link42 \
     && install -d -m 0700 -o 10001 -g 10001 /link42 /link42/data /link42/config
 RUN --mount=type=bind,from=controller-wheel,source=/wheels,target=/wheels \

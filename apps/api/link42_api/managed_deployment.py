@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
-import subprocess
+from base64 import b64encode
+from secrets import token_bytes
 
+from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 from fastapi import HTTPException
 from sqlalchemy.orm import Session
 
@@ -128,39 +130,19 @@ def require_managed_link_endpoints(
     return local_endpoint, peer_endpoint
 
 
-def run_wg_text(args: list[str], input_text: str | None = None) -> str:
-    """调用系统 wg 工具生成 WireGuard 密钥材料。"""
-
-    try:
-        completed = subprocess.run(
-            ["wg", *args],
-            input=input_text,
-            check=False,
-            text=True,
-            capture_output=True,
-            timeout=10,
-        )
-    except FileNotFoundError as exc:
-        raise HTTPException(status_code=500, detail="wireguard tool is not installed") from exc
-    except subprocess.TimeoutExpired as exc:
-        raise HTTPException(status_code=500, detail="wireguard tool timed out") from exc
-    if completed.returncode != 0:
-        raise HTTPException(status_code=500, detail="wireguard tool failed")
-    output = completed.stdout or ""
-    if len(output.encode("utf-8", errors="replace")) > 4096:
-        raise HTTPException(status_code=500, detail="wireguard tool returned too much output")
-    return output.strip()
-
-
 def generate_wireguard_keypair() -> tuple[str, str]:
-    """生成 WireGuard 私钥和公钥。"""
+    """生成与 wg genkey / pubkey 格式一致的 32 字节密钥对。"""
 
-    private_key = run_wg_text(["genkey"])
-    public_key = run_wg_text(["pubkey"], input_text=f"{private_key}\n")
-    return private_key, public_key
+    # wg genkey 在序列化前按 RFC 7748 第 5 节规范化私钥。公钥由密码库生成。
+    raw = bytearray(token_bytes(32))
+    raw[0] &= 248
+    raw[31] = (raw[31] & 127) | 64
+    private = X25519PrivateKey.from_private_bytes(bytes(raw))
+    public = private.public_key().public_bytes_raw()
+    return b64encode(raw).decode("ascii"), b64encode(public).decode("ascii")
 
 
 def generate_preshared_key() -> str:
-    """生成 WireGuard 预共享密钥。"""
+    """预共享密钥使用独立随机材料，保留全部 256 位。"""
 
-    return run_wg_text(["genpsk"])
+    return b64encode(token_bytes(32)).decode("ascii")

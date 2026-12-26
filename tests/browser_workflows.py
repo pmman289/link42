@@ -59,9 +59,6 @@ def panel(browser, monkeypatch, request, engine):
         monkeypatch.setattr(main, "app", browser.app)
         monkeypatch.setattr(main.settings, "web_dist_dir", str(dist))
         main.mount_web_panel()
-    keys = iter([("private-one", "public-one"), ("private-two", "public-two")])
-    monkeypatch.setattr("link42_api.routes.managed_links.generate_wireguard_keypair", lambda: next(keys))
-    monkeypatch.setattr("link42_api.routes.managed_links.generate_preshared_key", lambda: "test-shared")
     paired = getattr(request, "param", "paired") == "paired"
     if paired:
         register(browser, "杭州", "192.0.2.1", capabilities=["node_plugin.port_inventory"])

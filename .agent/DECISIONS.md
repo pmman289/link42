@@ -6,3 +6,10 @@
 4. 新增只读任务中心。运维人员要查清双端何时领取和执行，不应为此获取密钥、配置正文、命令原始输出或触发重复部署。
 5. 在 SQLite 显式事务内记录有序结构版本，首次识别历史库后再迁移。自动升级备份之外仍要求保留可配合旧版本恢复的原始离线快照。参考 [SQLAlchemy 的 SQLite 事务说明](https://docs.sqlalchemy.org/en/20/dialects/sqlite.html#transactions-with-sqlite-and-the-sqlite3-driver)、[SQLite 在线备份](https://sqlite.org/backup.html) 和 [外键检查](https://sqlite.org/pragma.html#pragma_foreign_key_check)。
 6. 浏览器通过临时回环地址访问真实主控与打包 Web。设备交互只以测试替身验证。依照工作区约束，不在宿主机运行被测安装器、独立脚本、CLI、Agent 或打包程序。
+7. 监测摘要改用每个目标的时间与主键索引，优先在数据库内取有界记录，然后按正序逐目标处理。两个端点可共用同一批查询，统计口径与详情保持一致。对比窗口排名、按索引全量读取和关联子查询后选定最后一种，限定验证平台为 SQLite。
+8. 默认构建路径按 [Docker 多阶段构建](https://docs.docker.com/build/building/multi-stage/) 分离 Web、主控 wheel、Agent 工具和发布资源校验。运行用户 10001，初始化布局依赖 [空卷预填充规则](https://docs.docker.com/engine/storage/volumes/)，已有卷升级必须先备份并校验所有权。
+9. Node 24 与浏览器回归使用固定 SHA 的 [checkout](https://github.com/actions/checkout/releases/tag/v7.0.1)、[setup-node](https://github.com/actions/setup-node/releases/tag/v7.2.0)、[setup-python](https://github.com/actions/setup-python/releases/tag/v7.1.0)。浏览器运行环境参考 [Playwright CI 说明](https://playwright.dev/python/docs/ci)。
+10. 发布资源以规范 USTAR 归档摘要绑定构建源码和缓存，按平台、工具和内容决定复用。验证入口 VERIFY_ONLY=1 不推送。安装脚本令牌默认由节点终端交互读取，支持受限权限文件和旧环境变量。
+11. 将 PATCH 的“可省略”和“允许 null”分开建模。通过 [Pydantic 的 SkipJsonSchema](https://pydantic.dev/docs/validation/latest/concepts/json_schema/#skipjsonschema-annotation) 排除仅用于识别缺省的 None 分支，实时验证器仍拒绝显式 null。
+12. 高频轮询先只读校验令牌，再以已确认的令牌摘要为条件更新心跳并锁定节点。仅非空队列预读索引，持锁复查任务身份、状态和能力。旧版 SQLite 使用写入后重查方案。超时检查在写锁内使用同一时间点，避免过期任务在等待期间越过截止时间。
+13. 控制器只需要生成 WireGuard 密钥。使用已依赖的 [cryptography X25519](https://cryptography.io/en/latest/hazmat/primitives/asymmetric/x25519/) 实现和系统随机源，私钥序列化与 [wg genkey](https://git.zx2c4.com/wireguard-tools/tree/src/genkey.c) 的[格式](https://git.zx2c4.com/wireguard-tools/tree/src/curve25519.h)一致。用 [RFC 7748 第 6.1 节](https://www.rfc-editor.org/rfc/rfc7748.html#section-6.1) 的公开向量及临时双节点 HTTP 请求验证。减少每次建链的五个外部进程及镜像依赖，执行节点仍使用系统工具。
