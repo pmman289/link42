@@ -90,7 +90,7 @@ def test_legacy_takeover_keeps_deployment_outcome_when_editor_changes_mode(panel
     button(panel, "刷新").click()
     dialog = select_interface(panel, 1)
     button(dialog, "接管导入配置").click()
-    expect(dialog.locator(".plan")).to_contain_text("草稿")
+    expect(dialog.locator(".plan")).to_contain_text("待确认")
     with panel.expect_response(write_to("/api/change-plans/1/confirm")) as sent:
         button(dialog, "确认执行").click()
     assert sent.value.ok

@@ -38,14 +38,22 @@ export default function PortInventoryPanel({
   const [drafts, setDrafts] = useState<Record<number, string>>({});
   const submitted = useRef(new Map<number, { purpose: string }>());
   const [failures, setFailures] = useState<Partial<Record<InventoryField, string>>>({});
-  const [portRangeStart, setPortRangeStart] = useState("");
-  const [portRangeEnd, setPortRangeEnd] = useState("");
+  const [savedRange, setSavedRange] = useState({ start: "", end: "" });
+  const [rangeDraft, setRangeDraft] = useState(savedRange);
+  const [manualDirty, setManualDirty] = useState(false);
   const [portSearch, setPortSearch] = useState("");
   const [page, setPage] = useState(1);
   const [portScanResults, setPortScanResults] = useState<PortScanResult[] | null>(null);
   const [partial, setPartial] = useState(false);
-  const dirty = !!(Object.keys(drafts).length || failures.range || failures.create);
+  const dirty = rangeDraft.start !== savedRange.start || rangeDraft.end !== savedRange.end
+    || manualDirty || Object.keys(drafts).length > 0;
   useLayoutEffect(() => onDirtyChange(dirty), [dirty, onDirtyChange]);
+
+  function acceptRange(setting: PortInventorySetting) {
+    const range = { start: String(setting.range_start ?? ""), end: String(setting.range_end ?? "") };
+    setSavedRange(range);
+    setRangeDraft(range);
+  }
 
   useEffect(() => {
     let cancelled = false;
@@ -57,8 +65,7 @@ export default function PortInventoryPanel({
       const data = await api<PortInventory>(base);
       if (cancelled) return;
       setEntries(data.entries);
-      setPortRangeStart(String(data.setting.range_start ?? ""));
-      setPortRangeEnd(String(data.setting.range_end ?? ""));
+      acceptRange(data.setting);
     }
     void load().catch((error) => {
       if (!cancelled && !(error instanceof StaleRequestError)) setLoadError(formatUserError(error));
@@ -111,7 +118,7 @@ export default function PortInventoryPanel({
 
   async function scan() {
     if (!available) return;
-    const range = parsePortRange(portRangeStart, portRangeEnd);
+    const range = parsePortRange(rangeDraft.start, rangeDraft.end);
     resetResults();
     const task = await execute(range);
     if (task?.status !== "succeeded" || !active.current) return;
@@ -122,9 +129,10 @@ export default function PortInventoryPanel({
   }
 
   async function saveRange() {
-    const range = parsePortRange(portRangeStart, portRangeEnd);
+    const range = parsePortRange(rangeDraft.start, rangeDraft.end);
     await writeInventory("range", `${base}/range`, "保存端口范围", async () => {
-      await api<PortInventorySetting>(`${base}/range`, { method: "PUT", body: JSON.stringify(range) });
+      const saved = await api<PortInventorySetting>(`${base}/range`, { method: "PUT", body: JSON.stringify(range) });
+      if (active.current) acceptRange(saved);
     });
     if (!active.current) return;
     notify("success", "端口范围已保存。");
@@ -134,6 +142,12 @@ export default function PortInventoryPanel({
   function resetResults() {
     setPortScanResults(null);
     setPartial(false);
+  }
+
+  function editRange(field: "start" | "end", value: string) {
+    clearFailure("range");
+    resetResults();
+    setRangeDraft((current) => ({ ...current, [field]: value }));
   }
 
   async function addEntry(entry: PortScanResult, manual = false) {
@@ -154,6 +168,12 @@ export default function PortInventoryPanel({
     });
   }
 
+  function editManualEntry(event: FormEvent<HTMLFormElement>) {
+    const form = new FormData(event.currentTarget);
+    clearFailure("create");
+    setManualDirty(form.get("protocol") !== "TCP" || !!form.get("port") || !!form.get("purpose"));
+  }
+
   function addManualEntry(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const element = event.currentTarget;
@@ -163,6 +183,7 @@ export default function PortInventoryPanel({
       const protocol = form.get("protocol") === "UDP" ? "UDP" : "TCP";
       await addEntry({ protocol, port: Number(form.get("port")), purpose: String(form.get("purpose") || "").trim() }, true);
       element.reset();
+      setManualDirty(false);
     });
   }
 
@@ -228,10 +249,10 @@ export default function PortInventoryPanel({
         </div>
         <div className="portInventoryRange">
           <Field label="起始端口" requiredMark>
-            <input disabled={rangeBusy} value={portRangeStart} onChange={(event) => { resetResults(); setPortRangeStart(event.currentTarget.value); }} placeholder="23000" inputMode="numeric" />
+            <input disabled={rangeBusy} value={rangeDraft.start} onChange={(event) => editRange("start", event.currentTarget.value)} placeholder="23000" inputMode="numeric" />
           </Field>
           <Field label="结束端口" requiredMark>
-            <input disabled={rangeBusy} value={portRangeEnd} onChange={(event) => { resetResults(); setPortRangeEnd(event.currentTarget.value); }} placeholder="23099" inputMode="numeric" />
+            <input disabled={rangeBusy} value={rangeDraft.end} onChange={(event) => editRange("end", event.currentTarget.value)} placeholder="23099" inputMode="numeric" />
           </Field>
           <div className="portInventoryActions">
             <button type="button" disabled={rangeBusy} onClick={() => run("range", saveRange)}>
@@ -300,7 +321,7 @@ export default function PortInventoryPanel({
           <input className="portInventorySearch" aria-label="搜索端口台账" value={portSearch} type="search" disabled={saving}
             onChange={(event) => { setPortSearch(event.currentTarget.value); changePage(1); }} placeholder="搜索端口、用途、来源" />
         </div>
-        <form className="portInventoryEntryForm" onSubmit={addManualEntry}>
+        <form className="portInventoryEntryForm" onChange={editManualEntry} onSubmit={addManualEntry}>
           <select name="protocol" disabled={busy("create")} defaultValue="TCP" aria-label="传输协议" title="选择该端口使用 TCP 还是 UDP">
             <option value="TCP">TCP</option>
             <option value="UDP">UDP</option>

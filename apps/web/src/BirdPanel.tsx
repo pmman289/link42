@@ -1,4 +1,4 @@
-import { createContext, lazy, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { createContext, lazy, useContext, useEffect, useId, useMemo, useRef, useState } from "react";
 import { Check, ChevronDown, ChevronRight, FileText, Folder, RefreshCw, Upload } from "lucide-react";
 import { Tree, type NodeRendererProps } from "react-arborist";
 import { AsyncPanel } from "./AsyncPanel";
@@ -123,6 +123,7 @@ function BirdTreeRow({ node, style }: NodeRendererProps<BirdTreeItem>) {
 }
 
 export default function BirdPanel({ available, theme, execute, notify, onDirtyChange, showError }: Props) {
+  const scopeId = useId();
   const [partialList, setPartialList] = useState(false);
   const [birdResources, setBirdResources] = useState<BirdResource[]>([]);
   const [birdDrafts, setBirdDrafts] = useState<BirdDrafts>({});
@@ -227,8 +228,9 @@ export default function BirdPanel({ available, theme, execute, notify, onDirtyCh
     if (!selected) return;
     const task = await run("validate", { resource_key: birdSelectedResource, content: selected.content });
     if (!task) return;
-    if (task.result?.valid === true) notify("success", "BIRD 配置校验通过。");
-    else showError(formatPluginTaskError(task, "BIRD 配置校验未通过"));
+    const scope = `本次只提交了 ${selected.resource.name}，其他文件使用节点上的版本。`;
+    if (task.result?.valid === true) notify("success", `BIRD 配置校验通过。${scope}`);
+    else showError(formatPluginTaskError(task, `BIRD 配置校验未通过。${scope}`));
   }
 
   async function save() {
@@ -259,13 +261,14 @@ export default function BirdPanel({ available, theme, execute, notify, onDirtyCh
         <button type="button" className="secondary" disabled={!available || !!pending} onClick={() => void refreshTree()}>
           <RefreshCw className={pending === "list" ? "spinning" : undefined} size={16} /> {pending === "list" ? "读取中" : "刷新配置树"}
         </button>
-        <button type="button" className="secondary" disabled={!available || !selected || !!pending} onClick={() => void validate()}>
+        <button type="button" className="secondary" aria-describedby={scopeId} disabled={!available || !selected || !!pending} onClick={() => void validate()}>
           <Check size={16} /> {pending === "validate" ? "校验中" : "校验"}
         </button>
-        <button type="button" disabled={!available || !dirty || !!pending} onClick={() => void save()}>
+        <button type="button" aria-describedby={scopeId} disabled={!available || !dirty || !!pending} onClick={() => void save()}>
           <Upload size={16} /> {pending === "apply_many" ? "保存中" : `保存并刷新${dirty ? ` (${changes.length})` : ""}`}
         </button>
       </div>
+      <small id={scopeId}>校验只提交当前文件，其他文件使用节点上的版本。保存并刷新会提交所有已修改的文件。</small>
       {partialList && <small role="status">配置树不完整，部分文件无法读取或超过上报限制。</small>}
       <div className="birdEditor">
         <aside className="birdFileManager" aria-label="BIRD 配置文件">

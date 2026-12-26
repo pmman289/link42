@@ -211,7 +211,11 @@ def test_scan_results_require_explicit_registration_by_protocol(panel, browser, 
     expect(purpose).to_have_value("杭州专线")
     start.fill("51001")
     expect(results).to_have_count(0)
-    page.keyboard.press("Escape")
+    with confirmation(page, "端口台账有未保存"):
+        page.keyboard.press("Escape")
+    expect(start).to_have_value("51001")
+    with confirmation(page, "端口台账有未保存", accept=True):
+        page.keyboard.press("Escape")
     button(page, "打开插件").click()
     expect(start).to_have_value("51000")
     expect(end).to_have_value("51999")
@@ -234,6 +238,56 @@ def test_scan_results_require_explicit_registration_by_protocol(panel, browser, 
     tasks.report(again, {"ports": [], "partial": True, "truncated": False})
     expect(dialog).to_contain_text("未列出的端口仍可能被占用")
     expect(dialog).to_contain_text("本次扫描未返回占用记录")
+
+
+def test_port_range_and_manual_entry_drafts_guard_plugin_navigation(panel):
+    page = panel
+    select_node(page, "上海")
+    button(page, "打开插件").click()
+    dialog = page.get_by_role("dialog", name="节点插件")
+    bird = dialog.get_by_role("tab", name=re.compile("BIRD"))
+    close = button(dialog, "关闭")
+    start = dialog.get_by_label("起始端口")
+    end = dialog.get_by_label("结束端口")
+    protocol = dialog.get_by_label("传输协议", exact=True)
+    port = dialog.get_by_label("端口号", exact=True)
+    purpose = dialog.get_by_label("端口用途", exact=True)
+
+    end.fill("23999")
+    with confirmation(page, "端口台账有未保存"):
+        bird.click()
+    expect(end).to_have_value("23999")
+    start.fill("23000")
+    protocol.select_option("UDP")
+    with confirmation(page, "是否立即扫描"):
+        button(dialog, "保存范围").click()
+        expect(button(dialog, "保存范围")).to_be_enabled()
+    # 保存范围不能顺带清除只改过协议的登记草稿。
+    with confirmation(page, "端口台账有未保存"):
+        close.click()
+    expect(protocol).to_have_value("UDP")
+    protocol.select_option("TCP")
+    purpose.fill("专线")
+    with confirmation(page, "端口台账有未保存"):
+        bird.click()
+    expect(purpose).to_have_value("专线")
+    purpose.clear()
+    port.fill("23001")
+    with confirmation(page, "端口台账有未保存"):
+        close.click()
+    expect(port).to_have_value("23001")
+    start.fill("23002")
+    button(dialog, "添加条目").click()
+    expect(dialog.get_by_label("TCP 23001 端口用途")).to_be_visible()
+    expect(port).to_have_value("")
+    # 登记成功也不能清除未保存的范围，手动改回已保存值后可直接离开。
+    with confirmation(page, "端口台账有未保存"):
+        bird.click()
+    start.fill("23000")
+    bird.click()
+    expect(bird).to_have_attribute("aria-selected", "true")
+    close.click()
+    expect(dialog).to_have_count(0)
 
 
 def bird_file(name, content):
@@ -347,13 +401,17 @@ def test_bird_validation_and_missing_versions_preserve_unconfirmed_file(panel, b
     save = button(dialog, "保存并刷新 (2)")
     expect(save).to_be_enabled()
     audit(page, axe_script, "bird-mobile-dark")
-    task = tasks.claim("validate", button(dialog, "校验").click, resource_key=key, content=invalid)
+    validate = button(dialog, "校验")
+    expect(validate).to_have_accessible_description(re.compile("校验只提交当前文件"))
+    expect(save).to_have_accessible_description(re.compile("保存并刷新会提交所有已修改的文件"))
+    task = tasks.claim("validate", validate.click, resource_key=key, content=invalid)
     expect(save).to_be_disabled()
     expect(editor).to_have_attribute("aria-readonly", "true")
     expect(editor).not_to_be_editable()
     tasks.report(task, {"valid": False, "resource_key": key, "check": {"returncode": 1, "stderr": "local.conf:1"}})
     failure = page.get_by_role("dialog", name="插件执行失败")
     expect(failure).to_contain_text("BIRD 配置校验未通过")
+    expect(failure).to_contain_text("本次只提交了 local.conf")
     expect(failure).to_contain_text("local.conf:1")
     button(failure, "知道了").click()
     expect(editor).to_be_editable()
@@ -362,6 +420,10 @@ def test_bird_validation_and_missing_versions_preserve_unconfirmed_file(panel, b
     editor.press("Control+a")
     page.keyboard.insert_text(second)
     expect(editor).to_have_text(second)
+    task = tasks.claim("validate", validate.click, resource_key=key, content=second)
+    tasks.report(task, {"valid": True, "resource_key": key})
+    expect(page.get_by_text("BIRD 配置校验通过。本次只提交了 local.conf，其他文件使用节点上的版本。")).to_be_visible()
+    expect(save).to_be_enabled()
     dialog.get_by_text("bird.conf *", exact=True).click()
     expect(editor).to_have_text(first)
     pending = {"resource_key": key, "base_sha256": local["sha256"], "content": second}
