@@ -1,695 +1,152 @@
 # Link42 测试指南
 
-本文给负责测试和 bug 修复的 Agent 使用。目标是说明应该跑哪些测试、如何按问题范围选择测试、哪些实机测试有风险，以及测试失败时如何定位。
-
-## 测试分层
-
-Link42 当前测试分为五层：
-
-```text
-Python 后端规则测试
-Python Agent 本机执行测试
-前端 Vitest 单元测试和 TypeScript/Vite 构建测试
-Docker 镜像构建测试
-实机/容器运行验证
-```
-
-优先级：
-
-1. 任何代码改动都至少跑相关单测和 `git diff --check`。
-2. 后端或 Agent 改动必须跑 Python 测试。
-3. 前端改动运行 `npm test --prefix apps/web` 和 `npm run build --prefix apps/web`。
-4. Dockerfile、构建脚本、依赖、静态资源路径改动必须构建镜像。
-5. 会写 `/etc/wireguard` 或操作 service 的改动，实机测试必须谨慎。
+从仓库根目录运行以下命令。先按改动范围复现问题，再运行常规回归和相关专项。完整的 CI 入口见 [Verification](../.github/workflows/security.yml)，各次执行的版本、结果及未验证范围见[验证记录](../.agent/TEST_REPORT.md)。
 
 ## 按执行环境选择用例
 
-会执行安装器、生成脚本或被测二进制的用例使用 `@pytest.mark.runs_artifact` 标记。同一模块全部属于此类时可使用 `pytestmark = pytest.mark.runs_artifact`。新增用例时也应按实际执行内容标记。标记用于筛选，pytest 默认仍收集并执行所有用例。
+**直接运行 `pytest` 会执行安装器、脚本和二进制用例。** 浏览器、跨版本迁移、性能和稳定性测试还需要显式指定文件。
 
-以下命令分别运行单元与进程内集成测试、仅列出需要隔离执行的用例。
-
-```bash
-.venv/bin/python -m pytest -q -m "not runs_artifact"
-.venv/bin/python -m pytest --collect-only -q -m runs_artifact
-```
-
-## 全量验证
-
-全量 pytest 包含执行脚本、安装器和二进制的用例。先遵守工作区对被测程序的隔离要求，再在允许执行这些用例的环境中从仓库根目录运行以下检查。隔离环境不可用时，可以单独运行下文的进程内测试，并记录遗漏范围。
-
-```bash
-.venv/bin/python -m pytest -q
-.venv/bin/python -m compileall apps/api apps/agent packages tests
-npm test --prefix apps/web
-npm run build --prefix apps/web
-git diff --check
-```
-
-预期：
-
-- `pytest` 全部通过。
-- `compileall` 无语法错误。
-- `npm test` 的前端单元测试通过。
-- `npm run build` 完成 TypeScript 检查和 Vite 构建。
-- `git diff --check` 无空白错误。
-
-## 进程内回归
-
-`tests/test_api_workflows.py` 通过 FastAPI 测试客户端串起主控初始化、登录、CSRF、节点注册、任务领取和结果上报。使用临时 SQLite 数据库和模拟的 Agent 请求。任务并发与依赖、手动部署、受管连接及存储迁移可以用下列组合复查。
-
-```bash
-.venv/bin/python -m pytest -q tests/test_api_workflows.py tests/test_task_lifecycle.py \
-  tests/test_wireguard_lifecycle.py tests/test_managed_link_lifecycle.py \
-  tests/test_web_sessions.py tests/test_storage_migration.py
-.venv/bin/python -m pytest -q tests/test_monitoring.py tests/test_port_inventory.py \
-  tests/test_import_scans.py tests/test_agent_reporting.py tests/test_agent_file_safety.py \
-  tests/test_bird_changes.py tests/test_openwrt_network.py tests/test_middleware_instances.py
-```
-
-各模块的风险、对应回归文件、查询计数口径和未覆盖场景见[项目审查记录](review-and-refactoring.md)。
-
-## 按范围选择测试
-
-### 后端业务规则
-
-涉及这些文件时：
-
-```text
-apps/api/link42_api/main.py
-apps/api/link42_api/models.py
-apps/api/link42_api/schemas.py
-apps/api/link42_api/database.py
-apps/api/link42_api/wireguard_service.py
-packages/link42_wireguard/
-```
-
-至少运行：
-
-```bash
-.venv/bin/python -m pytest tests/test_point_to_point_rules.py -q
-.venv/bin/python -m compileall apps/api packages tests
-git diff --check
-```
-
-建议补测试的位置：
-
-```text
-tests/test_point_to_point_rules.py
-```
-
-适合覆盖：
-
-- 节点在线/离线规则。
-- 导入扫描和 ImportCandidate 过滤。
-- 单 Peer 规则。
-- 受管连接双端一致性。
-- udp2raw 单向语义。
-- AllowedIPs 渲染。
-- Agent 版本能力门禁。
-- Agent 升级计划和任务创建。
-
-### Agent 本机执行
-
-涉及这些文件时：
-
-```text
-apps/agent/link42_agent/main.py
-apps/agent/link42_agent/system.py
-apps/agent/link42_agent/service_manager.py
-apps/agent/link42_agent/middleware.py
-apps/agent/link42_agent/upgrade.py
-apps/agent/link42_agent/client.py
-deploy/sh/link42-agent.sh
-```
-
-至少运行：
-
-```bash
-.venv/bin/python -m pytest tests/test_agent_system.py -q -m "not runs_artifact"
-.venv/bin/python -m compileall apps/agent packages tests
-git diff --check
-```
-
-要复查 OpenWrt 源码安装所用的 Python 3.9 兼容性，可在只装有 pytest 8 的独立 Python 3.9 环境中从源码运行以下组合。主控包需要 Python 3.11 及以上版本，单独验证。
-
-```bash
-python3.9 -m pytest -q -m "not runs_artifact" tests/test_agent_system.py \
-  tests/test_agent_file_safety.py tests/test_openwrt_network.py \
-  tests/test_wireguard_parser.py tests/test_upgrade_rollback.py
-```
-
-适合覆盖：
-
-- systemd/OpenRC/OpenWrt service manager 分支。
-- `wg-quick up/down` 幂等。
-- 写入配置前备份。
-- Agent 能力上报。
-- udp2raw systemd 配置生成。
-- Agent 自升级 URL 限制、dry-run、版本校验。
-
-### 前端
-
-涉及这些文件时：
-
-```text
-apps/web/src/
-apps/web/package.json
-apps/web/package-lock.json
-```
-
-至少运行：
-
-```bash
-npm test --prefix apps/web
-npm run build --prefix apps/web
-git diff --check
-```
-
-#### 用浏览器验证页面与主控接口
-
-构建前端后，显式运行 [browser_workflows.py](../tests/browser_workflows.py)。这组用例使用 Playwright 的 Python 包，独立于默认的 pytest 收集范围。默认浏览器为 Chromium。已有可用的 Chromium 时可设置 `LINK42_TEST_CHROMIUM` 指向浏览器文件，跳过浏览器安装步骤。
-
-```bash
-.venv/bin/python -m pip install playwright
-.venv/bin/python -m playwright install chromium
-npm run build --prefix apps/web
-.venv/bin/python -m pytest -q tests/browser_workflows.py
-```
-
-如需复测 Firefox 和 WebKit，先准备相应的系统依赖，再安装浏览器并通过 `LINK42_TEST_BROWSER` 选择引擎。
-
-```bash
-.venv/bin/python -m playwright install firefox webkit
-LINK42_TEST_BROWSER=firefox .venv/bin/python -m pytest -q tests/browser_workflows.py
-LINK42_TEST_BROWSER=webkit .venv/bin/python -m pytest -q tests/browser_workflows.py
-```
-
-每项用例独立创建浏览器上下文，复用 [http_fixtures.py](../tests/http_fixtures.py) 的临时 SQLite、测试账号和模拟节点。主控在测试进程内临时监听 `127.0.0.1` 的随机端口，返回构建好的页面、静态资源和 API 数据。浏览器自行处理 Cookie，前端负责发送 CSRF 头。WireGuard 密钥生成使用测试替身，部署只检查任务创建，不运行 Agent。
-
-覆盖首次接入、设置回读、令牌轮换、WireGuard 和 GRE 双端创建、分方向监测、手动接口及 Peer 保存、部署预览与确认、端口台账和退出登录。
-
-#### 其他浏览器场景
-
-复杂 UI 问题也可使用仓库的 Playwright 脚本环境验证。该环境复用 npm 包和 Chromium 缓存。
-
-首次在本机准备 Playwright：
-
-```bash
-scripts/e2e/bootstrap-playwright.sh
-```
-
-默认缓存位置：
-
-```text
-Playwright npm runtime: ~/.cache/link42/e2e
-Chromium browser cache: ~/.cache/ms-playwright
-```
-
-之后运行任意 Playwright 脚本：
-
-```bash
-scripts/e2e/run-playwright.sh /tmp/link42-e2e/my-ui-test.js
-```
-
-脚本里可直接使用：
-
-```js
-const { chromium } = require("playwright");
-```
-
-建议使用临时 SQLite 和默认前端 API 推断端口，避免污染真实数据：
-
-```bash
-LINK42_DATABASE_URL=sqlite:////tmp/link42-e2e-api.db \
-  .venv/bin/uvicorn link42_api.main:app --host 127.0.0.1 --port 8000 --no-access-log
-
-npm run dev --prefix apps/web -- --host 127.0.0.1 --port 5173
-```
-
-Playwright 脚本建议覆盖：
-
-- 登录过期后是否立刻回登录页。
-- 节点设置弹窗是否能轮换 token，并确认新 token 只展示一次、旧 token 立即失效。
-- 导入 wg-quick 后是否不会重复出现可导入项。
-- 导入为受管连接时新弹窗是否在最前可操作。
-- Endpoint 控件是否支持下拉选择和直接输入。
-- udp2raw 开启后是否只要求服务端侧 WireGuard ListenPort。
-- udp2raw server 对外地址和监听地址是否拒绝域名，只允许 IP。
-- udp2raw 开启后，上方被接管的 Endpoint 参数是否不可编辑。
-- 监听端口为空时前端和后端是否都允许。
-- 链路监测摘要是否可点击，弹窗是否回显目标 IP，图表是否渲染，窗口切换是否可用。
-
-改动布局、异步请求或表单时，再检查以下场景。
-
-| 场景 | 复核方法 |
+| 目标 | 执行环境与边界 |
 | --- | --- |
-| 网络概览 | 分别用空列表、离线节点、长名称、IPv6 和多条并行链路。切换 320、390、850、851、1366、1920 像素宽度和明暗主题，检查页面横向滚动、拓扑控制条、节点及标签遮挡。 |
-| 拓扑布局 | 连续拖动同一节点，推迟第一次保存响应，再还原布局。确认最后一次修改生效，切换全屏和普通模式后位置一致。 |
-| 监测读数 | 使用含丢包、尖峰和中断的 20,000 个样本。用方向键查看原始读数。延迟返回较早时间窗口的请求，确认曲线和摘要仍对应最新选择。 |
-| 降级与重试 | 分别让首页、设置、连接详情首次返回 503。确认出现重试入口，未加载的数据无法被默认值覆盖，关闭弹窗后到达的响应不会打开旧表单。 |
-| 连接配置 | 关闭含未填必填项的中间层，确认能保存直连配置。重新启用时检查草稿，切换模式后核对手填 MTU 和值为 0 的保活间隔。 |
-| 并发编辑 | 保存期间继续修改手动接口、端口用途或 BIRD 文件。校验后输入的内容仍在，第一轮保存完成时不会误报全部已保存。 |
-| 键盘导航 | 只用键盘搜索节点、打开配置、进入嵌套对话框并逐级关闭。确认焦点回到触发控件，在端口用途输入框中按 Esc 只撤销当前编辑。 |
+| 单元、API、数据库和节点逻辑 | 在干净的开发环境选择 `-m 'not runs_artifact'`。使用临时 SQLite、模拟的节点操作和回环 TLS。少数 `python_helper` 用例在带超时的子解释器中运行内联 Python 单测。 |
+| Web 联调 | [Python Playwright](#用浏览器验证页面与主控接口) 访问打包页面与回环 HTTP 主控。浏览器真实处理 Cookie 和请求，节点与任务回执由测试夹具提供。 |
+| 安装器、升级脚本、打包产物和完整镜像 | CI 的 `artifacts` 作业使用一次性托管环境。工作区内按隔离规则将被测程序提交给 Hyper-V SYSTEM broker。 |
+| 节点服务与数据面 | 只用[授权的独立实验环境](../scripts/real-e2e/README.md)。这些操作可能写入网络配置、修改接口或启动系统服务。 |
 
-测试结束后清理临时进程、数据库和脚本输出，不要清理持久 Playwright 缓存：
+工作区要求使用 `hyperv-test-executables` 时，向 broker 提交规范产物路径，默认断网。仅明确需要网络时使用获准的网络配置。broker 或虚拟机不可用时，记录受阻用例，保留其余检查结果，禁止改在宿主机运行。
 
-```bash
-rm -rf /tmp/link42-e2e /tmp/link42-e2e-api.db
-```
+使用专用检出和全新虚拟环境，排除旧的 `.env`、部署环境变量、业务数据库、凭据及运行卷。[测试夹具](../tests/conftest.py) 在导入主控前设置临时库、配置目录与测试密钥，并拦截意外的进程和外部连接。它只保护相应测试，无法替代系统隔离。新增会运行被测程序的用例应标记 `@pytest.mark.runs_artifact`，整份文件都符合时可用 `pytestmark = pytest.mark.runs_artifact`。
 
-### 跨机器真实 E2E 环境
+## 常规回归
 
-针对 mimic、udp2raw、Agent 安装/卸载这类必须看真实进程、systemd、`/etc/wireguard` 和数据面的测试，优先使用仓库内沉淀的跨机器脚本：
+以下示例使用 Linux、Bash、Python 3.12 和 Node.js 24。依赖安装、包构建和依赖审计可能访问软件源，请在获准的构建环境中完成。CI 另用 Python 3.11、3.12、3.13 分别安装 `.[dev]` 验证主套件。
 
 ```bash
-scripts/real-e2e/up.sh
-scripts/real-e2e/status.sh
-scripts/real-e2e/down.sh
+python3.12 -m venv .venv
+source .venv/bin/activate
+python -m pip install --require-hashes --only-binary=:all: -r deploy/controller.lock
+python -m pip install '.[dev]' pip-audit
+python -m pip check
+npm ci --prefix apps/web
 ```
-
-默认测试拓扑是：
-
-```text
-主控：本机
-本机 Agent：本机
-远端 Agent：ssh vpstest
-本机入口：192.168.123.20
-远端入口：172.20.177.22
-```
-
-首次使用先复制配置：
 
 ```bash
-cp scripts/real-e2e/env.example /tmp/link42-real-e2e.env
-```
-
-按实际测试接口补充清理名单，例如：
-
-```bash
-LINK42_REAL_LOCAL_WG_IFACES="l42mim0 l42u2r0"
-LINK42_REAL_REMOTE_WG_IFACES="l42mim1 l42u2r1"
-LINK42_REAL_LOCAL_MIMIC_IFACES="enp3s0"
-LINK42_REAL_REMOTE_MIMIC_IFACES="enp1s0"
-```
-
-启动：
-
-```bash
+python -m ruff check apps packages tests scripts
+python -m mypy
+python -m build --wheel
+python -m pytest -q -m 'not runs_artifact'
+python -m pytest --collect-only -q -m runs_artifact
+npm test --prefix apps/web
 npm run build --prefix apps/web
-scripts/real-e2e/up.sh
-```
-
-脚本会：
-
-- 启动临时 SQLite 主控，数据库和日志位于 `/tmp/link42-real-e2e`。
-- 创建本机和远端两个节点。
-- 本机直接运行当前源码 Agent。
-- 把当前 `apps/agent` 和 `packages` 打包到远端，并用远端 `python3` 启动 Agent。
-- 等待两个节点 online。
-
-真实 E2E 运行目录会写入专用标记；启动和清理脚本拒绝复用或删除没有
-Link42 标记的非空目录，`state.env` 仅以当前用户可读权限保存临时令牌。
-
-查看状态：
-
-```bash
-scripts/real-e2e/status.sh
-```
-
-清理：
-
-```bash
-scripts/real-e2e/down.sh
-```
-
-如果本轮测试通过主控安装了 mimic 包，并希望恢复到未安装状态：
-
-```bash
-LINK42_REAL_PURGE_MIMIC=1 scripts/real-e2e/down.sh
-```
-
-注意：
-
-- 清理脚本只删除配置里列出的 WireGuard 测试接口和 mimic bind interface 配置，避免误删现场。
-- Link42 udp2raw 测试资产和服务模板会按 Link42 路径清理。
-- 不要把生产接口名写进 `LINK42_REAL_*_WG_IFACES`。
-
-### Docker 和发布
-
-涉及这些文件时：
-
-```text
-Dockerfile.controller
-.dockerignore
-scripts/controller/
-scripts/agent/
-deploy/docker-compose.yml
-```
-
-至少运行：
-
-```bash
-scripts/agent/prepare-release-assets.sh
-IMAGE_TAG=test-local scripts/controller/build-image.sh
-docker run --rm -p 8000:8000 pmman/link42:test-local sh -c 'ls -la /opt/link42 && ls -la /opt/link42/releases/agent'
-```
-
-若要推送 DockerHub，按：
-
-```text
-docs/release-build-and-push.md
-```
-
-执行完整流程。
-
-## 实机测试注意事项
-
-用户已授权测试/修复 Agent 在本机搭建真实开发测试环境。测试目标不是只跑 dry-run，而是用最新开发环境启动主控、真实本机 Agent、真实 `/etc/wireguard` 和 `wg-quick` 做冒烟验证；开发主控数据库可以随测随删，但测试脚本必须清理自己制造的脏数据。
-
-### 持久 Docker 双节点环境
-
-为了验证 udp2raw 这类跨节点链路，已创建两个持久化 Docker 节点容器，模拟两台独立机器：
-
-```text
-Docker image: link42-node-smoke:latest
-Docker network: link42-smoke-net
-Subnet: 172.31.42.0/24
-Node A container: link42-node-a
-Node A IP: 172.31.42.11
-Node B container: link42-node-b
-Node B IP: 172.31.42.12
-Workspace mount in containers: /workspace/link42
-```
-
-容器以 `--privileged --cgroupns=host` 运行，内部有 systemd、wireguard-tools、iproute2、tcpdump、curl、Python 依赖，可以真实执行：
-
-```text
-wg-quick up/down
-systemctl start/stop link42-udp2raw-*.service
-tcpdump 抓容器间 udp2raw 流量
-python -m link42_agent.main
-```
-
-建议主控仍跑宿主机最新开发代码，监听 `0.0.0.0:18046`。容器通过 Docker bridge 网关访问主控：
-
-```text
-Controller from host: http://127.0.0.1:18046
-Controller from containers: http://172.31.42.1:18046
-```
-
-容器管理命令：
-
-```bash
-docker ps --filter name=link42-node
-docker exec -it link42-node-a bash
-docker exec -it link42-node-b bash
-docker restart link42-node-a link42-node-b
-```
-
-重建环境：
-
-```bash
-docker network create --subnet 172.31.42.0/24 link42-smoke-net
-docker run -d --name link42-node-a --hostname link42-node-a --privileged --cgroupns=host \
-  --network link42-smoke-net --ip 172.31.42.11 \
-  -v /sys/fs/cgroup:/sys/fs/cgroup:rw \
-  -v /root/repo/link42:/workspace/link42 \
-  link42-node-smoke:latest
-docker run -d --name link42-node-b --hostname link42-node-b --privileged --cgroupns=host \
-  --network link42-smoke-net --ip 172.31.42.12 \
-  -v /sys/fs/cgroup:/sys/fs/cgroup:rw \
-  -v /root/repo/link42:/workspace/link42 \
-  link42-node-smoke:latest
-```
-
-注意：这两个容器是测试资产，默认保留；测试脚本只清理容器内部的测试接口、Agent 进程、udp2raw 服务和临时配置，不要随手 `docker rm`。
-
-约束：
-
-- 可以使用开发环境主控和临时 SQLite 数据库，测试前后清理测试数据。
-- 可以直接使用本机 `/etc/wireguard`，但只允许操作测试专用接口名前缀，例如 `l42smoke*`。
-- 可以用 `127.0.10.1`、`127.0.10.2` 作为两个本机节点 Agent 的入口地址，避免连接外部节点。
-- 不要修改或删除非测试接口和配置；当前机器可能已有真实接口，例如 `wg46747`。
-- Agent 长跑必须后台启动并记录 PID/日志，测试结束后清理进程、接口、配置文件和临时数据库。
-- 可以把测试得到的新要点写回 `docs/`，方便后续上下文恢复。
-
-固定真实冒烟工作流：
-
-```bash
-scripts/smoke-real-local.sh
-```
-
-该脚本会启动开发主控到 `127.0.0.1:18042`，创建两个节点和两个本机 Agent，生成两条 `l42smoke*` WireGuard 配置，走真实 apply/start/status/stop/delete 链路，并在退出时清理测试接口和配置。
-
-Agent 真实模式会写系统配置并操作网络：
-
-```text
-/etc/wireguard
-wg
-wg-quick
-systemctl
-rc-service
-uci
-ifup / ifdown
-iptables
-```
-
-不要在用户真实机器上随意执行破坏性测试。
-
-风险较低的实机检查：
-
-```bash
-link42-agent --version
-systemctl status link42-agent
-journalctl -u link42-agent --no-pager -n 80
-wg --version
-wg-quick --version
-ls -la /etc/wireguard
-```
-
-风险较高，需要用户明确同意：
-
-```bash
-wg-quick up <iface>
-wg-quick down <iface>
-systemctl restart link42-agent
-systemctl restart wg-quick@<iface>
-rm /etc/wireguard/<iface>.conf
-uci commit network
-ifdown <iface>
-ifup <iface>
-```
-
-OpenWrt/家庭路由器测试尤其谨慎，不要破坏用户现有网络。
-
-OpenWrt udp2raw/faketcp 检查重点：
-
-- Link42 不应插入 `iptables -I INPUT -p tcp --dport <server_listen_port> -j DROP` 这类 direct DROP 规则；这会吞掉 faketcp SYN。
-- OpenWrt/procd 后端只应启动 udp2raw，并由 udp2raw 自身 `-a` 处理必要规则。
-- OpenWrt 作为 udp2raw server 时，测试前确认用户已在实际入口 zone 手动放行 `server_listen_port` 对应 TCP 端口。
-- 若 client 日志持续 `rst==1`，检查是否存在错误的 direct DROP/ACCEPT 顺序、udp2raw 自身自动规则、上游 NAT/端口转发和入口 zone。
-- 若 client 无 RST 但无握手，检查 zone 放行、上游 NAT/端口转发、server 监听地址和抓包入站情况。
-
-Linux mimic 检查重点：
-
-- Agent 版本应为 `0.5.2` 或更高；`0.5.0` 生成过错误 mimic 配置，`0.5.1` 安装依赖和配置文件权限处理不完整，均不应用于运行 mimic。
-- 未安装 mimic 时只应上报 `middleware.install.mimic`，不应上报 `middleware.mimic`。
-- mimic 半安装状态，例如 `dpkg-query` 显示 `iU`、`iF`，或缺少 `mimic` 用户、`mimic@.service`、`modinfo mimic` 失败时，不应上报 `middleware.mimic`。
-- 安装任务应使用 GitHub latest release，并能通过节点配置的 GitHub 代理下载。
-- 安装任务应预装 `dkms`、`dwarves`、`bubblewrap`，并按顺序尝试 `linux-headers-$(uname -r)`、cloud kernel 对应 headers、发行版通用 headers；精确 headers 不存在时不应提前中断，最终以 mimic runtime health 判断 DKMS/module 是否可用。
-- 安装失败后 `agent_platform.has_mimic` 应为 false；如仅有二进制但健康检查不通过，只能看到 `mimic_binary_present=true`。
-- `/etc/mimic/<iface>.conf` 不应包含 `ingress_ifname`、`egress_ifname`、`handshake_interval`、`keepalive_interval`。
-- mimic filter 应为官方格式，例如 `filter = remote=203.0.113.20:51821`；IPv6 应为 `filter = remote=[2001:db8::20]:51821`。
-- 启用 mimic 的受管连接 Endpoint 必须是 IP 字面量；域名应在主控侧 400 拒绝。
-- mimic 不应把 WireGuard Endpoint 改成 `127.0.0.1`，应保持真实端点。
-
-## Dry Run
-
-Agent 支持：
-
-```bash
-LINK42_AGENT_DRY_RUN=1
-```
-
-dry-run 适合验证任务 payload 和控制流，但不能完全代表真实 service manager 行为。
-
-本地运行示例：
-
-```bash
-LINK42_SERVER_URL=http://127.0.0.1:8000 \
-LINK42_NODE_ID=1 \
-LINK42_AGENT_TOKEN=l42agent_xxx \
-LINK42_WIREGUARD_DIR=/tmp/link42-wireguard \
-LINK42_AGENT_DRY_RUN=1 \
-.venv/bin/python -m link42_agent.main
-```
-
-不要把 Agent 前台跑在会话里长时间阻塞。需要后台运行时使用 `setsid` 或 systemd。
-
-## 手工 API 验证
-
-未登录状态：
-
-```bash
-curl -i http://127.0.0.1:8000/api/auth/me
-```
-
-返回 401 是正常的。
-
-Agent release manifest：
-
-```bash
-curl -fsS http://127.0.0.1:8000/api/agent/releases
-```
-
-健康检查：
-
-```bash
-curl -fsS http://127.0.0.1:8000/api/health
-```
-
-Web 登录 API 需要真实密码。初次启动密码会输出在 Docker 日志：
-
-```bash
-docker logs link42 --tail=120
-```
-
-## 测试数据库
-
-默认 SQLite：
-
-```text
-link42.db
-```
-
-Docker 内默认：
-
-```text
-/link42/data/link42.db
-```
-
-不要主动删除用户数据库，除非用户明确要求清空重测。
-
-如果需要隔离测试数据库，使用环境变量：
-
-```bash
-LINK42_DATABASE_URL=sqlite:////tmp/link42-test.db \
-.venv/bin/uvicorn link42_api.main:app --host 0.0.0.0 --port 8000
-```
-
-测试完成后再删除 `/tmp/link42-test.db`。
-
-## 前后端本地联调
-
-启动 API：
-
-```bash
-.venv/bin/uvicorn link42_api.main:app --host 0.0.0.0 --port 8000 --no-access-log
-```
-
-隔离 API smoke test 推荐用随机端口和临时库：
-
-```bash
-LINK42_DATABASE_URL=sqlite:////tmp/link42-smoke.db \
-.venv/bin/uvicorn link42_api.main:app --host 127.0.0.1 --port 18000 --no-access-log
-```
-
-启动前端：
-
-```bash
-npm run dev --prefix apps/web -- --host 0.0.0.0 --port 5173
-```
-
-或构建后预览：
-
-```bash
-npm run build --prefix apps/web
-npm run preview --prefix apps/web -- --host 0.0.0.0 --port 5173
-```
-
-## 失败定位
-
-### pytest 失败
-
-先看失败测试名和断言。常见定位：
-
-```bash
-.venv/bin/python -m pytest tests/test_point_to_point_rules.py::test_name -q -vv
-.venv/bin/python -m pytest tests/test_agent_system.py::test_name -q -vv
-```
-
-不要为了让测试过而删除关键断言。先判断断言是不是表达了真实业务约束。
-
-### TypeScript/Vite 构建失败
-
-常见原因：
-
-- 新增 type 未定义。
-- nullable 字段未处理。
-- React state 类型不匹配。
-- 表单字段读出来是 `FormDataEntryValue | null`，需要显式转换。
-
-命令：
-
-```bash
-npm run build --prefix apps/web
-```
-
-### Docker 构建失败
-
-常见原因：
-
-- `.dockerignore` 把需要的目录排除了。
-- `dist/controller-agent-releases` 未准备。
-- npm/pip 下载失败。
-- Dockerfile COPY 路径不存在。
-
-先执行：
-
-```bash
-scripts/agent/prepare-release-assets.sh
-ls -la dist/controller-agent-releases
-IMAGE_TAG=test-local scripts/controller/build-image.sh
-```
-
-## 回归测试清单
-
-修复 bug 后，根据影响范围至少勾选相关项：
-
-- 登录、登出、token 过期回登录页。
-- 节点创建、编辑、删除、轮换 token。
-- Agent 注册、心跳、离线判断。
-- 手动 WireGuard 配置创建、保存 Peer、生成部署计划。
-- AllowedIPs 渲染存在且正确。
-- `Table = off` 默认行为。
-- `ListenPort` 空值允许。
-- 导入扫描不会重复显示已导入接口。
-- 非管理导入配置删除只删观察记录。
-- 导入为受管连接时必须选择对端覆盖项。
-- 受管连接创建、编辑、启动、停止、删除双端一致。
-- udp2raw 只要求 server 侧 WireGuard ListenPort。
-- udp2raw client 本地监听 UDP，连接 server IP:port；server 再转回本机 WireGuard UDP。
-- udp2raw IP 参数不能填域名。
-- Agent 升级计划：旧 Agent 显示手动命令，新 Agent 可创建 self-upgrade 任务。
-- Docker 主控启动后 `/api/agent/releases` 可访问。
-
-## 提交前检查
-
-```bash
-git status --short
-git diff --stat
 git diff --check
+git diff --cached --check
 ```
 
-不应提交：
+确认 Ruff、mypy、wheel 构建、pytest、Vitest、TypeScript 和 Vite 分别成功。`--collect-only` 只列出待隔离执行的用例。CI 还运行以下检查，脚本用途见[脚本索引](../scripts/README.md)。
 
-```text
-dist/
-build/
-apps/web/dist/
-.pytest_cache/
-__pycache__/
-link42.db
+```bash
+bash scripts/security/scan-secrets.sh
+bash scripts/check-shell-syntax.sh
+shellcheck scripts/security/scan-secrets.sh scripts/release-all.sh deploy/sh/link42-agent.sh \
+  udp2raw_sh/udp2raw.sh scripts/agent/*.sh scripts/controller/*.sh scripts/lib/release.sh
+docker compose --env-file /dev/null -f deploy/docker-compose.yml config --quiet
+docker buildx build --check -f Dockerfile.controller .
+pip-audit --require-hashes --disable-pip -r deploy/controller.lock
+npm audit --prefix apps/web --audit-level=high
 ```
 
-如果只负责测试，不改代码，可以只提交测试文档或测试补充；如果没有文件变化，不需要提交。
+## 按改动定位回归
+
+下表文件均在 `tests/` 下。单独指定文件仍保留标记筛选，例如复查手动 Peer 的部署计划和任务回执。
+
+```bash
+python -m pytest -q -m 'not runs_artifact' -x --tb=short \
+  tests/test_api_workflows.py::test_http_manual_peer_plan_and_task_roundtrip
+```
+
+| 改动 | 优先检查的用例 | 关键行为 |
+| --- | --- | --- |
+| 登录、权限与反代 | `test_security.py`、`test_web_sessions.py`、`test_control_permissions.py`、`test_control_proxy.py` | 限流、过期和撤销、Cookie 与 CSRF、第三方查询隔离 |
+| API 与兼容性 | `test_api_workflows.py`、`test_openapi_compatibility.py`、`test_operations.py` | 节点注册、任务领取与回报、旧路径及字段兼容、任务摘要脱敏 |
+| 节点与任务 | `test_node_retirement.py`、`test_polling_transactions.py`、`test_task_lifecycle.py`、`test_agent_transport.py` | 退役影响、并发领取、超时与重复回执、TLS 断连后的恢复 |
+| 手动配置与导入 | `test_point_to_point_rules.py`、`test_wireguard_lifecycle.py`、`test_import_scans.py`、`test_import_paths.py` | 单 Peer、AllowedIPs、默认 `Table = off`、空监听端口、改名、重复扫描、撤销观察记录和覆盖确认 |
+| 双端连接与中间层 | `test_connection_paths.py`、`test_wireguard_keys.py`、`test_managed_link_lifecycle.py`、`test_middleware_instances.py` | IPv4 与 IPv6、WireGuard 与 GRE、两端角色、实例归属、任务顺序和部分失败 |
+| 监测和节点插件 | `test_monitoring.py`、`test_control_monitoring.py`、`test_port_inventory.py`、`test_bird_changes.py` | 目标切换、丢包与迟到样本、端口登记、BIRD 文件版本和回退 |
+| 节点平台和升级 | `test_agent_system.py`、`test_node_runtime*.py`、`test_openwrt_network.py`、`test_upgrade_rollback.py` | 能力门禁、凭据与文件权限、未确认回执、配置备份、失败恢复 |
+| 部署与安装 | `test_install_contract.py`、`test_release_contract.py`、`test_controller_downloads.py`、`test_lab_contract.py` | 模板、发布清单、文件摘要、下载权限和实验清理范围 |
+
+复查 OpenWrt 源码版的最低 Python 版本时，使用独立的 Python 3.9 虚拟环境，只安装 pytest 8。显式列出节点测试文件。`test_node_runtime_contract.py` 还导入主控模型和 SQLAlchemy，由 Python 3.11 及以上的主套件执行。
+
+```bash
+agent_venv=$(mktemp -d)
+python3.9 -m venv "$agent_venv"
+"$agent_venv/bin/python" -m pip install 'pytest>=8,<9'
+"$agent_venv/bin/python" -m pytest -q -m 'not runs_artifact' \
+  tests/test_agent_system.py tests/test_agent_file_safety.py \
+  tests/test_node_runtime.py tests/test_node_runtime_files.py \
+  tests/test_node_runtime_ports.py tests/test_node_runtime_upgrade.py \
+  tests/test_upgrade_rollback.py tests/test_wireguard_parser.py tests/test_udp2raw_wrapper.py
+```
+
+## 用浏览器验证页面与主控接口
+
+使用上文的 Python 3.12 环境。CI 在 Ubuntu 安装 `fonts-noto-cjk`，通过 Playwright 安装浏览器和系统依赖。`--with-deps` 会调用系统包管理器，应在可丢弃的构建环境中使用。已预装依赖时可省略该选项。无需另起 Vite、主控或 Agent。
+
+```bash
+python -m pip install '.[dev,browser]'
+python -m playwright install --with-deps chromium firefox webkit
+npm ci --prefix apps/web
+npm run build --prefix apps/web
+```
+
+```bash
+(
+  set -e
+  for engine in chromium firefox webkit
+  do
+    LINK42_TEST_BROWSER="$engine" LINK42_TEST_DISTRIBUTION=1 \
+      python -m pytest -q -m 'not runs_artifact' -o pythonpath="" \
+      tests/browser_*.py tests/visual_workflows.py
+  done
+)
+```
+
+`-o pythonpath=""` 关闭 pytest 的源码路径注入。`LINK42_TEST_DISTRIBUTION=1` 让首次安装用例检查主控来自当前安装环境。修改后端后重新安装包，修改 Web 后重新构建。只复测一个引擎时将循环列表缩为该引擎。已有兼容 Chromium 时可通过 `LINK42_TEST_CHROMIUM` 指定其绝对路径。旧的 [Node 手写脚本](../scripts/e2e/README.md) 使用独立的 npm 运行环境。
+
+| 文件 | 复核范围 |
+| --- | --- |
+| `browser_bootstrap.py` | 从空目录初始化、错误密码、首次登录、改密、旧会话失效和重启回读 |
+| `browser_workflows.py`、`browser_web_forms.py` | 首个节点、令牌与安装命令分离、退役、连接与监测、手动部署、导入确认、并发编辑和退出登录 |
+| `browser_plugins.py` | IPv6 及 ICMP 中间层、扫描与主动登记端口、BIRD 草稿和校验 |
+| `browser_accessibility.py`、`visual_workflows.py` | 本地 axe-core 扫描、键盘导航、明暗主题、任务中心、320 至 1920 像素宽度下的越界检查 |
+
+如需留图，在循环中为每个引擎单独设置 `LINK42_SCREENSHOTS`，指向本轮的私有空目录。视觉和插件用例会将选定页面保存为 PNG。自动越界和 axe-core 检查无法判断所有视觉问题和辅助技术体验。改动相关页面时，用合成数据补做以下检查。
+
+- **布局与键盘**　在 850 和 851 像素宽度间切换，检查长名称、IPv6 标签和拓扑控件是否遮挡。用键盘逐层关闭弹窗，确认焦点回到触发控件。
+- **拓扑**　连续拖动同一节点，延迟第一次保存响应。确认最后一次位置生效，切换全屏后仍一致。还原自动布局后刷新，旧位置不应再出现。
+- **监测**　用含丢包与尖峰的 20,000 条样本检查方向键读数。快速切换时间窗并延迟前一次请求，确认曲线和摘要都对应最后选择的窗口。
+- **失败与重试**　让首次读取设置或连接详情返回 503，检查重试入口。确认空表单不会覆盖未加载的数据，迟到的响应不会打开已关闭的弹窗，保存期间追加的草稿不会丢失。
+
+## 迁移、并发与稳定性
+
+- 日常回归中的 `test_schema_revisions.py` 与 `test_storage_migration.py` 检查结构修订、冲突和敏感字段。跨版本验证需有原提交 `240c450`，按 [SQLite 升级与回退](database-compatibility.md) 在三个独立进程中依次运行原版建样本、新版升级和原版恢复。只用合成数据，保留各阶段对密钥、事务失败和数据一致性的断言。
+- [性能基准](performance.md) 分开测量工作流与批量监测。对比时保持依赖、样本规模和硬件一致，记录 SQL 次数、延迟分布、吞吐和波动。进程内耗时不包含真实网络和节点执行。
+- [稳定性验证](stability.md) 在当前源码上持续发起并发请求，检查任务、回执、连接归还和资源回收。用独立的 pytest 进程运行，确保 `BENCH_SOURCE` 未指向其他版本。
+
+```bash
+python -m pytest -s -q -m 'not runs_artifact' tests/benchmark_workflows.py
+python -m pytest -s -q -m 'not runs_artifact' tests/benchmark_monitor_batches.py
+LINK42_STABILITY_SECONDS=300 python -m pytest -s -q -m 'not runs_artifact' tests/stability_workflows.py
+```
+
+## 产物与部署验收
+
+1. 在获准的隔离环境中复现 CI 的 `artifacts` 作业。`python -m pytest -q -m runs_artifact` 执行被测脚本与产物，`docker build --file Dockerfile.controller --tag link42/controller:ci .` 从干净检出构建镜像。核对跳过原因。构建完成后仍需验证启动。
+2. [发布前验收](release-build-and-push.md#在推送前验收) 设置 `VERIFY_ONLY=1` 可避免推送，仍会运行测试并启动临时容器。确认 `/api/health`、`/api/ready` 返回 200，匿名请求 `/api/auth/me`、`/api/agent/releases` 返回 401，公开安装资源可匿名下载。在独立部署演练中另查匿名访问 `/api/metrics` 返回 401。首次登录从私有初始凭据文件读取，见[运维手册](operations-notes.md#首次登录)。
+3. [隔离实验](../scripts/real-e2e/README.md) 另行验证单机两节点或双机数据面。预先声明测试接口，核对两端心跳、任务结果、实际连通性及停止和清理后的状态。按[中间层说明](connection-middleware-plugins.md) 检查 udp2raw 服务端口与转发端口、OpenWrt 入口区域、mimic 运行能力与共享网卡上的其他实例。`LINK42_AGENT_DRY_RUN=1` 仍会读取状态并回报任务，变更预览成功会返回 `failed` 和 `error_code=dry_run`，详见[演练模式](agent-runtime.md#演练模式)。
+
+## 失败定位与记录
+
+先使用失败的 pytest 用例 ID 和原筛选条件重跑。浏览器失败时核对实际导入的包、本轮 `apps/web/dist`、浏览器版本和中文字体。接口异常时保留请求时间、状态码与 `X-Request-ID`，按[故障排查](operations-notes.md#巡检与故障排查) 关联日志，写入结果不明时先核实任务状态。修复后增加回归断言并重跑相关组合。
+
+记录提交、环境、命令、通过、失败、跳过、被筛除及受阻范围。将模拟回执、浏览器联调、真实节点和部署演练分开说明。分享截图与日志前先脱敏，不提交临时库、初始凭据、主密钥、令牌、配置正文或构建缓存。

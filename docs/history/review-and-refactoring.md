@@ -1,5 +1,7 @@
 # Link42 项目审查与重构记录
 
+> 本文归档自 0.6 系列及更早的开发记录。路径、审计发现和验证结论仅适用于当时的提交。当前部署与测试参见[运维手册](../operations-notes.md)和[测试指南](../testing-guide.md)。
+
 本次以 `6d54df5` 为比较基线，审查了主控、面板、Agent、共享包、发布脚本和测试。保留点对点模型、手动部署前确认差异、受管连接双端下发、导入观察模式和默认只删除面板记录。Agent 保留 HTTP 连接复用、SSL 上下文复用及空闲轮询优化。
 
 ## 升级与回退
@@ -12,7 +14,7 @@
 
 ## 主要问题与修复
 
-下表的测试文件位于 [tests](../tests/) 目录。
+下表的测试文件位于 [tests](../../tests/) 目录。
 
 | 影响范围 | 审查发现与处理 | 重点回归 |
 | --- | --- | --- |
@@ -42,7 +44,7 @@
 - 页面不可见时暂停首页轮询和 WireGuard 状态任务，回到前台立即刷新。两处都使用 5 秒间隔。状态请求只负责排队，配置列表由首页统一读取，避免每次排队后再读一次。保存、任务结果等待和其他用户主动发起的操作保持原有行为。
 - 登录页点阵图、拓扑、监测图、BIRD 文件树和编辑器、端口台账及地址选择器按需加载。监测图改用 SVG，移除了 Recharts 依赖。
 
-对应测试位于 [apps/web/src](../apps/web/src/) 下的 `*.test.ts`。概览和图表见 `networkOverview`、`topologyLayout`、`topologyLabels`、`topologyState` 和 `monitorSeries`。请求顺序见 `requestGeneration`、`latestWrites` 和 `pollAgentTask`，表单和编辑状态见 `wireguardForms`、`greForms`、`nodeForms`、`birdDrafts` 和 `portInventoryState`。
+对应测试位于 [apps/web/src](../../apps/web/src/) 下的 `*.test.ts`。概览和图表见 `networkOverview`、`topologyLayout`、`topologyLabels`、`topologyState` 和 `monitorSeries`。请求顺序见 `requestGeneration`、`latestWrites` 和 `pollAgentTask`，表单和编辑状态见 `wireguardForms`、`greForms`、`nodeForms`、`birdDrafts` 和 `portInventoryState`。
 
 ## 测量与验证
 
@@ -63,9 +65,9 @@ SQL 测试使用 SQLite，在 SQLAlchemy 执行事件中计数。监测场景包
 - Python wheel 构建及内容核对通过。另在 Linux x86_64 上的 CPython 3.9.25 运行了 249 项 Agent、OpenWrt 网络配置、升级和 WireGuard 解析单测，全部通过。系统命令使用测试替身，未在真实 OpenWrt 设备运行。
 - 113 项 Vitest 测试分别在 UTC 和 Asia/Shanghai 时区通过。TypeScript 检查、Vite 生产构建和 `Dockerfile.controller` 的 `web-build` 阶段通过。独立目录按锁文件重新安装依赖后，测试通过，前端构建产物与工作区逐文件一致。
 - 浏览器使用 Chromium 和模拟 API，覆盖登录与退出、拖拽保存顺序、加载失败重试、连接创建和修改、部署差异与重复确认、延迟保存、BIRD 编辑、端口台账、凭据轮换、键盘焦点及 320 至 1920 像素宽布局。监测图另用 20,000 个样本检查绘制、键盘读数和窗口切换。模拟标签页隐藏 6.2 秒期间，连接详情没有发出周期性 API 请求，恢复时和后续一轮各读取一次配置列表。使用 axe-core 4.14.1 在 22 个页面或弹窗状态检查对比度、表单标签、区域和控件命名等问题。复测未报告违规项。自动检查未覆盖全部辅助技术和操作场景。
-- [浏览器与主控联测](../tests/browser_workflows.py)的 5 个用例在 Chromium、Firefox、WebKit 各通过一次。这组测试独立于默认收集范围。浏览器通过本机回环 HTTP 访问实际 FastAPI 路由和生产构建，验证首次接入、凭据轮换、设置回读、受管 WireGuard 与 GRE、分方向监测、手动配置与计划确认、端口台账和注销。数据库为临时 SQLite，Agent 注册与密钥生成使用测试数据，未执行实际部署任务。
+- [浏览器与主控联测](../../tests/browser_workflows.py)的 5 个用例在 Chromium、Firefox、WebKit 各通过一次。这组测试独立于默认收集范围。浏览器通过本机回环 HTTP 访问实际 FastAPI 路由和生产构建，验证首次接入、凭据轮换、设置回读、受管 WireGuard 与 GRE、分方向监测、手动配置与计划确认、端口台账和注销。数据库为临时 SQLite，Agent 注册与密钥生成使用测试数据，未执行实际部署任务。
 - 20 个脚本通过静态语法检查和 ShellCheck 警告级检查。隔离用例中包含发布配置读取的两个新增测试。未安装或运行打包应用，未构建发布镜像，未对真实节点、路由、服务或线上数据库执行操作。实机升级、链路互通、服务重启和持续 CPU 仍需在隔离环境验证。
 
 BIRD 的原子替换只保证单个文件。跨文件断电恢复、外部进程在最终写入瞬间并发修改，以及对单文件绑定挂载执行替换仍有操作系统层面的限制。主控和 Web 入口仍较长，后续可在对应回归测试保护下继续按路由和对话框拆分。
 
-可复核的检查步骤见[测试指南](testing-guide.md#按执行环境选择用例)。
+可复核的检查步骤见[测试指南](../testing-guide.md#按执行环境选择用例)。
