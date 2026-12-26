@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from contextlib import nullcontext
+from dataclasses import dataclass
 from functools import lru_cache
 import ipaddress
 import json
@@ -25,6 +26,7 @@ from .openwrt_network import (
     uci_changes,
 )
 from .system import run_command
+from .systemd_state import read_unit_state
 from .validation import (
     atomic_write_text,
     ensure_managed_directory,
@@ -98,6 +100,15 @@ def openwrt_gre_available() -> bool:
     """判断当前任务是否应走 OpenWrt UCI GRE 后端。"""
 
     return openwrt_gre_supported()
+
+
+def refresh_gre_probes() -> None:
+    """平台快照过期后，重新检查工具、协议脚本和内核模块。"""
+
+    gre_runtime_supported.cache_clear()
+    gre_ipv6_runtime_supported.cache_clear()
+    openwrt_gre_supported.cache_clear()
+    openwrt_gre_ipv6_supported.cache_clear()
 
 
 def gre_outer_ip_version(config: dict[str, Any]) -> int:
@@ -405,7 +416,7 @@ def read_gre_config(payload: dict[str, Any], config_dir: str | None = None) -> d
     return {"exists": True, "config_path": str(path), "config": json.loads(read_existing_text(path))}
 
 
-def require_managed_gre_device(interface_name: str, config_dir: str | None) -> None:
+def require_managed_gre_device(interface_name: str, config_dir: str | None) -> bool:
     """现存设备须同时符合内核类型与本地管理记录，设备缺失支持首次部署和重复清理。"""
 
     name = validate_interface_name(interface_name)
@@ -417,7 +428,7 @@ def require_managed_gre_device(interface_name: str, config_dir: str | None) -> N
             try:
                 device.lstat()
             except FileNotFoundError:
-                return
+                return False
             except OSError:
                 pass
         raise RuntimeError(f"cannot determine device type for {name}") from exc
@@ -428,6 +439,7 @@ def require_managed_gre_device(interface_name: str, config_dir: str | None) -> N
     saved = read_gre_config({"interface_name": name}, config_dir).get("config")
     if not isinstance(saved, dict) or saved.get("interface_name") != name:
         raise RuntimeError(f"cannot confirm Link42 ownership of GRE device: {name}")
+    return True
 
 
 def ip_command() -> str:
@@ -822,86 +834,155 @@ def _run_gre_link_command(command: list[str], config_dir: str | None) -> dict[st
     return result
 
 
+@dataclass(frozen=True)
+class _GreBefore:
+    name: str
+    config: dict[str, Any] | None
+    device_up: bool | None
+    service_active: bool
+    startup: str
+
+    @classmethod
+    def capture(cls, name: str, config_dir: str | None, systemd: bool) -> _GreBefore:
+        # 已知设备没有可重建的原配置时，拒绝先删后试。
+        device = require_managed_gre_device(name, config_dir)
+        active, startup = (
+            read_unit_state(run_command, systemctl_command(), gre_systemd_unit_name(name))
+            if systemd else (False, "disabled")
+        )
+        saved: dict[str, Any] | None = None
+        if device or active:
+            raw = read_gre_config({"interface_name": name}, config_dir).get("config")
+            if not isinstance(raw, dict) or raw.get("interface_name") != name:
+                raise RuntimeError(f"cannot restore GRE service without its original config: {name}")
+            saved = normalize_gre_payload({**raw, "previous_interface_name": None})
+        up: bool | None = None
+        if device:
+            # sysfs flags 的最低位是 IFF_UP，GRE 的 operstate 常常是 unknown。
+            flags = (SYS_CLASS_NET / name / "flags").read_text(encoding="ascii")
+            up = bool(int(flags.strip(), 0) & 1)
+        return cls(name, saved, up, active, startup)
+
+    def restore_device(self, config_dir: str | None) -> None:
+        if self.service_active:
+            run_command([systemctl_command(), "restart", gre_systemd_unit_name(self.name)], False)
+        elif self.device_up is not None and self.config is not None:
+            if not require_managed_gre_device(self.name, config_dir):
+                # 创建前已经确认不存在。不得重放旧改名指令或删除新出现的同名设备。
+                for command in gre_start_commands(self.config)[1:]:
+                    _run_gre_link_command(command, config_dir)
+        if self.device_up is False:
+            run_command([ip_command(), "link", "set", "dev", self.name, "down"], False)
+
+    def restore_startup(self) -> None:
+        unit = gre_systemd_unit_name(self.name)
+        if self.startup == "disabled":
+            result = run_command([systemctl_command(), "disable", unit], True)
+            require_cleanup_success(result, service=True)
+        else:
+            flag = ["--runtime"] if self.startup == "enabled-runtime" else []
+            if flag:
+                run_command([systemctl_command(), "disable", unit], False)
+            run_command([systemctl_command(), "enable", *flag, unit], False)
+
+
+def _restore_linux_gre(
+    config_dir: str | None, targets: list[_GreBefore], original: str | None,
+    attempted: list[list[str]], failure: Exception, created: bool,
+) -> None:
+    """先清除本次残留，恢复磁盘，再按变更前状态恢复各服务。任意恢复失败都交给主控。"""
+
+    current = targets[0].name
+    requested_restart = any(command[1] == "restart" for command in attempted)
+    errors: list[str] = []
+    if requested_restart:
+        try:
+            stopped = run_command([systemctl_command(), "stop", gre_systemd_unit_name(current)], True)
+            require_cleanup_success(stopped, service=True)
+        except Exception as exc:
+            errors.append(scrub_text_for_log(exc))
+    if created or requested_restart:
+        try:
+            if created or require_managed_gre_device(current, config_dir):
+                _run_gre_link_command([ip_command(), "link", "del", current], config_dir)
+        except Exception as exc:
+            errors.append(scrub_text_for_log(exc))
+    config_restored = False
+    try:
+        # 清理失败时需保留管理文件，后续重试才能核实设备归属。
+        if original is not None or not errors:
+            restore_gre_config(gre_config_path(current, config_dir), original)
+            config_restored = True
+    except Exception as exc:
+        errors.append(scrub_text_for_log(exc))
+    for target in targets:
+        unit = gre_systemd_unit_name(target.name)
+        if any(cmd[1] in {"enable", "disable"} and cmd[-1] == unit for cmd in attempted):
+            try:
+                target.restore_startup()
+            except Exception as exc:
+                errors.append(scrub_text_for_log(exc))
+        stopped_target = any(
+            (cmd[1:3] == ["link", "del"] and cmd[-1] == target.name)
+            or (cmd[-1] == unit and (cmd[1] == "restart" or "--now" in cmd))
+            for cmd in attempted
+        )
+        if stopped_target and (config_restored or target.name != current):
+            try:
+                target.restore_device(config_dir)
+            except Exception as exc:
+                errors.append(scrub_text_for_log(exc))
+    if errors:
+        raise RuntimeError(
+            f"{scrub_text_for_log(failure)}; GRE cleanup incomplete: {'; '.join(errors)}"
+        ) from failure
+
+
 def start_gre_interface(
     payload: dict[str, Any],
     config_dir: str | None = None,
     dry_run: bool = False,
     use_service: bool = True,
 ) -> dict[str, Any]:
-    """幂等启动 GRE 接口，已存在时先删除再重建。"""
+    """在同一次任务内替换配置并启动，失败后恢复先前的设备和开机自启设置。"""
 
     config = normalize_gre_payload(payload)
     if use_service and openwrt_gre_available():
         return start_openwrt_gre_interface(config, config_dir, dry_run=dry_run)
-    config_path = gre_config_path(config["interface_name"], config_dir)
-    if not dry_run:
-        # 在任何覆盖、停服之前要同时检查两个名字，不能用刚写入的新配置证明归属。
-        require_managed_gre_device(config["interface_name"], config_dir)
-        if config["previous_interface_name"]:
-            require_managed_gre_device(config["previous_interface_name"], config_dir)
-    commands: list[dict[str, Any]] = []
-    if use_service and gre_systemd_available():
-        service_commands = gre_systemd_start_commands(config)
-        if dry_run:
-            return {
-                "changed": True,
-                "dry_run": True,
-                "service_backend": "systemd",
-                "unit": install_gre_systemd_unit(config_dir, dry_run=True),
-                "commands": service_commands,
-                "runtime_status": "running",
-                "config_path": str(config_path),
-            }
-        # ExecStart 的 gre-start 子进程从 JSON 读取参数，必须先写入再重启。
-        old_content = read_gre_config_snapshot(config_path)
-        try:
-            write_gre_config(config, config_dir)
-            unit_result = install_gre_systemd_unit(config_dir)
-            for command in service_commands:
-                commands.append(_run_gre_link_command(command, config_dir))
-        except Exception:
-            restore_gre_config(config_path, old_content)
-            raise
-        previous_cleanup = delete_gre_config_file(config.get("previous_interface_name"), config_dir)
-        return {
-            "changed": True,
-            "service_backend": "systemd",
-            "unit": unit_result,
-            "commands": commands,
-            "previous_config_cleanup": previous_cleanup,
-            "runtime_status": "running",
-        }
+    current = config["interface_name"]
+    previous = config["previous_interface_name"]
+    path = gre_config_path(current, config_dir)
+    systemd = use_service and gre_systemd_available()
+    plan = gre_systemd_start_commands(config) if systemd else gre_start_commands(config)
+    response: dict[str, Any] = {"changed": True, "runtime_status": "running"}
+    if systemd:
+        response["service_backend"] = "systemd"
     if dry_run:
-        return {
-            "changed": True,
-            "dry_run": True,
-            "commands": gre_start_commands(config),
-            "config_path": str(config_path),
-            "runtime_status": "running",
-        }
-    old_content = read_gre_config_snapshot(config_path)
-    write_gre_config(config, config_dir)
+        if systemd:
+            response["unit"] = install_gre_systemd_unit(config_dir, dry_run=True)
+        return {**response, "dry_run": True, "commands": plan, "config_path": str(path)}
+
+    names = [current, previous] if previous else [current]
+    targets = [_GreBefore.capture(name, config_dir, systemd) for name in names]
+    old_content = read_gre_config_snapshot(path)
+    attempted: list[list[str]] = []
+    commands: list[dict[str, Any]] = []
     created = False
+    write_gre_config(config, config_dir)
     try:
-        for command in gre_start_commands(config):
+        # systemd ExecStart 按名称读取 JSON，必须在文件写入后调用。
+        if systemd:
+            response["unit"] = install_gre_systemd_unit(config_dir)
+        for command in plan:
+            attempted.append(command)
             commands.append(_run_gre_link_command(command, config_dir))
             if "tunnel" in command and "add" in command:
                 created = True
+        response["previous_config_cleanup"] = delete_gre_config_file(previous, config_dir)
     except Exception as failure:
-        try:
-            if created:
-                _run_gre_link_command([ip_command(), "link", "del", config["interface_name"]], config_dir)
-        except Exception as cleanup:
-            # 新接口无法删除时保留管理文件，便于再次清理；已有配置仍优先恢复。
-            if old_content is not None:
-                restore_gre_config(config_path, old_content)
-            raise RuntimeError(
-                f"{scrub_text_for_log(failure)}; GRE cleanup incomplete: {scrub_text_for_log(cleanup)}"
-            ) from cleanup
-        restore_gre_config(config_path, old_content)
+        _restore_linux_gre(config_dir, targets, old_content, attempted, failure, created)
         raise
-    previous_cleanup = delete_gre_config_file(config.get("previous_interface_name"), config_dir)
-    return {"changed": True, "commands": commands, "previous_config_cleanup": previous_cleanup, "runtime_status": "running"}
+    return {**response, **command_summary(commands)}
 
 
 def start_gre_from_config(interface_name: str, config_dir: str | None = None, dry_run: bool = False) -> dict[str, Any]:

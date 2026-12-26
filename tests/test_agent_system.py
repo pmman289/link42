@@ -1740,6 +1740,10 @@ def test_gre_systemd_reads_new_config_and_restores_on_failure(monkeypatch, tmp_p
 
     def runner(command, allow_failure):
         """模拟 ExecStart 从新 JSON 读取参数。"""
+        if command[1] == "is-active":
+            return command_result(command, returncode=3, stdout="inactive")
+        if command[1] == "is-enabled":
+            return command_result(command, returncode=1, stdout="disabled")
         if "restart" in command:
             assert json.loads(path.read_text())["outer_remote_ip"] == "198.51.100.20"
             if fail_restart:

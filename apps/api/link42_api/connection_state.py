@@ -124,13 +124,14 @@ def _superseded(
     if dependency is not None:
         query = query.where(model.id != dependency)
 
-    control = model.type.in_([tasks.apply_config] if baseline else [tasks.apply_config, tasks.start, tasks.stop])
+    writes = [tasks.apply_config, tasks.start] if tasks is GRE_TASKS else [tasks.apply_config]
+    control = model.type.in_(writes if baseline else [tasks.apply_config, tasks.start, tasks.stop])
     succeeded = model.status == "succeeded"
     later: ColumnElement[bool]
     if baseline:
         # 读回先于本次写入完成时，即使查询编号更大也不能取代已经写入的配置。
         read: ColumnElement[bool] = model.type == tasks.read_config
-        if task.type == tasks.apply_config and task.finished_at is not None:
+        if task.type in writes and task.finished_at is not None:
             read = read & or_(model.started_at.is_(None), model.started_at > task.finished_at)
         later = succeeded & (control | read)
     else:
@@ -163,7 +164,10 @@ def _record_baseline(
 ) -> None:
     """只从实际执行的任务或同一实例的读取结果恢复部署基线。"""
 
-    if task.type not in (tasks.apply_config, tasks.read_config) or _superseded(db, task, target, tasks, baseline=True):
+    combined_start = tasks is GRE_TASKS and task.type == tasks.start and result.get("config_applied") is True
+    if not combined_start and task.type not in (tasks.apply_config, tasks.read_config):
+        return
+    if _superseded(db, task, target, tasks, baseline=True):
         return
     payload = task.payload
     if isinstance(target, models.WireGuardInterface):
@@ -188,7 +192,7 @@ def _record_baseline(
     else:
         deployed = (
             {key: value for key, value in payload.items() if key != "depends_on_task_id"}
-            if task.type == tasks.apply_config else result.get("config")
+            if combined_start or task.type == tasks.apply_config else result.get("config")
         )
         if isinstance(deployed, dict):
             target.deployed_config = json.dumps(deployed, ensure_ascii=False, sort_keys=True)

@@ -412,3 +412,58 @@ def test_malformed_legacy_roles_do_not_cause_duplicate_listing_or_write_to_same_
     assert caught.value.status_code == 409
     assert connections.delete_connection(f"gre:{empty.id}", db) == {"status": "deleted"}
     assert db.scalar(select(func.count(models.AgentTask.id))) == 0
+
+
+def test_combined_gre_deployment_preserves_old_device_and_baseline_across_failed_update(browser, monkeypatch, tmp_path):
+    """新协议能力的完整任务往返。仅 ip/内核使用内存替身。"""
+    import json
+
+    from link42_agent import gre
+    from link42_agent.config import AgentConfig
+    from link42_agent.task_handlers import execute_registered_task
+    from link42_common.connection_types import GRE_START_WITH_CONFIG
+    from gre_fixtures import Host
+
+    agent = register(browser, capabilities=[GRE_START_WITH_CONFIG])
+    host = Host(tmp_path)
+    monkeypatch.setattr(gre, "SYS_CLASS_NET", host.sys)
+    monkeypatch.setattr(gre, "openwrt_gre_available", lambda: False)
+    monkeypatch.setattr(gre, "gre_systemd_available", lambda: False)
+    monkeypatch.setattr(gre, "ip_command", lambda: "ip")
+    monkeypatch.setattr(gre, "run_command", host)
+    config = AgentConfig("http://controller", 1, agent["token"], gre_dir=str(tmp_path))
+    url = "/api/nodes/1/connections/manual"
+    created = browser.post(url, json=manual()).raise_for_status().json()
+    ref = "/api/connections/" + created["connection_ref"]
+
+    def deploy(success):
+        task = claim(browser, agent, GRE_TASKS.start)
+        assert not poll(browser, agent)
+        if success:
+            result = execute_registered_task(task["type"], task["payload"], config)
+            assert result["config_applied"] is True
+            finish(browser, agent, task, **result)
+        else:
+            with pytest.raises(RuntimeError, match="configuration failed") as exc:
+                execute_registered_task(task["type"], task["payload"], config)
+            finish(browser, agent, task, status="failed", error=str(exc.value))
+
+    def deployed():
+        with database.SessionLocal() as db:
+            endpoint = db.scalar(select(models.ConnectionEndpoint))
+            return json.loads(endpoint.deployed_config)["outer_remote_ip"]
+
+    deploy(True)
+    assert deployed() == host.installed["gre0"] == "192.0.2.2"
+    host.fail_once = ["ip", "addr", "add"]
+    new = manual(interface_name="gre1", outer_remote_ip="192.0.2.3")
+    browser.patch(ref + "/manual", json=new).raise_for_status()
+    deploy(False)
+    assert deployed() == host.installed["gre0"] == "192.0.2.2"
+    assert not host.config("gre1").exists() and host.config("gre0").exists()
+    browser.post(ref + "/start").raise_for_status()
+    deploy(True)
+    assert deployed() == host.installed["gre1"] == "192.0.2.3"
+    assert not host.config("gre0").exists() and host.config("gre1").exists()
+    assert browser.get(ref).json()["status"] == "running"
+    assert not poll(browser, agent)

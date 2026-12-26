@@ -7,7 +7,7 @@ import logging
 from typing import Any
 
 from fastapi import HTTPException
-from link42_common.connection_types import CONNECTION_TYPE_GRE, GRE_TASKS
+from link42_common.connection_types import CONNECTION_TYPE_GRE, GRE_START_WITH_CONFIG, GRE_TASKS
 from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
 
@@ -187,6 +187,20 @@ def enqueue_gre_apply_and_start(db: Session, endpoint: models.ConnectionEndpoint
     running = find_config_task(
         db, endpoint, [GRE_TASKS.apply_config, GRE_TASKS.start, GRE_TASKS.stop], ["running"],
     )
+    node = db.get(models.Node, endpoint.node_id)
+    if node is not None and GRE_START_WITH_CONFIG in (node.agent_capabilities or []):
+        # 新 Agent 在一个任务中写入、启动和回退。先执行独立 apply 会覆盖唯一的旧配置。
+        if find_config_task(db, endpoint, [GRE_TASKS.apply_config], ["pending"]):
+            cancel_pending_config_tasks(
+                db, endpoint, [GRE_TASKS.apply_config, GRE_TASKS.start], "replaced by combined GRE startup",
+            )
+        create_connection_endpoint_task(
+            db, endpoint, GRE_TASKS.start,
+            {"depends_on_task_id": running.id} if running is not None else None,
+            update_pending_payload=True, queue_after_running=True,
+        )
+        endpoint.runtime_status = "starting"
+        return
     apply_task = create_connection_endpoint_task(
         db, endpoint, GRE_TASKS.apply_config,
         {"depends_on_task_id": running.id} if running is not None else None,

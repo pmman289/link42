@@ -5,6 +5,7 @@ from dataclasses import dataclass
 
 CONNECTION_TYPE_WIREGUARD = "wireguard"
 CONNECTION_TYPE_GRE = "gre"
+GRE_START_WITH_CONFIG = "gre.start_with_config"
 LOOKING_GLASS_BIRD_ROUTE_LOOKUP_TASK = "looking_glass.bird.route_lookup"
 LOOKING_GLASS_BIRD_ROUTES_BY_ORIGIN_AS_TASK = "looking_glass.bird.routes_by_origin_as"
 LOOKING_GLASS_BIRD_PROTOCOLS_TASK = "looking_glass.bird.protocols"

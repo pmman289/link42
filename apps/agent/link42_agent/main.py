@@ -14,6 +14,7 @@ import traceback
 from typing import Any, Union
 
 from link42_common.agent_protocol import AGENT_MONITOR_BATCH_LIMIT, AGENT_MUTATING_TASKS
+from link42_common.connection_types import GRE_START_WITH_CONFIG
 from link42_common.diagnostics import (
     redact_diagnostics,
     scrub_text_for_log,
@@ -30,6 +31,7 @@ from .gre import (
     gre_runtime_supported,
     openwrt_gre_ipv6_supported,
     openwrt_gre_supported,
+    refresh_gre_probes,
     start_gre_from_config,
     stop_gre_interface,
 )
@@ -124,6 +126,8 @@ def build_capabilities(platform_info: dict[str, Any] | None = None) -> list[str]
         ])
         if gre_ipv6_runtime_supported():
             capabilities.extend(["gre.ipv6", "gre.ipv6.encaplimit"])
+    if "gre" in capabilities:
+        capabilities.append(GRE_START_WITH_CONFIG)
     if service_manager in ["systemd", "openwrt-uci"]:
         capabilities.extend([
             "middleware",
@@ -150,6 +154,7 @@ def build_capabilities(platform_info: dict[str, Any] | None = None) -> list[str]
 def collect_agent_snapshot() -> AgentSnapshot:
     """采集当前平台信息，并基于同一份信息生成能力列表。"""
 
+    refresh_gre_probes()
     platform = get_agent_platform()
     capabilities = build_capabilities(platform)
     return AgentSnapshot(capabilities=capabilities, platform=platform)

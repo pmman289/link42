@@ -10,3 +10,4 @@
 - 安装脚本与 UDP2RAW 白名单文件从 LINK42_INSTALL_ASSET_DIR 加载，设置后缺文件不回退至其他版本。未指定时支持镜像与源码检出。版本化 Agent 资产仍由 LINK42_AGENT_RELEASE_DIR 的清单控制。
 - 插件目录与节点状态用全部动作的最高版本门槛，BIRD 0.5.9、端口台账 0.5.10。扫描响应的 partial 指数据来源未完整读取，truncated 指记录或字节预算不足。缺字段按旧版本处理。
 - WireGuard 主机与端口分栏，IPv6 可带方括号和有效的本地接口作用域。mimic 绑定网卡须非空，link_type 仅接受 eth、none。新设 udp2raw 共享密码单行，最多 999 个 UTF-8 字节，留空继续使用旧值或自动生成。
+- Agent 可宣告 gre.start_with_config。主控为该节点只派发带完整快照的 gre.start_interface。成功回报 config_applied 后更新基线，失败保留上次成功值。未宣告能力的 0.6 节点继续按 apply、start 两步执行，旧版本的两步操作无法提供相同的回退保证。OpenWrt 大批 UCI 任务新增 command_count 和 commands_truncated，仅影响成功命令明细。

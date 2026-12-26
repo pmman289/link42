@@ -104,7 +104,10 @@ def gre_read_config(payload: dict[str, Any], config: AgentConfig) -> dict[str, A
 def gre_start(payload: dict[str, Any], config: AgentConfig) -> dict[str, Any]:
     """启动 GRE 接口任务。"""
 
-    return start_gre_interface(payload, config.gre_dir, dry_run=_dry_run(config))
+    result = start_gre_interface(payload, config.gre_dir, dry_run=_dry_run(config))
+    if not _dry_run(config):
+        result["config_applied"] = True
+    return result
 
 
 def gre_stop(payload: dict[str, Any], config: AgentConfig) -> dict[str, Any]:
