@@ -190,8 +190,16 @@ def test_wireguard_read_overlapping_apply_preserves_deployed_snapshot(browser, r
     path = f"/api/wireguard/configs/{created['id']}"
     plan = browser.post(path + "/plan-apply").raise_for_status().json()
     browser.post(f"/api/change-plans/{plan['id']}/confirm").raise_for_status()
+    # 未曾部署的草稿不能读取外部同名设备。先确认一次部署，再让更新与读取真正交错。
+    assert browser.post(path + "/refresh-deployed").status_code == 409
+    initial = claim(browser, agent, WIREGUARD_TASKS.apply_config)
+    finish(browser, agent, initial)
+    browser.patch(path, json={"name": "wg0", "listen_port": 61234}).raise_for_status()
+    plan = browser.post(path + "/plan-apply").raise_for_status().json()
+    browser.post(f"/api/change-plans/{plan['id']}/confirm").raise_for_status()
     browser.post(path + "/refresh-deployed").raise_for_status()
     apply, read = poll(browser, agent)
+    assert apply["payload"]["config"] != initial["payload"]["config"]
     assert (apply["type"], read["type"]) == (WIREGUARD_TASKS.apply_config, WIREGUARD_TASKS.read_config)
     for task in ([read, apply] if read_first else [apply, read]):
         finish(browser, agent, task, config="before" if task is read else apply["payload"]["config"])
@@ -239,7 +247,7 @@ def test_late_reads_follow_the_actual_device_name_during_a_rename(db, protocol, 
 
 
 def test_result_order_check_uses_one_indexed_existence_query(db):
-    item = models.WireGuardInterface(node_id=1, name="wg0")
+    item = models.WireGuardInterface(node_id=1, name="wg0", deployed_config="[Interface]\n")
     db.add(item)
     db.flush()
     task = models.AgentTask(

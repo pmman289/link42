@@ -93,6 +93,7 @@ class NodeRead(BaseModel):
     """节点详情响应。"""
 
     internal_ipv4s: list[str] = Field(default_factory=list)
+    revision: str | None = None
     id: int
     name: str
     hostname: str | None

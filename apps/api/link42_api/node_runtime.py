@@ -20,6 +20,7 @@ from .config import settings
 from .database import ensure_sqlite_transaction
 from .database_results import affected_rows
 from .node_tasks import lock_node
+from .revisions import node_revision
 from .schemas.agent import AgentMetadata
 from .upgrade_progress import observe_upgrade
 
@@ -156,7 +157,7 @@ def node_read_with_runtime_status(node: models.Node, now: datetime | None = None
     """把节点转换为响应模型，并用实时心跳结果覆盖展示状态。"""
 
     result = schemas.NodeRead.model_validate(node)
-    return result.model_copy(update={"status": node_runtime_status(node, now=now)})
+    return result.model_copy(update={"status": node_runtime_status(node, now=now), "revision": node_revision(node)})
 
 
 def parse_version(value: str | None) -> tuple[int, int, int]:

@@ -90,7 +90,12 @@ def existing_interface_names(
 
     names = select(models.WireGuardInterface.name).where(models.WireGuardInterface.node_id == node_id)
     endpoints = select(models.ConnectionEndpoint.interface_name).where(models.ConnectionEndpoint.node_id == node_id)
-    reserved = set(db.scalars(names.union(endpoints)))
+    hold = models.ConnectionCleanup
+    reserved = set(db.scalars(names.union(
+        endpoints,
+        select(hold.interface_name).where(hold.node_id == node_id),
+        select(hold.previous_name).where(hold.node_id == node_id, hold.previous_name.is_not(None)),
+    )))
     task = models.AgentTask
     active: ColumnElement[bool] = task.status.in_(["pending", "running"])
     if scan_started_at is not None:

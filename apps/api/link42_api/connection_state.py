@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 import json
 
 from link42_common.connection_types import CONNECTION_TYPE_GRE, GRE_TASKS, WIREGUARD_TASKS, ConnectionTaskSet
@@ -104,6 +105,30 @@ def gre_previous_config_cleanup_confirmed(task: models.AgentTask, result: dict) 
     )
 
 
+def _gre_previous_status(
+    db: Session, task: models.AgentTask, target: models.ConnectionEndpoint, previous: str, result: dict,
+) -> tuple[str | None, datetime | None]:
+    """双名状态只能来自本次查询，不能拿早于改名或其他实例的结果补齐。"""
+
+    if task.payload.get("previous_control_separate") is True:
+        dependency = task_dependency_id(task)
+        probe = db.get(models.AgentTask, dependency) if dependency is not None else None
+        if (
+            probe is None or probe.type != GRE_TASKS.status or probe.status != "succeeded"
+            or not task_targets(probe, target) or not isinstance(probe.payload, dict)
+            or probe.payload.get("connection_endpoint_id") != target.id
+            or probe.payload.get("interface_name") != previous
+            or probe.payload.get("config_identity") != task.payload.get("config_identity")
+            or not isinstance(probe.result, dict)
+        ):
+            return None, None
+        return probe.result.get("runtime_status"), probe.started_at
+    report = result.get("previous_status")
+    if not isinstance(report, dict) or report.get("interface_name") != previous:
+        return None, None
+    return report.get("runtime_status"), task.started_at
+
+
 def wireguard_rename_confirmed(payload: dict, result: dict) -> bool:
     cleanup = result.get("rename_cleanup")
     return (
@@ -139,6 +164,7 @@ def _superseded(
     tasks: ConnectionTaskSet,
     *,
     baseline: bool = False,
+    observation_start: datetime | None = None,
 ) -> bool:
     """分开判断已部署快照与运行状态，后排的停止不能抹掉此前真实写入的配置。"""
 
@@ -170,10 +196,11 @@ def _superseded(
     if task.type in (tasks.status, tasks.read_config):
         active = ["running"] if baseline else ["pending", "running"]
         checks.append(query.where(control, model.status.in_(active)))
-        if task.started_at is not None:
+        start = observation_start or task.started_at
+        if start is not None:
             statuses = ["succeeded"] if baseline else ["succeeded", "failed"]
             checks.append(query.where(
-                control, model.status.in_(statuses), model.finished_at >= task.started_at,
+                control, model.status.in_(statuses), model.finished_at >= start,
             ))
     # 先过滤索引列与时间窗口，避免为无关任务解析 JSON。
     target_match = model.payload[key].as_integer() == target.id
@@ -198,8 +225,8 @@ def _record_baseline(
             set_extra_value(target, "previous_interface_name", None)
             set_extra_value(target, "node_config_owned", False)
         return
-    combined_start = tasks is GRE_TASKS and task.type == tasks.start and result.get("config_applied") is True
-    if not combined_start and task.type not in (tasks.apply_config, tasks.read_config):
+    gre_start = tasks is GRE_TASKS and task.type == tasks.start
+    if not gre_start and task.type not in (tasks.apply_config, tasks.read_config):
         return
     if _superseded(db, task, target, tasks, baseline=True):
         return
@@ -230,9 +257,22 @@ def _record_baseline(
             if isinstance(config, str):
                 target.deployed_config = config
     else:
+        # 停止任务能取代运行状态，不能抹掉此前已完成的改名。排队中的写任务另有名称预留。
+        if gre_start:
+            previous = _previous_name(target.extras)
+            if (
+                previous and payload.get("interface_name") == target.interface_name
+                and payload.get("previous_interface_name") == previous
+                and gre_previous_config_cleanup_confirmed(task, result)
+            ):
+                set_extra_value(target, "previous_interface_name", None)
+                set_extra_value(target, "previous_outer_ip_version", None)
+            if result.get("config_applied") is not True:
+                return
+        transient = {"depends_on_task_id", "start_with_config", "previous_interface_name", "previous_outer_ip_version"}
         deployed = (
-            {key: value for key, value in payload.items() if key not in {"depends_on_task_id", "start_with_config"}}
-            if combined_start or task.type == tasks.apply_config else result.get("config")
+            {key: value for key, value in payload.items() if key not in transient}
+            if gre_start or task.type == tasks.apply_config else result.get("config")
         )
         if isinstance(deployed, dict):
             target.deployed_config = json.dumps(deployed, ensure_ascii=False, sort_keys=True)
@@ -279,7 +319,15 @@ def apply_connection_result(db: Session, task: models.AgentTask) -> None:
         _record_baseline(db, task, target, tasks, result)
     if task.type not in (tasks.apply_config, tasks.start, tasks.stop, tasks.status):
         return
-    if _superseded(db, task, target, tasks):
+    previous_status = None
+    observation_start = None
+    if task.type == GRE_TASKS.status and isinstance(target, models.ConnectionEndpoint):
+        previous = _previous_name(target.extras)
+        if previous != payload.get("previous_interface_name"):
+            return
+        if previous:
+            previous_status, observation_start = _gre_previous_status(db, task, target, previous, result)
+    if _superseded(db, task, target, tasks, observation_start=observation_start):
         return
 
     if task.status in {"failed", "cancelled"}:
@@ -291,6 +339,17 @@ def apply_connection_result(db: Session, task: models.AgentTask) -> None:
     elif task.status == "succeeded":
         if task.type == tasks.status:
             status = result.get("runtime_status")
+            if isinstance(target, models.ConnectionEndpoint) and payload.get("previous_interface_name"):
+                warning = f"旧接口 {payload['previous_interface_name']} 仍在运行，请重新部署或停止。"
+                if previous_status == "running":
+                    status = "running"
+                    if not target.extras.get("last_error"):
+                        set_extra_value(target, "last_error", warning)
+                else:
+                    if target.extras.get("last_error") == warning:
+                        set_extra_value(target, "last_error", None)
+                    if status != "running" and (previous_status != "stopped" or status is None):
+                        status = "unknown"
             if status in ("running", "stopped", "unknown", "failed"):
                 target.runtime_status = status
         elif task.type == tasks.stop:
@@ -298,13 +357,8 @@ def apply_connection_result(db: Session, task: models.AgentTask) -> None:
         elif task.type == tasks.start or isinstance(target, models.WireGuardInterface):
             target.runtime_status = "running"
         if isinstance(target, models.ConnectionEndpoint) and task.type in (tasks.start, tasks.stop):
-            set_extra_value(target, "last_error", None)
-            if (
-                task.type == tasks.start
-                and payload.get("interface_name") == target.interface_name
-                and payload.get("previous_interface_name") == target.extras.get("previous_interface_name")
-                and gre_previous_config_cleanup_confirmed(task, result)
-            ):
-                set_extra_value(target, "previous_interface_name", None)
+            pending = _previous_name(target.extras) if task.type == tasks.start else None
+            cleanup_warning = f"旧接口 {pending} 尚未确认清理，请重新部署或停止。" if pending else None
+            set_extra_value(target, "last_error", cleanup_warning)
     if isinstance(target, models.ConnectionEndpoint):
         target.connection.status = gre_connection_status(target.connection)

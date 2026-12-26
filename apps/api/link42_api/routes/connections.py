@@ -15,7 +15,8 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
 
 from .. import models, schemas
-from ..connection_state import gre_connection_status
+from ..connection_cleanup import track_cleanup
+from ..connection_state import gre_connection_status, set_extra_value
 from ..connection_views import (
     gre_connection_read,
     parse_connection_ref,
@@ -26,6 +27,7 @@ from ..gre_service import (
     cancel_pending_gre_deployment_tasks,
     create_connection_endpoint_task,
     enqueue_gre_apply_and_start,
+    enqueue_gre_start,
     get_gre_connection_or_404,
     gre_effective_mtu,
     gre_outer_ip_version,
@@ -33,6 +35,7 @@ from ..gre_service import (
     gre_protocol_config,
     manual_gre_protocol_config,
     require_gre_supported,
+    require_retargetable_gre,
     running_gre_deployment_task_id,
     validate_gre_payload,
     validate_manual_gre_payload,
@@ -44,6 +47,7 @@ from ..interface_lifecycle import (
 )
 from ..monitoring import delete_link_monitors_where, load_monitor_summaries
 from ..node_runtime import json_object, require_online_node, require_task_supported
+from ..revisions import HttpResponse, RevisionHeader, check_revision, gre_revision, set_revision
 from ..schemas.validation import PathId
 from ..task_queue import cancel_pending_config_tasks
 from ..wireguard_configs import get_wireguard_config_or_404
@@ -107,7 +111,16 @@ def _cancel_stale_reads(db: Session, endpoint: models.ConnectionEndpoint) -> Non
 def _rename_endpoint(db: Session, endpoint: models.ConnectionEndpoint, name: str) -> None:
     if endpoint.interface_name == name:
         return
+    require_retargetable_gre(endpoint)
     record_rename(db, endpoint, name)
+    # OpenWrt 在不同外层地址族使用 gre4- / gre6-，连续改名只保留最初的设备信息。
+    previous = json_object(endpoint.extras).get("previous_interface_name")
+    if previous == endpoint.interface_name:
+        outer = json_object(endpoint.protocol_config).get("outer_local_ip")
+        family = ("6" if ":" in outer else "4") if isinstance(outer, str) else None
+        set_extra_value(endpoint, "previous_outer_ip_version", family)
+    elif not previous:
+        set_extra_value(endpoint, "previous_outer_ip_version", None)
     _cancel_stale_reads(db, endpoint)
     endpoint.interface_name = name
 
@@ -283,14 +296,19 @@ def create_manual_connection(
 
 
 @router.get("/api/connections/{raw_connection_ref}", response_model=schemas.ConnectionRead)
-def get_connection(raw_connection_ref: str, db: Session = Depends(get_db)) -> schemas.ConnectionRead:
+def get_connection(
+    raw_connection_ref: str, db: Session = Depends(get_db), response: HttpResponse = None,
+) -> schemas.ConnectionRead:
     """读取通用连接详情。"""
 
     protocol_type, item_id = parse_connection_ref(raw_connection_ref)
     if protocol_type == CONNECTION_TYPE_WIREGUARD:
         interface = get_wireguard_config_or_404(item_id, db)
         return wireguard_connection_read(db, interface)
-    return gre_connection_read(db, get_gre_connection_or_404(db, item_id))
+    result = gre_connection_read(db, get_gre_connection_or_404(db, item_id))
+    if result.revision:
+        set_revision(response, result.revision)
+    return result
 
 
 @router.patch("/api/connections/{raw_connection_ref}", response_model=schemas.ConnectionRead)
@@ -298,12 +316,15 @@ def update_connection(
     raw_connection_ref: str,
     payload: schemas.GreManagedConnectionUpdate,
     db: Session = Depends(get_db),
+    revision: RevisionHeader = None,
 ) -> schemas.ConnectionRead:
     """编辑双端受管 GRE 连接并重新下发双方配置。"""
 
     item_id = _gre_id(raw_connection_ref)
     validate_gre_payload(payload)
     connection = get_gre_connection_or_404(db, item_id, writing=True)
+    if revision is not None:
+        check_revision(revision, gre_revision(connection))
     endpoints = sorted(connection.endpoints, key=lambda endpoint: 0 if endpoint.role == "local" else 1)
     if len(endpoints) != 2:
         raise HTTPException(status_code=400, detail="use manual GRE API for single-endpoint connections")
@@ -352,12 +373,15 @@ def update_manual_connection(
     raw_connection_ref: str,
     payload: schemas.GreManualConnectionUpdate,
     db: Session = Depends(get_db),
+    revision: RevisionHeader = None,
 ) -> schemas.ConnectionRead:
     """编辑单端手动 GRE 连接并重新下发当前节点配置。"""
 
     item_id = _gre_id(raw_connection_ref)
     validate_manual_gre_payload(payload)
     connection = get_gre_connection_or_404(db, item_id, writing=True)
+    if revision is not None:
+        check_revision(revision, gre_revision(connection))
     endpoints = list(connection.endpoints)
     if len(endpoints) != 1 or connection.source != "created":
         raise HTTPException(status_code=400, detail="connection is not a manual GRE connection")
@@ -417,10 +441,12 @@ def _validate_stored_endpoint(endpoint: models.ConnectionEndpoint) -> int:
         raise HTTPException(status_code=409, detail="invalid stored GRE endpoint") from exc
 
 
-def _control_connection(db: Session, ref: str, task_type: str) -> models.Connection:
+def _control_connection(db: Session, ref: str, task_type: str, revision: str | None) -> models.Connection:
     """先校验所有端点，再取消或创建任务，避免第二端不可用时更改第一端。"""
 
     connection = get_gre_connection_or_404(db, _gre_id(ref), writing=True)
+    if revision is not None:
+        check_revision(revision, gre_revision(connection))
     if not connection.endpoints and task_type != GRE_TASKS.delete_config:
         raise HTTPException(status_code=409, detail="GRE connection has no endpoints")
     for endpoint in connection.endpoints:
@@ -443,14 +469,14 @@ def _queue_stop(db: Session, endpoint: models.ConnectionEndpoint) -> models.Agen
 
 
 @router.post("/api/connections/{raw_connection_ref}/start", response_model=schemas.ConnectionRead)
-def start_connection(raw_connection_ref: str, db: Session = Depends(get_db)) -> schemas.ConnectionRead:
+def start_connection(
+    raw_connection_ref: str, db: Session = Depends(get_db), revision: RevisionHeader = None,
+) -> schemas.ConnectionRead:
     """启动 GRE 连接的全部受管端点。"""
 
-    connection = _control_connection(db, raw_connection_ref, GRE_TASKS.start)
+    connection = _control_connection(db, raw_connection_ref, GRE_TASKS.start, revision)
     for endpoint in connection.endpoints:
-        if endpoint.runtime_status != "running":
-            create_connection_endpoint_task(db, endpoint, GRE_TASKS.start)
-            endpoint.runtime_status = "starting"
+        enqueue_gre_start(db, endpoint)
     connection.status = gre_connection_status(connection)
     response = _save_connection(db, connection)
     logger.info("启动 GRE 连接 connection_id=%s", response.id)
@@ -458,10 +484,12 @@ def start_connection(raw_connection_ref: str, db: Session = Depends(get_db)) -> 
 
 
 @router.post("/api/connections/{raw_connection_ref}/stop", response_model=schemas.ConnectionRead)
-def stop_connection(raw_connection_ref: str, db: Session = Depends(get_db)) -> schemas.ConnectionRead:
+def stop_connection(
+    raw_connection_ref: str, db: Session = Depends(get_db), revision: RevisionHeader = None,
+) -> schemas.ConnectionRead:
     """停止 GRE 连接的全部受管端点。"""
 
-    connection = _control_connection(db, raw_connection_ref, GRE_TASKS.stop)
+    connection = _control_connection(db, raw_connection_ref, GRE_TASKS.stop, revision)
     for endpoint in connection.endpoints:
         _queue_stop(db, endpoint)
         endpoint.runtime_status = "stopping"
@@ -472,10 +500,12 @@ def stop_connection(raw_connection_ref: str, db: Session = Depends(get_db)) -> s
 
 
 @router.post("/api/connections/{raw_connection_ref}/refresh-status", response_model=schemas.ConnectionRead)
-def refresh_connection_status(raw_connection_ref: str, db: Session = Depends(get_db)) -> schemas.ConnectionRead:
+def refresh_connection_status(
+    raw_connection_ref: str, db: Session = Depends(get_db), revision: RevisionHeader = None,
+) -> schemas.ConnectionRead:
     """刷新 GRE 连接全部受管端点的运行状态。"""
 
-    connection = _control_connection(db, raw_connection_ref, GRE_TASKS.status)
+    connection = _control_connection(db, raw_connection_ref, GRE_TASKS.status, revision)
     for endpoint in connection.endpoints:
         create_connection_endpoint_task(db, endpoint, GRE_TASKS.status, update_pending_payload=True)
     response = _save_connection(db, connection)
@@ -484,16 +514,21 @@ def refresh_connection_status(raw_connection_ref: str, db: Session = Depends(get
 
 
 @router.delete("/api/connections/{raw_connection_ref}")
-def delete_connection(raw_connection_ref: str, db: Session = Depends(get_db)) -> dict[str, str]:
+def delete_connection(
+    raw_connection_ref: str, db: Session = Depends(get_db), revision: RevisionHeader = None,
+) -> dict[str, str]:
     """删除 GRE 连接记录，并向全部受管端点下发清理任务。"""
 
-    connection = _control_connection(db, raw_connection_ref, GRE_TASKS.delete_config)
+    connection = _control_connection(db, raw_connection_ref, GRE_TASKS.delete_config, revision)
     connection_id = connection.id
     endpoints = list(connection.endpoints)
     for endpoint in endpoints:
         _cancel_stale_reads(db, endpoint)
         stop_task = _queue_stop(db, endpoint)
-        create_connection_endpoint_task(db, endpoint, GRE_TASKS.delete_config, {"depends_on_task_id": stop_task.id})
+        task = create_connection_endpoint_task(
+            db, endpoint, GRE_TASKS.delete_config, {"depends_on_task_id": stop_task.id},
+        )
+        track_cleanup(db, endpoint, task.id)
     delete_link_monitors_where(
         db,
         models.LinkMonitor.connection_endpoint_id.in_([endpoint.id for endpoint in endpoints]),

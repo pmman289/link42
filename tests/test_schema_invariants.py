@@ -28,6 +28,28 @@ def engine():
         instance.dispose()
 
 
+def test_revision_four_is_additive_and_never_restores_unconfirmed_deletion_intent(engine):
+    migrations.migrate(engine, METADATA)
+    with engine.begin() as connection:
+        connection.exec_driver_sql("DROP TABLE connection_cleanups")
+        connection.exec_driver_sql("DELETE FROM link42_schema_revisions WHERE revision = 4")
+        connection.execute(METADATA.tables["nodes"].insert().values(name="old", agent_token_hash="old"))
+        connection.exec_driver_sql(
+            "INSERT INTO agent_tasks(node_id, type, payload, queue, priority, status) "
+            "VALUES (1, 'wireguard.delete_config', '{}', 'control', 100, 'failed')"
+        )
+        migrations.verify_existing_schema(migrations.sqlite_connection(connection), METADATA)
+    migrations.migrate(engine, METADATA)
+    with engine.begin() as connection:
+        assert connection.exec_driver_sql("SELECT count(*) FROM connection_cleanups").scalar_one() == 0
+        assert connection.exec_driver_sql("SELECT type, status FROM agent_tasks").one() == (
+            "wireguard.delete_config", "failed",
+        )
+        connection.exec_driver_sql("DROP TABLE connection_cleanups")
+        with pytest.raises(RuntimeError, match="missing Link42 schema fields in connection_cleanups"):
+            migrations.verify_existing_schema(migrations.sqlite_connection(connection), METADATA)
+
+
 def _seed_legacy(engine, monkeypatch, revision):
     with engine.begin() as connection:
         migrations.sqlite_connection(connection).executescript("""
@@ -80,7 +102,10 @@ def test_old_and_new_rows_serialize_after_timestamp_upgrade(engine, monkeypatch,
         )
         assert connection.exec_driver_sql(
             "SELECT revision, name FROM link42_schema_revisions ORDER BY revision"
-        ).all() == [(1, "legacy_schema"), (2, "monitor_targets_and_tasks"), (3, "legacy_timestamps")]
+        ).all() == [
+            (1, "legacy_schema"), (2, "monitor_targets_and_tasks"), (3, "legacy_timestamps"),
+            (4, "connection_cleanups"),
+        ]
 
     with Session(engine) as db:
         prior, = integrations.list_looking_glass_tokens(db).items

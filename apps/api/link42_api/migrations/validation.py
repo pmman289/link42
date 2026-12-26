@@ -114,10 +114,13 @@ def _verify_indexes(table: Table, indexes: dict[str, _Index]) -> None:
 
 
 def verify_structure(
-    db: sqlite3.Connection, metadata: MetaData, *, allow_missing_timestamps: bool = False,
+    db: sqlite3.Connection, metadata: MetaData, *,
+    allow_missing_timestamps: bool = False, allow_missing_cleanup: bool = False,
 ) -> None:
     for name, table in metadata.tables.items():
         fields = {row[1]: row for row in db.execute(f'PRAGMA table_info("{name}")')}
+        if allow_missing_cleanup and name == "connection_cleanups" and not fields:
+            continue
         missing = set(table.columns.keys()) - fields.keys()
         if allow_missing_timestamps and name in TIMESTAMP_TABLES:
             missing -= TIMESTAMP_FIELDS

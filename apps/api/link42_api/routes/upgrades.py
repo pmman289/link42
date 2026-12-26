@@ -18,6 +18,7 @@ from ..agent_releases import (
 from ..database import get_db
 from ..node_runtime import require_task_supported
 from ..node_tasks import enqueue_node_task, lock_node
+from ..revisions import RevisionHeader, check_revision, node_revision
 from ..schemas.validation import PathId
 from ..task_summary import summarize_agent_task
 from ..upgrade_progress import WAITING_FOR_RESTART, observe_upgrade
@@ -46,10 +47,13 @@ def request_agent_upgrade(
     node_id: PathId,
     payload: schemas.AgentUpgradeRequest,
     db: Session = Depends(get_db),
+    revision: RevisionHeader = None,
 ) -> schemas.TaskRequestResult:
     """创建 Agent 自升级任务。"""
 
     node = lock_node(db, node_id)
+    if revision is not None:
+        check_revision(revision, node_revision(node))
     observe_upgrade(db, node)
     if node.agent_update_status in WAITING_FOR_RESTART:
         raise HTTPException(status_code=409, detail="agent upgrade is awaiting restart confirmation")

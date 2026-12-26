@@ -337,6 +337,9 @@ def normalize_gre_payload(payload: dict[str, Any]) -> dict[str, Any]:
     }
     if config["previous_interface_name"] == config["interface_name"]:
         config["previous_interface_name"] = None
+    identity = _gre_identity(payload)
+    if identity is not None:
+        config["config_identity"] = identity
     if config["outer_ip_version"] == 4 and config["ttl"] is not None and not config["pmtudisc"]:
         raise ValueError("GRE ttl requires PMTU discovery")
     if config["outer_ip_version"] == 4 and config["encaplimit"] is not None:
@@ -363,10 +366,13 @@ def write_gre_config(config: dict[str, Any], config_dir: str | None = None) -> P
     target = gre_config_path(config["interface_name"], config_dir)
     ensure_managed_directory(target.parent)
     # 改名仅属于当前部署任务。开机重启时旧名字可能已属于另一条连接。
-    persistent = {key: value for key, value in config.items() if key != "previous_interface_name"}
+    transient = {"previous_interface_name", "previous_outer_ip_version", "previous_control_separate"}
+    persistent = {key: value for key, value in config.items() if key not in transient}
     content = json.dumps(persistent, ensure_ascii=False, sort_keys=True, indent=2) + "\n"
     if len(content.encode("utf-8")) > GRE_CONFIG_MAX_BYTES:
         raise ValueError("GRE config is too large")
+    # 状态采集可能等待服务管理器响应，写入前重新确认期间没有发生接管。
+    _check_gre_instance(config, config_dir)
     atomic_write_text(target, content)
     return target
 
@@ -414,6 +420,44 @@ def read_gre_config(payload: dict[str, Any], config_dir: str | None = None) -> d
     if path.stat().st_size > GRE_CONFIG_MAX_BYTES:
         raise ValueError("GRE config file is too large")
     return {"exists": True, "config_path": str(path), "config": json.loads(read_existing_text(path))}
+
+
+def _gre_identity(payload: dict[str, Any]) -> str | None:
+    identity = payload.get("config_identity", payload.get("ipam_owner"))
+    if identity is not None and (not isinstance(identity, str) or not identity.strip()):
+        raise ValueError("invalid GRE configuration identity")
+    return identity
+
+
+def _check_gre_instance(payload: dict[str, Any], config_dir: str | None) -> None:
+    """旧 JSON 只有名称。新配置还绑定主控实例，已复用的名称不能被迟到的操作清理。"""
+
+    identity = _gre_identity(payload)
+    if identity is None:
+        return
+    for name in (payload["interface_name"], payload.get("previous_interface_name")):
+        if not name:
+            continue
+        snapshot = read_gre_config({"interface_name": name}, config_dir)
+        if not snapshot["exists"]:
+            continue
+        saved = snapshot["config"]
+        if (
+            not isinstance(saved, dict) or saved.get("interface_name") != name
+            or _gre_identity(saved) not in (None, identity)
+        ):
+            raise RuntimeError(f"GRE configuration belongs to a different instance: {name}")
+
+
+def _check_gre_rollback(config: dict[str, Any], config_dir: str | None, failure: Exception) -> None:
+    """如果服务操作期间文件已被其他实例接管，不能把它覆盖为回退快照。"""
+
+    try:
+        _check_gre_instance(config, config_dir)
+    except Exception as changed:
+        raise RuntimeError(
+            f"{scrub_text_for_log(failure)}; GRE cleanup incomplete: {scrub_text_for_log(changed)}"
+        ) from failure
 
 
 def require_managed_gre_device(interface_name: str, config_dir: str | None) -> bool:
@@ -695,6 +739,8 @@ def _configure_openwrt_gre(
     response = {"changed": True, "service_backend": "openwrt-uci", "config_path": str(path)}
     transition = NetworkTransition(run_command, uci_command(), ifup_command(), ifdown_command()) if start else None
     with nullcontext() if dry_run else protect_network_file(OPENWRT_NETWORK_CONFIG, transition):
+        if not dry_run:
+            _check_gre_instance(config, config_dir)
         commands = openwrt_apply_gre_commands(config)
         if start:
             previous = config.get("previous_interface_name")
@@ -720,8 +766,10 @@ def _configure_openwrt_gre(
         try:
             response.update(command_summary(run_openwrt_gre_commands(commands, transition)))
             if start:
+                _check_gre_instance(config, config_dir)
                 response["previous_config_cleanup"] = delete_gre_config_file(config.get("previous_interface_name"), config_dir)
-        except Exception:
+        except Exception as failure:
+            _check_gre_rollback(config, config_dir, failure)
             restore_gre_config(path, old_content)
             raise
     return response
@@ -816,16 +864,21 @@ def apply_gre_config(payload: dict[str, Any], config_dir: str | None = None, dry
         return apply_openwrt_gre_config(config, config_dir, dry_run=dry_run)
     path = gre_config_path(config["interface_name"], config_dir)
     if not dry_run:
+        _check_gre_instance(config, config_dir)
         require_managed_gre_device(config["interface_name"], config_dir)
         write_gre_config(config, config_dir)
     return {"changed": not dry_run, "config_path": str(path), "config": config, "dry_run": dry_run}
 
 
-def _run_gre_link_command(command: list[str], config_dir: str | None) -> dict[str, Any]:
+def _run_gre_link_command(
+    command: list[str], config_dir: str | None, owner: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """删除旧设备或禁用旧服务时只忽略已不存在的目标。"""
 
     disabling = command[1:3] == ["disable", "--now"]
     removing = command[1:3] == ["link", "del"]
+    if owner is not None and (removing or disabling or command[1] == "restart"):
+        _check_gre_instance(owner, config_dir)
     if removing:
         require_managed_gre_device(command[3], config_dir)
     result = run_command(command, allow_failure=disabling or removing)
@@ -962,6 +1015,7 @@ def start_gre_interface(
             response["unit"] = install_gre_systemd_unit(config_dir, dry_run=True)
         return {**response, "dry_run": True, "commands": plan, "config_path": str(path)}
 
+    _check_gre_instance(config, config_dir)
     names = [current, previous] if previous else [current]
     targets = [_GreBefore.capture(name, config_dir, systemd) for name in names]
     old_content = read_gre_config_snapshot(path)
@@ -975,11 +1029,13 @@ def start_gre_interface(
             response["unit"] = install_gre_systemd_unit(config_dir)
         for command in plan:
             attempted.append(command)
-            commands.append(_run_gre_link_command(command, config_dir))
+            commands.append(_run_gre_link_command(command, config_dir, config))
             if "tunnel" in command and "add" in command:
                 created = True
+        _check_gre_instance(config, config_dir)
         response["previous_config_cleanup"] = delete_gre_config_file(previous, config_dir)
     except Exception as failure:
+        _check_gre_rollback(config, config_dir, failure)
         _restore_linux_gre(config_dir, targets, old_content, attempted, failure, created)
         raise
     return {**response, **command_summary(commands)}
@@ -1009,7 +1065,7 @@ def gre_systemd_stop_commands(interface_name: str) -> list[list[str]]:
 
 
 def _stop_one_gre(
-    interface_name: str, *, dry_run: bool, use_service: bool, config_dir: str | None, openwrt: bool,
+    interface_name: str, owner: dict[str, Any], *, dry_run: bool, use_service: bool, config_dir: str | None, openwrt: bool,
 ) -> dict[str, Any]:
     """停止单个已校验的接口，保留配置文件以便恢复。"""
 
@@ -1026,7 +1082,7 @@ def _stop_one_gre(
                 "runtime_status": "stopped",
             }
         require_managed_gre_device(interface_name, config_dir)
-        results = [_run_gre_link_command(command, config_dir) for command in service_commands]
+        results = [_run_gre_link_command(command, config_dir, owner) for command in service_commands]
         return {
             "changed": any(result["returncode"] == 0 for result in results),
             "service_backend": "systemd",
@@ -1036,7 +1092,7 @@ def _stop_one_gre(
     command = [ip_command(), "link", "del", interface_name]
     if dry_run:
         return {"changed": True, "dry_run": True, "commands": [command], "runtime_status": "stopped"}
-    result = _run_gre_link_command(command, config_dir)
+    result = _run_gre_link_command(command, config_dir, owner)
     return {"changed": result["returncode"] == 0, "delete": result, "runtime_status": "stopped"}
 
 
@@ -1049,6 +1105,8 @@ def stop_gre_interface(
     old_name = payload.get("previous_interface_name")
     previous = validate_interface_name(old_name, "previous interface name") if old_name else None
     openwrt = use_service and openwrt_gre_available()
+    if not dry_run:
+        _check_gre_instance(payload, config_dir)
     if previous and previous != current and not dry_run:
         if openwrt:
             snapshot = read_network(run_command, uci_command())
@@ -1059,11 +1117,13 @@ def stop_gre_interface(
 
     def stop(name: str) -> dict[str, Any]:
         return _stop_one_gre(
-            name, dry_run=dry_run, use_service=use_service, config_dir=config_dir, openwrt=openwrt,
+            name, payload, dry_run=dry_run, use_service=use_service, config_dir=config_dir, openwrt=openwrt,
         )
 
     result = stop(current)
     if previous and previous != current:
+        if not dry_run:
+            _check_gre_instance(payload, config_dir)
         previous_stop = stop(previous)
         result["previous_stop"] = previous_stop
         result["changed"] = bool(result["changed"] or previous_stop["changed"])
@@ -1081,8 +1141,12 @@ def delete_gre_config(payload: dict[str, Any], config_dir: str | None = None, dr
     stop_result = stop_gre_interface(payload, dry_run=dry_run, config_dir=config_dir)
     previous_stop = stop_result.pop("previous_stop", None)
     previous_config = None
+    if not dry_run:
+        _check_gre_instance(payload, config_dir)
     if previous and previous != interface_name:
         previous_config = delete_config(previous, config_dir, dry_run=dry_run)
+        if not dry_run:
+            _check_gre_instance(payload, config_dir)
     current_config = delete_config(interface_name, config_dir, dry_run=dry_run)
     return {
         **({"service_backend": "openwrt-uci"} if openwrt else {}),
@@ -1116,8 +1180,8 @@ def gre_link_stdout_is_running(stdout: str) -> bool:
     return "UP" in flags
 
 
-def gre_status(payload: dict[str, Any]) -> dict[str, Any]:
-    """读取 GRE 接口运行状态。"""
+def _gre_device_status(payload: dict[str, Any]) -> dict[str, Any]:
+    """读取一个 GRE 接口的运行状态。"""
 
     interface_name = validate_interface_name(payload["interface_name"])
     if openwrt_gre_available():
@@ -1131,7 +1195,7 @@ def gre_status(payload: dict[str, Any]) -> dict[str, Any]:
         outer_ip_version = gre_outer_ip_version(payload)
         device_name = openwrt_gre_device_name(interface_name, outer_ip_version)
         result = run_command([ip_command(), "link", "show", "dev", device_name], allow_failure=True)
-        running = (isinstance(status_payload, dict) and bool(status_payload.get("up"))) or (
+        running = (isinstance(status_payload, dict) and status_payload.get("up") is True) or (
             result["returncode"] == 0 and gre_link_stdout_is_running(str(result.get("stdout") or ""))
         )
         known = result["returncode"] == 0 or interface_is_absent(result)
@@ -1148,3 +1212,23 @@ def gre_status(payload: dict[str, Any]) -> dict[str, Any]:
         "runtime_status": "running" if running else ("stopped" if known else "unknown"),
         "link": result,
     }
+
+
+def gre_status(payload: dict[str, Any]) -> dict[str, Any]:
+    """改名回退后旧隧道仍可能在线，只有两处都明确停用才报告 stopped。"""
+
+    current = validate_interface_name(payload["interface_name"])
+    old_name = payload.get("previous_interface_name")
+    previous = validate_interface_name(old_name, "previous interface name") if old_name else None
+    result = _gre_device_status(payload)
+    if previous and previous != current and payload.get("previous_control_separate") is not True:
+        other = {**payload, "interface_name": previous}
+        if payload.get("previous_outer_ip_version") in (4, 6):
+            other["outer_ip_version"] = payload["previous_outer_ip_version"]
+        old_status = _gre_device_status(other)["runtime_status"]
+        result["previous_status"] = {"interface_name": previous, "runtime_status": old_status}
+        if old_status == "running":
+            result["runtime_status"] = "running"
+        elif old_status != "stopped" and result["runtime_status"] != "running":
+            result["runtime_status"] = "unknown"
+    return result

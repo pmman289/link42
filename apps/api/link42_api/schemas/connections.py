@@ -61,6 +61,7 @@ class ConnectionRead(BaseModel):
 
     id: int
     connection_ref: str
+    revision: str | None = None
     protocol_type: str
     protocol_label: str
     name: str

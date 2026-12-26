@@ -10,6 +10,7 @@ from link42_common.connection_types import (
 from sqlalchemy.orm import Session
 
 from . import models, schemas
+from .revisions import gre_revision
 from .connection_state import gre_connection_status
 from .monitoring import MonitorSummaries, load_monitor_summaries
 from .node_runtime import json_object
@@ -80,6 +81,7 @@ def gre_connection_read(
     ]
     return schemas.ConnectionRead(
         id=connection.id,
+        revision=gre_revision(connection),
         connection_ref=connection_ref(CONNECTION_TYPE_GRE, connection.id),
         protocol_type=CONNECTION_TYPE_GRE,
         protocol_label="GRE",

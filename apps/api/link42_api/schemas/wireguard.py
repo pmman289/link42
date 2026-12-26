@@ -260,6 +260,8 @@ class InterfaceRead(BaseModel):
     tunnel_ips: list[str]
     listen_port: int | None
     has_private_key: bool = False
+    revision: str | None = None
+    node_config_owned: bool | None = None
     public_key: str | None
     mtu: int | None
     table_name: str | None

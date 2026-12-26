@@ -300,8 +300,12 @@ def business_state(db, now: datetime, monkeypatch) -> dict:
         if name == "system_settings":
             query = query.where(table.c.key != "controller_version")
         rows = [dict(row) for row in db.execute(query).mappings()]
+        if name == "connection_cleanups":
+            assert rows == [], "新结构不能将历史任务转为可重试的清理"
+            continue
         assert rows, f"旧版表 {name} 缺少样本"
         state[name] = [len(rows), digest(rows)]
+    assert len(state) == 16
     interfaces = db.scalars(select(models.WireGuardInterface).order_by(models.WireGuardInterface.id))
     configs = [wireguard_service.render_interface_config(interface) for interface in interfaces]
     with monkeypatch.context() as clock:

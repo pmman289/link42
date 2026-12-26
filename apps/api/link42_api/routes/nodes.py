@@ -19,6 +19,7 @@ from ..monitoring import delete_link_monitors_where
 from ..node_retirement import NodeRetirement, cancel_node_plans
 from ..node_runtime import node_read_with_runtime_status, node_runtime_status
 from ..node_tasks import lock_node
+from ..revisions import RevisionHeader, check_revision, node_revision
 from ..schemas.validation import PathId
 from ..write_conflicts import flush_unique_or_conflict
 
@@ -60,10 +61,13 @@ def update_node(
     node_id: PathId,
     payload: schemas.NodeUpdate,
     db: Session = Depends(get_db),
+    revision: RevisionHeader = None,
 ) -> schemas.NodeRead:
     """修改节点基础信息和入口地址。"""
 
     node = lock_node(db, node_id)
+    if revision is not None:
+        check_revision(revision, node_revision(node))
     values = payload.model_dump(exclude_unset=True)
     if "region" in values:
         values["region"] = values["region"] or None
@@ -143,12 +147,16 @@ def retire_node(
 
 
 @router.delete("/api/nodes/{node_id}")
-def delete_node(node_id: PathId, db: Session = Depends(get_db)) -> dict[str, str]:
+def delete_node(
+    node_id: PathId, db: Session = Depends(get_db), revision: RevisionHeader = None,
+) -> dict[str, str]:
     """删除空节点及其历史数据；仍参与连接的节点必须先清空连接。"""
 
-    node = db.get(models.Node, node_id)
+    node = lock_node(db, node_id) if revision is not None else db.get(models.Node, node_id)
     if node is None:
         raise HTTPException(status_code=404, detail="node not found")
+    if revision is not None:
+        check_revision(revision, node_revision(node))
     wireguard_interface = db.scalar(
         select(models.WireGuardInterface).where(models.WireGuardInterface.node_id == node_id).limit(1)
     )
@@ -186,6 +194,7 @@ def _remove_node_records(node: models.Node, db: Session, *, retiring: bool = Fal
         (models.ImportCandidate, models.ImportCandidate.node_id),
         (models.PortInventoryEntry, models.PortInventoryEntry.node_id),
         (models.PortInventorySetting, models.PortInventorySetting.node_id),
+        (models.ConnectionCleanup, models.ConnectionCleanup.node_id),
         (models.AgentTask, models.AgentTask.node_id),
     ):
         db.execute(
@@ -229,9 +238,13 @@ def _remove_node_records(node: models.Node, db: Session, *, retiring: bool = Fal
 
 
 @router.post("/api/nodes/{node_id}/rotate-agent-token", response_model=schemas.NodeCreateResult)
-def rotate_agent_token(node_id: PathId, db: Session = Depends(get_db)) -> schemas.NodeCreateResult:
+def rotate_agent_token(
+    node_id: PathId, db: Session = Depends(get_db), revision: RevisionHeader = None,
+) -> schemas.NodeCreateResult:
     """轮换节点 Agent token，旧 token 会立即失效。"""
     node = lock_node(db, node_id)
+    if revision is not None:
+        check_revision(revision, node_revision(node))
     token = generate_token("l42agent")
     node.agent_token_hash = hash_token(token)
     db.flush()

@@ -31,6 +31,7 @@ from ..node_runtime import (
     require_task_supported,
 )
 from ..node_tasks import enqueue_node_task, lock_node
+from ..revisions import RevisionHeader, check_revision, wireguard_revision
 from ..schemas.validation import PathId, _validate_linux_interface_name, _validate_wireguard_key
 from ..task_summary import summarize_agent_task
 from ..wireguard_configs import imported_secret_ref, validate_wireguard_ipv6_mtu
@@ -184,7 +185,9 @@ def import_candidate(
 
 @router.post("/api/wireguard/interfaces/{interface_id}/take-over", response_model=schemas.ChangePlanRead)
 @router.post("/api/wireguard/configs/{interface_id}/take-over", response_model=schemas.ChangePlanRead)
-def take_over_imported_interface(interface_id: PathId, db: Session = Depends(get_db)) -> models.ChangePlan:
+def take_over_imported_interface(
+    interface_id: PathId, db: Session = Depends(get_db), revision: RevisionHeader = None,
+) -> models.ChangePlan:
     """为导入配置生成接管计划，确认后才会覆盖节点配置。"""
     ensure_sqlite_transaction(db, immediate=True)
     # 与转受管连接保持一致的节点、接口锁顺序，再核对当前节点的归属。
@@ -203,6 +206,8 @@ def take_over_imported_interface(interface_id: PathId, db: Session = Depends(get
     )
     if interface is None:
         raise HTTPException(status_code=404, detail="interface not found")
+    if revision is not None:
+        check_revision(revision, wireguard_revision(interface))
     if interface.source != "imported":
         raise HTTPException(status_code=400, detail="only imported interfaces need takeover")
     if interface.managed:

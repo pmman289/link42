@@ -23,7 +23,7 @@ from .agent_releases import agent_upgrade_snapshot_error
 from .database import transaction_savepoint
 from .database_results import affected_rows
 from .looking_glass_permissions import cancel_unauthorized_queries
-from .node_runtime import node_supports_mimic_platform, node_uses_openwrt_uci
+from .node_runtime import node_supports_mimic_platform, node_uses_openwrt_uci, parse_version
 from .task_identity import config_identity, task_dependency_id, task_targets
 from .task_lifecycle import (
     fail_active_task,
@@ -234,6 +234,11 @@ def _snapshot_error(db: Session, node: models.Node, task: models.AgentTask) -> s
     if task.type == WIREGUARD_TASKS.apply_config:
         if payload.get("rename_with_rollback") is True and WIREGUARD_SAFE_RENAME not in capabilities:
             return "agent no longer supports WireGuard rename rollback"
+    if (
+        task.type in (GRE_TASKS.stop, GRE_TASKS.status) and payload.get("previous_interface_name")
+        and payload.get("previous_control_separate") is not True and parse_version(node.agent_version) < (0, 7, 0)
+    ):
+        return "agent requires separate GRE tasks for the previous interface"
     if task.type in (GRE_TASKS.apply_config, GRE_TASKS.start):
         if (
             task.type == GRE_TASKS.start and payload.get("start_with_config") is True

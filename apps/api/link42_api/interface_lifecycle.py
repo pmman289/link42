@@ -41,6 +41,8 @@ def require_node_cleanup_finished(db: Session, node_id: int) -> None:
         *_active_node_writes(node_id, _DEVICE_WRITES + _MIDDLEWARE_CLEANUP),
     ).limit(1)) is not None:
         raise HTTPException(status_code=409, detail="node has unfinished connection tasks")
+    if db.scalar(select(models.ConnectionCleanup.id).where(models.ConnectionCleanup.node_id == node_id).limit(1)):
+        raise HTTPException(status_code=409, detail="node has unresolved connection cleanups")
 
 
 def ensure_unique_interface_name(
@@ -49,6 +51,8 @@ def ensure_unique_interface_name(
     name: str,
     exclude_interface_id: int | None = None,
     exclude_connection_endpoint_id: int | None = None,
+    *,
+    exclude_cleanup_id: int | None = None,
 ) -> None:
     """跨协议保留当前名、尚未清理的旧名和已删记录的在途任务所用名称。"""
 
@@ -71,6 +75,12 @@ def ensure_unique_interface_name(
     for payload in db.scalars(select(models.AgentTask.payload).where(*_active_node_writes(node_id, _DEVICE_WRITES))):
         if isinstance(payload, dict) and name in (payload.get("interface_name"), payload.get("previous_interface_name")):
             raise HTTPException(status_code=409, detail="interface name reserved by active task")
+    cleanup = models.ConnectionCleanup
+    if db.scalar(select(cleanup.id).where(
+        cleanup.node_id == node_id, cleanup.id != exclude_cleanup_id,
+        (cleanup.interface_name == name) | (cleanup.previous_name == name),
+    ).limit(1)) is not None:
+        raise HTTPException(status_code=409, detail="interface name reserved by unresolved cleanup")
 
 
 def require_not_stopping(db: Session, target: ConfigTarget) -> None:

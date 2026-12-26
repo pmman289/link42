@@ -1,0 +1,59 @@
+.panel {
+  container-type: inline-size;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.note { padding: 0 var(--panel-inset) 14px; }
+.list { margin: 0; padding: 0; list-style: none; }
+.row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.35fr) minmax(97px, .75fr) minmax(144px, 1fr) 174px;
+  gap: 8px 16px;
+  align-items: center;
+  border-top: 1px solid var(--border);
+  padding: 13px var(--panel-inset);
+  font-size: 13px;
+}
+.row strong { color: var(--text-strong); font-size: 14px; font-weight: 600; }
+.row small { color: var(--muted); font-size: 12px; }
+.node, .names { display: grid; gap: 3px; }
+.state { display: flex; flex-direction: column; align-items: start; gap: 3px; }
+.task { min-height: 34px; justify-self: start; }
+.actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: end; gap: 6px 14px; }
+.actions button { min-height: 36px; padding-inline: 9px; }
+.actions button:last-child { padding-inline: 0; color: var(--danger); }
+.warning {
+  color: var(--warning);
+  background: var(--warning-soft);
+  padding: 12px 14px;
+  font-size: 13px;
+  line-height: 1.7;
+  border-radius: 6px;
+}
+
+@container (max-width: 750px) {
+  .row {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.25fr) minmax(0, 1fr);
+    grid-template-areas: "node names state" "task actions actions";
+  }
+  .node { grid-area: node; }
+  .names { grid-area: names; }
+  .task { grid-area: task; }
+  .state { grid-area: state; text-align: end; align-items: end; }
+  .actions { grid-area: actions; }
+}
+
+@container (max-width: 490px) {
+  .row {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    grid-template-areas: "node state" "names task" "actions actions";
+    gap: 8px;
+  }
+  .task { justify-self: end; }
+  .actions { justify-content: start; }
+}
+
+@container (max-width: 350px) {
+  .actions small { flex-basis: 100%; }
+}

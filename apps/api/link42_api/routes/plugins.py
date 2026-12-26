@@ -23,6 +23,7 @@ from ..node_runtime import (
     require_task_supported,
 )
 from ..node_tasks import enqueue_node_task, lock_node
+from ..revisions import RevisionHeader, check_revision, node_revision
 from ..schemas.validation import PathId
 from ..task_summary import summarize_agent_task
 
@@ -148,10 +149,13 @@ def install_node_middleware(
     node_id: PathId,
     plugin: str,
     db: Session = Depends(get_db),
+    revision: RevisionHeader = None,
 ) -> schemas.TaskRequestResult:
     """为节点创建中间层插件安装任务。"""
 
     node = require_online_node(db, node_id, writing=True)
+    if revision is not None:
+        check_revision(revision, node_revision(node))
     if plugin != "mimic":
         raise HTTPException(status_code=404, detail="middleware plugin not found")
     if "middleware.mimic" in set(node.agent_capabilities or []):

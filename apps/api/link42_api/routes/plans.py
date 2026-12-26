@@ -15,6 +15,7 @@ from ..database import ensure_sqlite_transaction, get_db
 from ..database_results import affected_rows
 from ..interface_lifecycle import require_not_stopping
 from ..node_runtime import require_online_node, require_task_supported
+from ..revisions import RevisionHeader, check_revision, wireguard_revision
 from ..schemas.validation import PathId
 from ..task_lifecycle import expire_task_if_overdue
 from ..task_summary import summarize_agent_task
@@ -28,15 +29,21 @@ logger = logging.getLogger(__name__)
 
 @router.post("/api/wireguard/interfaces/{interface_id}/plan-apply", response_model=schemas.ChangePlanRead)
 @router.post("/api/wireguard/configs/{interface_id}/plan-apply", response_model=schemas.ChangePlanRead)
-def plan_apply(interface_id: PathId, db: Session = Depends(get_db)) -> models.ChangePlan:
+def plan_apply(
+    interface_id: PathId, db: Session = Depends(get_db), revision: RevisionHeader = None,
+) -> models.ChangePlan:
     """为 WireGuard 配置生成部署计划，但不立即下发到 Agent。"""
+    ensure_sqlite_transaction(db, immediate=True)
     interface = db.scalar(
         select(models.WireGuardInterface)
+        .execution_options(populate_existing=True)
         .options(selectinload(models.WireGuardInterface.peers))
         .where(models.WireGuardInterface.id == interface_id)
     )
     if interface is None:
         raise HTTPException(status_code=404, detail="interface not found")
+    if revision is not None:
+        check_revision(revision, wireguard_revision(interface))
     require_online_node(db, interface.node_id)
     if interface.source == "managed-node":
         raise HTTPException(status_code=400, detail="managed node links are deployed directly")

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import ipaddress
 
-from fastapi import HTTPException
+from fastapi import HTTPException, Response
 from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
 
@@ -14,9 +14,10 @@ from .database import ensure_sqlite_transaction
 from .interface_lifecycle import owns_wireguard_config
 from .monitoring import MonitorSummaries, load_monitor_summaries
 from .node_runtime import require_online_node
+from .revisions import check_revision, set_revision, wireguard_revision
 from .wireguard_plans import require_individual_config
 from .wireguard_service import CLEARED_SECRET_REF
-from .write_conflicts import commit_unique_or_conflict
+from .write_conflicts import flush_unique_or_conflict
 
 
 def validate_wireguard_ipv6_mtu(mtu: int | None, *tunnel_ip_groups: list[str]) -> None:
@@ -54,6 +55,8 @@ def interface_read(
     """把 WireGuard 配置转成带监测摘要的响应。"""
 
     result = schemas.InterfaceRead.model_validate(interface)
+    result.revision = wireguard_revision(interface)
+    result.node_config_owned = owns_wireguard_config(interface)
     if summaries is None:
         summaries = load_monitor_summaries(db, interface_ids=[interface.id])
     result.monitor_summary = summaries.interfaces.get(interface.id)
@@ -83,10 +86,15 @@ def set_unique_peer(
     config_id: int,
     payload: schemas.PeerCreate,
     db: Session,
-) -> models.WireGuardPeer:
+    *,
+    revision: str | None = None,
+    response: Response | None = None,
+) -> models.WireGuardPeer | schemas.PeerRead:
     """保存唯一对端，兼容缺少唯一约束的旧库。"""
 
     config = get_wireguard_config_or_404(config_id, db, writing=True)
+    if revision is not None:
+        check_revision(revision, wireguard_revision(config))
     require_individual_config(config)
     require_online_node(db, config.node_id)
     existing_peers = list(
@@ -101,9 +109,13 @@ def set_unique_peer(
     for duplicate in existing_peers[1:]:
         db.delete(duplicate)
     db.add(peer)
-    commit_unique_or_conflict(db, "wireguard peer already exists")
-    db.refresh(peer)
-    return peer
+    flush_unique_or_conflict(db, "wireguard peer already exists")
+    result = schemas.PeerRead.model_validate(peer) if response is not None else peer
+    if response is not None:
+        db.expire(config, ["peers"])
+        set_revision(response, wireguard_revision(config))
+    db.commit()
+    return result
 
 
 def get_unique_peer(config_id: int, db: Session) -> models.WireGuardPeer | None:

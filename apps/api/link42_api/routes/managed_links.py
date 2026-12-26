@@ -9,8 +9,9 @@ from link42_common.connection_types import WIREGUARD_FILE_GUARD, WIREGUARD_SAFE_
 from sqlalchemy.orm import Session
 
 from .. import models, schemas
+from ..connection_cleanup import track_cleanup
 from ..connection_state import set_extra_value
-from ..database import get_db
+from ..database import ensure_sqlite_transaction, get_db
 from ..import_candidates import mark_import_candidate_available_for_interface
 from ..interface_lifecycle import (
     active_interface_name,
@@ -33,6 +34,7 @@ from ..middleware_deployment import (
 )
 from ..monitoring import delete_link_monitors_where
 from ..node_runtime import require_online_node
+from ..revisions import HttpResponse, RevisionHeader, check_revision, set_revision, wireguard_revision
 from ..schemas.validation import PathId
 from ..task_queue import cancel_pending_config_tasks, find_config_task
 from ..wireguard_configs import (
@@ -75,6 +77,7 @@ def create_managed_link(
     node_id: PathId,
     payload: schemas.ManagedLinkCreate,
     db: Session = Depends(get_db),
+    revision: RevisionHeader = None,
 ) -> schemas.ManagedLinkCreateResult:
     """在两个受管节点之间创建点对点 WireGuard 连接期望状态。"""
 
@@ -90,6 +93,9 @@ def create_managed_link(
     local_node, peer_node = nodes[node_id], nodes[payload.peer_node_id]
     replace_local = get_replace_interface(db, payload.replace_local_interface_id, node_id)
     replace_peer = get_replace_interface(db, payload.replace_peer_interface_id, payload.peer_node_id)
+    if revision is not None:
+        current = ".".join(wireguard_revision(item) if item else "-" for item in (replace_local, replace_peer))
+        check_revision(revision, current)
     replace_local_peer = get_unique_peer(replace_local.id, db) if replace_local else None
     replace_peer_peer = get_unique_peer(replace_peer.id, db) if replace_peer else None
     if replace_local_peer and not endpoint_points_to_node(replace_local_peer.endpoint_host, peer_node) and not payload.force_endpoint_mismatch:
@@ -249,10 +255,15 @@ def create_managed_link(
 
 
 @router.get("/api/wireguard/configs/{interface_id}/managed-link", response_model=schemas.ManagedLinkRead)
-def get_managed_link(interface_id: PathId, db: Session = Depends(get_db)) -> dict[str, object]:
+def get_managed_link(
+    interface_id: PathId, db: Session = Depends(get_db), response: HttpResponse = None,
+) -> dict[str, object]:
     """读取受管节点连接的双端配置。"""
 
+    ensure_sqlite_transaction(db)
     local_interface, peer_interface, local_peer, peer_peer = get_managed_link_bundle(db, interface_id)
+    if response is not None:
+        set_revision(response, wireguard_revision(local_interface, peer_interface))
     return managed_link_view(db, local_interface, peer_interface, local_peer, peer_peer)
 
 
@@ -261,11 +272,15 @@ def update_managed_link(
     interface_id: PathId,
     payload: schemas.ManagedLinkUpdate,
     db: Session = Depends(get_db),
+    revision: RevisionHeader = None,
+    response: HttpResponse = None,
 ) -> dict[str, object]:
     """编辑受管节点连接，并直接下发双方配置。"""
 
     validate_wireguard_ipv6_mtu(payload.mtu, payload.local_tunnel_ips, payload.peer_tunnel_ips)
     local_interface, peer_interface, local_peer, peer_peer = get_managed_link_bundle(db, interface_id, writing=True)
+    if revision is not None:
+        check_revision(revision, wireguard_revision(local_interface, peer_interface))
     for interface in (local_interface, peer_interface):
         if interface.runtime_status == "stopping":
             require_not_stopping(db, interface)
@@ -334,25 +349,31 @@ def update_managed_link(
         db, middleware, local_interface, peer_interface, local_endpoint, peer_endpoint,
         payload.local_endpoint_port, payload.peer_endpoint_port, cleanup_by_node,
     )
-    commit_unique_or_conflict(db, "interface name already exists on node")
-    db.refresh(local_interface)
-    db.refresh(peer_interface)
-    db.refresh(local_peer)
-    db.refresh(peer_peer)
+    flush_unique_or_conflict(db, "interface name already exists on node")
+    view = managed_link_view(db, local_interface, peer_interface, local_peer, peer_peer)
+    if response is not None:
+        # 响应体和版本来自同一写事务。避免提交后重新读取别的管理员刚写入的配置。
+        view = schemas.ManagedLinkRead.model_validate(view).model_dump()
+        set_revision(response, wireguard_revision(local_interface, peer_interface))
+    db.commit()
     logger.info(
         "更新受管连接 local_interface_id=%s peer_interface_id=%s middleware=%s",
         local_interface.id,
         peer_interface.id,
         (middleware or {}).get("type"),
     )
-    return managed_link_view(db, local_interface, peer_interface, local_peer, peer_peer)
+    return view
 
 
 @router.post("/api/wireguard/configs/{interface_id}/managed-link/start", response_model=schemas.ManagedLinkRead)
-def start_managed_link(interface_id: PathId, db: Session = Depends(get_db)) -> dict[str, object]:
+def start_managed_link(
+    interface_id: PathId, db: Session = Depends(get_db), revision: RevisionHeader = None,
+) -> dict[str, object]:
     """同时启动受管连接双方。"""
 
     local_interface, peer_interface, local_peer, peer_peer = get_managed_link_bundle(db, interface_id, writing=True)
+    if revision is not None:
+        check_revision(revision, wireguard_revision(local_interface, peer_interface))
     require_online_node(db, local_interface.node_id)
     require_online_node(db, peer_interface.node_id)
     middleware = oriented_middleware(db, local_interface, peer_interface)
@@ -392,10 +413,14 @@ def start_managed_link(interface_id: PathId, db: Session = Depends(get_db)) -> d
 
 
 @router.post("/api/wireguard/configs/{interface_id}/managed-link/stop", response_model=schemas.ManagedLinkRead)
-def stop_managed_link(interface_id: PathId, db: Session = Depends(get_db)) -> dict[str, object]:
+def stop_managed_link(
+    interface_id: PathId, db: Session = Depends(get_db), revision: RevisionHeader = None,
+) -> dict[str, object]:
     """同时断开受管连接双方。"""
 
     local_interface, peer_interface, local_peer, peer_peer = get_managed_link_bundle(db, interface_id, writing=True)
+    if revision is not None:
+        check_revision(revision, wireguard_revision(local_interface, peer_interface))
     require_online_node(db, local_interface.node_id)
     require_online_node(db, peer_interface.node_id)
     middleware = oriented_middleware(db, local_interface, peer_interface)
@@ -412,10 +437,13 @@ def delete_managed_link(
     interface_id: PathId,
     db: Session = Depends(get_db),
     delete_node_config: bool = False,
+    revision: RevisionHeader = None,
 ) -> dict[str, str]:
     """同时删除受管连接双方；必须先断开双方接口。"""
 
     local_interface, peer_interface, local_peer, peer_peer = get_managed_link_bundle(db, interface_id, writing=True)
+    if revision is not None:
+        check_revision(revision, wireguard_revision(local_interface, peer_interface))
     require_online_node(db, local_interface.node_id)
     require_online_node(db, peer_interface.node_id)
     for interface in (local_interface, peer_interface):
@@ -431,11 +459,14 @@ def delete_managed_link(
                 db, interface, middleware_deployment_types(middleware["type"]), "managed link deleted",
             )
         mark_import_candidate_available_for_interface(db, interface, remove=delete_node_config)
+        tail = prerequisites.get(interface.node_id)
         if delete_node_config and should_delete_node_config_file(interface):
-            enqueue_interface_task_once(
+            _, task = enqueue_interface_task_once_with_task(
                 db, interface, WIREGUARD_TASKS.delete_config,
-                {"interface_name": active_interface_name(interface), **_after(prerequisites.get(interface.node_id))},
+                {"interface_name": active_interface_name(interface), **_after(tail)},
             )
+            tail = task.id
+        track_cleanup(db, interface, tail)
 
     delete_link_monitors_where(
         db,

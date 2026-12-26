@@ -12,7 +12,7 @@ from link42_common.agent_protocol import AGENT_MUTATING_TASKS
 from link42_common.connection_types import GRE_TASKS, WIREGUARD_TASKS
 from link42_common.diagnostics import scrub_text_for_log, summarize_task_result
 from link42_common.time import utc_now
-from sqlalchemy import and_, func, or_, select, update
+from sqlalchemy import and_, delete, func, or_, select, update
 from sqlalchemy.orm import Session
 
 from . import models
@@ -95,6 +95,14 @@ def apply_task_outcome(db: Session, task: models.AgentTask) -> None:
 
     _update_node_task_status(db, task)
     apply_connection_result(db, task)
+    if task.status == "succeeded" and task.type in (
+        WIREGUARD_TASKS.delete_config, GRE_TASKS.delete_config, "middleware.udp2raw.delete", "middleware.mimic.delete",
+    ):
+        # 只有当前清理链的最后一项成功才能释放设备名。失败和过期的回执不能移除重试记录。
+        db.execute(delete(models.ConnectionCleanup).where(
+            models.ConnectionCleanup.task_id == task.id,
+            models.ConnectionCleanup.node_id == task.node_id,
+        ))
     if task.change_plan_id is not None:
         plan = db.get(models.ChangePlan, task.change_plan_id)
         if plan is not None:

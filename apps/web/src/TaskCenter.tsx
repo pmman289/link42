@@ -1,7 +1,9 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowUpRight, ChevronLeft, ChevronRight, CircleAlert, ClipboardList, Pause, Play, Search, X,
 } from "lucide-react";
+import { ConnectionCleanups, cleanupPath, type ConnectionCleanup } from "./ConnectionCleanups";
+import { refreshInterval } from "./console/useNetwork";
 import { useResource } from "./console/useResource";
 import { formatDateTime } from "./dateTime";
 import { pollWhileVisible } from "./visiblePolling";
@@ -59,6 +61,9 @@ export default function TaskCenter({ nodes, refreshKey = 0, onSelectNode }: Prop
   const [paused, setPaused] = useState(false);
   const resource = useResource<TaskPage>(taskPath(filters, cursors[cursors.length - 1]));
   const { data, loading, error, refresh } = resource;
+  const cleanups = useResource<ConnectionCleanup[]>(cleanupPath);
+  const { refresh: refreshCleanups } = cleanups;
+  const emptySince = !cleanups.error && !cleanups.data?.length ? cleanups.updatedAt?.getTime() : undefined;
   const byId = useMemo(() => new Map(nodes.map((node) => [node.id, node])), [nodes]);
   const initialRefresh = useRef(refreshKey);
   const top = useRef<HTMLHeadingElement>(null);
@@ -66,16 +71,25 @@ export default function TaskCenter({ nodes, refreshKey = 0, onSelectNode }: Prop
   const next = data?.next_before_id;
   const latest = !cursors.length;
 
+  const refreshAll = useCallback(() => {
+    void refresh(true);
+    void refreshCleanups(true);
+  }, [refresh, refreshCleanups]);
+
   useEffect(() => {
     if (paused || !latest) return;
-    return pollWhileVisible(() => { void refresh(); }, 5000);
-  }, [paused, refresh, latest]);
+    return pollWhileVisible(() => {
+      void refresh();
+      // 清理列表独立于任务筛选。没有待办时降低频率，仍可发现其他会话发起的删除。
+      if (emptySince === undefined || Date.now() - emptySince >= 30000) void refreshCleanups();
+    }, refreshInterval);
+  }, [paused, refresh, latest, emptySince, refreshCleanups]);
 
   useEffect(() => {
     if (refreshKey === initialRefresh.current) return;
     initialRefresh.current = refreshKey;
-    void refresh(true);
-  }, [refreshKey, refresh]);
+    refreshAll();
+  }, [refreshKey, refreshAll]);
 
   function changeFilter(field: keyof typeof filters, value: string) {
     setCursors([]);
@@ -90,17 +104,26 @@ export default function TaskCenter({ nodes, refreshKey = 0, onSelectNode }: Prop
 
   function goToPage(path: number[]) {
     setCursors(path);
+    if (!path.length && !paused) void refreshCleanups(true);
     top.current?.focus({ preventScroll: true });
     top.current?.scrollIntoView({ block: "nearest" });
   }
 
-  return (
+  function showTask(id: number) {
+    setFilters({ ...emptyFilters, task_id: String(id) });
+    setDraft(String(id));
+    setCursors([]);
+    top.current?.focus({ preventScroll: true });
+    top.current?.scrollIntoView({ block: "start" });
+  }
+
+  const records = (
     <section className="dashboardCard taskCenter" aria-labelledby="tasks-title">
       <div className="cardHeader">
         <h2 id="tasks-title" ref={top} tabIndex={-1}>执行记录</h2>
         {latest ? <button className="secondary taskLive" type="button" onClick={() => {
           setPaused(!paused);
-          if (paused) void refresh(true);
+          if (paused) refreshAll();
         }}>{paused ? <Play size={14} /> : <Pause size={14} />}{paused ? "恢复自动更新" : "暂停自动更新"}</button>
           : <button type="button" className="textButton" onClick={() => goToPage([])}>回到最新</button>}
       </div>
@@ -161,4 +184,10 @@ export default function TaskCenter({ nodes, refreshKey = 0, onSelectNode }: Prop
       </footer>
     </section>
   );
+
+  return <>
+    <ConnectionCleanups resource={cleanups} nodes={byId} showTask={showTask}
+      refreshTasks={() => void refresh(true)} focusRecords={() => top.current?.focus()} />
+    {records}
+  </>;
 }

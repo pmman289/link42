@@ -409,6 +409,22 @@ class AgentTask(TimestampMixin, Base):
     change_plan: Mapped[ChangePlan | None] = relationship(back_populates="tasks")
 
 
+class ConnectionCleanup(TimestampMixin, Base):
+    """保留移除连接后未完成的节点清理。配置正文仅存在加密任务内。"""
+
+    __tablename__ = "connection_cleanups"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    revision: Mapped[str] = mapped_column(String(32), unique=True)
+    task_id: Mapped[int] = mapped_column(ForeignKey("agent_tasks.id"), unique=True)
+    node_id: Mapped[int] = mapped_column(ForeignKey("nodes.id"), index=True)
+    protocol: Mapped[str] = mapped_column(String(16))
+    interface_name: Mapped[str] = mapped_column(String(32))
+    previous_name: Mapped[str | None] = mapped_column(String(32))
+    config_identity: Mapped[str] = mapped_column(String(128))
+    uci: Mapped[bool] = mapped_column(Boolean)
+
+
 class IntegrationApiKey(TimestampMixin, Base):
     """第三方集成 API Token 元数据，明文 token 只在创建或轮换时返回一次。"""
 

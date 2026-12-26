@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ipaddress
+import json
 import logging
 from typing import Any
 
@@ -13,7 +14,7 @@ from sqlalchemy.orm import Session, selectinload
 
 from . import models, schemas
 from .database import ensure_sqlite_transaction
-from .node_runtime import json_object, require_task_supported
+from .node_runtime import json_object, parse_version, require_task_supported
 from .task_identity import config_identity
 from .task_queue import (
     cancel_pending_config_tasks,
@@ -147,8 +148,56 @@ def gre_task_payload(endpoint: models.ConnectionEndpoint) -> dict[str, Any]:
     }
     if previous_interface_name and previous_interface_name != endpoint.interface_name:
         payload["previous_interface_name"] = previous_interface_name
+        previous_family = json_object(endpoint.extras).get("previous_outer_ip_version")
+        if previous_family in ("4", "6"):
+            payload["previous_outer_ip_version"] = int(previous_family)
     payload["config_identity"] = config_identity(endpoint)
     return payload
+
+
+def _deployed_gre_config(endpoint: models.ConnectionEndpoint) -> dict[str, Any]:
+    """历史快照可能为空或无法解析，不能据此跳过重新部署。"""
+
+    try:
+        return json_object(json.loads(endpoint.deployed_config or "{}"))
+    except (ValueError, RecursionError):
+        return {}
+
+
+def require_retargetable_gre(endpoint: models.ConnectionEndpoint) -> None:
+    """两阶段改名可能已写入新文件、尚未删除旧文件，此时再次改名会遗失其中一个名称。"""
+
+    if (
+        json_object(endpoint.extras).get("previous_interface_name")
+        and _deployed_gre_config(endpoint).get("interface_name") == endpoint.interface_name
+    ):
+        raise HTTPException(status_code=409, detail="complete the pending GRE rename before changing the interface name")
+
+
+def split_previous_gre_control(
+    db: Session, node: models.Node, task_type: str, payload: dict[str, Any],
+) -> dict[str, Any]:
+    """0.6 的 stop、status 只识别 interface_name，先单独处理旧设备。"""
+
+    if (
+        task_type not in (GRE_TASKS.stop, GRE_TASKS.status) or not payload.get("previous_interface_name")
+        or payload.get("previous_control_separate") is True or parse_version(node.agent_version) >= (0, 7, 0)
+    ):
+        return payload
+    previous = dict(payload)
+    previous["interface_name"] = previous.pop("previous_interface_name")
+    if "previous_outer_ip_version" in previous:
+        previous["outer_ip_version"] = previous.pop("previous_outer_ip_version")
+    first = models.AgentTask(
+        node_id=node.id, type=task_type, payload=previous,
+        dedup_key=f"{payload['config_identity']}:{task_type}:previous",
+    )
+    db.add(first)
+    db.flush()
+    # 旧名 stop 需要在部署失败后执行。新名 stop 必须等旧名成功，才能确认整端已停止。
+    current = {**payload, "depends_on_task_id": first.id, "previous_control_separate": True}
+    current.pop("continue_after_dependency_failure", None)
+    return current
 
 
 def create_connection_endpoint_task(
@@ -169,6 +218,12 @@ def create_connection_endpoint_task(
     if payload_extra:
         payload.update(payload_extra)
     pending = find_config_task(db, endpoint, [task_type], ["pending"])
+    if node is not None and task_type in (GRE_TASKS.stop, GRE_TASKS.status) and payload.get("previous_interface_name"):
+        # 调用方已锁定连接。重复 stop、delete 和查询都复用链尾，不得改写第一步的依赖。
+        active = pending or find_config_task(db, endpoint, [task_type], ["running"])
+        if active is not None:
+            return active
+        payload = split_previous_gre_control(db, node, task_type, payload)
     changed, task = enqueue_config_task(
         db, endpoint, models.AgentTask(node_id=endpoint.node_id, type=task_type, payload=payload), pending,
         update_pending_payload=update_pending_payload,
@@ -177,6 +232,26 @@ def create_connection_endpoint_task(
     if changed:
         logger.info("创建或更新连接端点任务 task=%s", summarize_agent_task(task))
     return task
+
+
+def enqueue_gre_start(db: Session, endpoint: models.ConnectionEndpoint) -> None:
+    """已回退的旧设备可能仍在运行。重试应部署新快照，原部署尚在执行时只复用任务。"""
+
+    extras = json_object(endpoint.extras)
+    retry = bool(extras.get("previous_interface_name") or extras.get("last_error"))
+    if endpoint.runtime_status == "running" and not retry:
+        return
+    if find_config_task(db, endpoint, [GRE_TASKS.apply_config, GRE_TASKS.start], ["pending", "running"]):
+        return
+    # 旧节点的 apply 可能已被 stop 取消。只在上次成功快照相同时单独启动。
+    if (
+        retry or GRE_START_WITH_CONFIG in (endpoint.node.agent_capabilities or [])
+        or _deployed_gre_config(endpoint) != gre_task_payload(endpoint)
+    ):
+        enqueue_gre_apply_and_start(db, endpoint)
+    else:
+        create_connection_endpoint_task(db, endpoint, GRE_TASKS.start)
+        endpoint.runtime_status = "starting"
 
 
 def enqueue_gre_apply_and_start(db: Session, endpoint: models.ConnectionEndpoint) -> None:
