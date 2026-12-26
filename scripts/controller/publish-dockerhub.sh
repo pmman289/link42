@@ -4,152 +4,157 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 # shellcheck disable=SC1091
 . "$ROOT_DIR/scripts/lib/release.sh"
+link42_usage '[VERIFY_ONLY=1] scripts/controller/publish-dockerhub.sh [tag]' 1 "$@"
 link42_load_release_env
+link42_check_flags PUSH_LATEST SKIP_VERIFY LOCAL_VERIFY VERIFY_ONLY SKIP_PREPARE_AGENT_RELEASES REBUILD_AGENT_RELEASES
+PYTHON_BIN="$(link42_python)"
+export PYTHON_BIN
 
 IMAGE_REPO="${IMAGE_REPO:-pmman/link42}"
 IMAGE_TAG="${1:-${IMAGE_TAG:-$(date +%Y%m%d-%H%M%S)}}"
-IMAGE_NAME="$IMAGE_REPO:$IMAGE_TAG"
+IMAGE_NAME="$(link42_tagged_image "$IMAGE_REPO" "$IMAGE_TAG")"
 PUSH_LATEST="${PUSH_LATEST:-1}"
 SKIP_VERIFY="${SKIP_VERIFY:-0}"
 LOCAL_VERIFY="${LOCAL_VERIFY:-1}"
-TEST_CONTAINER="${TEST_CONTAINER:-link42-publish-test}"
-TEST_VOLUME="${TEST_VOLUME:-link42-publish-test-runtime}"
+VERIFY_ONLY="${VERIFY_ONLY:-0}"
 LINK42_WEB_BUILD_IMAGE="${LINK42_WEB_BUILD_IMAGE:-node:24-bookworm-slim}"
-
+if [[ "$VERIFY_ONLY" == 1 && "$LOCAL_VERIFY" != 1 ]]; then
+  echo 'VERIFY_ONLY requires LOCAL_VERIFY=1' >&2
+  exit 1
+fi
 cd "$ROOT_DIR"
 
-# 清理本地镜像验证容器和数据卷。
-cleanup_test_container() {
-  docker rm -f "$TEST_CONTAINER" >/dev/null 2>&1 || true
-  docker volume rm "$TEST_VOLUME" >/dev/null 2>&1 || true
-}
-
-# 读取验证容器日志并遮盖敏感字段。
-redacted_test_logs() {
-  docker logs --tail 80 "$TEST_CONTAINER" 2>&1 \
-    | link42_redact_secrets
-}
-
-if [[ "$SKIP_VERIFY" != "1" ]]; then
-  PYTHON_BIN="$(link42_python)"
-  export PYTHON_BIN
+if [[ "$SKIP_VERIFY" != 1 ]]; then
   bash scripts/check-shell-syntax.sh
-  link42_log "running Python tests"
+  link42_log 'running Python tests and compilation checks'
   "$PYTHON_BIN" -m pytest -q
+  "$PYTHON_BIN" -m compileall -q apps/api apps/agent packages tests scripts/agent scripts/controller
 
-  link42_log "running Python compile check"
-  "$PYTHON_BIN" -m compileall apps/api apps/agent packages tests
-
-  link42_log "building web"
-  node_major="$(node -p 'Number(process.versions.node.split(".")[0])' 2>/dev/null || printf '0')"
-  if [[ "$node_major" -ge 20 ]]; then
-    npm run build --prefix apps/web
-  else
-    docker run --rm \
-      -v "$ROOT_DIR:/src" \
-      -w /src \
-      "$LINK42_WEB_BUILD_IMAGE" \
-      npm run build --prefix apps/web
-  fi
-
-  link42_log "checking whitespace"
+  # Install from the lock file without mounting the developer's checkout writable.
+  link42_log 'running web tests and production build'
+  link42_check_image "$LINK42_WEB_BUILD_IMAGE"
+  docker build --build-arg "WEB_IMAGE=$LINK42_WEB_BUILD_IMAGE" -f - . <<'DOCKERFILE'
+ARG WEB_IMAGE
+FROM ${WEB_IMAGE}
+WORKDIR /src/apps/web
+COPY apps/web/package*.json ./
+RUN npm ci --no-fund
+COPY apps/web/ ./
+RUN npm test && npm run build
+DOCKERFILE
   git diff --check
+  git diff --cached --check
 fi
 
-link42_log "preparing controller embedded agent releases"
-scripts/agent/prepare-release-assets.sh
-
 link42_log "building controller image $IMAGE_NAME"
-IMAGE_REPO="$IMAGE_REPO" IMAGE_TAG="$IMAGE_TAG" SKIP_PREPARE_AGENT_RELEASES=1 scripts/controller/build-image.sh
+IMAGE_NAME="$IMAGE_NAME" scripts/controller/build-image.sh
+image_id="$(docker image inspect --format '{{.Id}}' "$IMAGE_NAME")"
+[[ "$image_id" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo 'missing local image ID' >&2; exit 1; }
 
-if [[ "$LOCAL_VERIFY" == "1" ]]; then
-  link42_log "verifying local container"
-  cleanup_test_container
-  verify_tmp="$(mktemp -d)"
-  cleanup_verify() {
-    cleanup_test_container
-    rm -rf "$verify_tmp"
+# Verify labels on both resources before cleanup. A caller-supplied name only
+# changes the prefix. Never remove or change ownership of an existing user volume.
+owns_test_volume() {
+  [[ "$(docker volume inspect --format '{{index .Labels "io.link42.verify"}}' "$TEST_VOLUME")" == "$run_id" ]]
+}
+
+cleanup_verify() {
+  local failed=0
+  if [[ "$created_container" == 1 ]]; then
+    if [[ "$(docker inspect --type=container --format '{{index .Config.Labels "io.link42.verify"}}' "$TEST_CONTAINER")" == "$run_id" ]] &&
+       docker rm -f "$TEST_CONTAINER" >/dev/null; then
+      created_container=0
+    else
+      echo 'could not safely remove verification container' >&2
+      failed=1
+    fi
+  fi
+  if [[ "$created_volume" == 1 ]]; then
+    if owns_test_volume && docker volume rm "$TEST_VOLUME" >/dev/null; then
+      created_volume=0
+    else
+      echo 'could not safely remove verification volume' >&2
+      failed=1
+    fi
+  fi
+  return "$failed"
+}
+
+if [[ "$LOCAL_VERIFY" == 1 ]]; then
+  link42_log 'verifying unprivileged startup with an empty runtime volume'
+  [[ "$(docker image inspect --format '{{.Config.User}}' "$image_id")" == "10001:10001" ]] || {
+    echo 'controller must run as 10001:10001' >&2
+    exit 1
   }
+  run_id="$("$PYTHON_BIN" -c 'import secrets; print(secrets.token_hex(16))')"
+  TEST_CONTAINER="${TEST_CONTAINER:-link42-publish-test}-$run_id"
+  TEST_VOLUME="${TEST_VOLUME:-link42-publish-test-runtime}-$run_id"
+  for name in "$TEST_CONTAINER" "$TEST_VOLUME"; do
+    [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$ ]] || { echo 'invalid test resource name' >&2; exit 1; }
+  done
+  created_volume=0
+  created_container=0
   trap cleanup_verify EXIT
-  # Disable volume population so this is genuinely empty, like the bind mount
-  # in the installation guide. Image-created data/config directories must not
-  # hide first-startup failures.
-  docker run -d \
-    --name "$TEST_CONTAINER" \
-    -p 127.0.0.1::8000 \
-    --mount "type=volume,source=$TEST_VOLUME,target=/link42,volume-nocopy" \
-    "$IMAGE_NAME" >/dev/null
+  docker volume create --label "io.link42.verify=$run_id" "$TEST_VOLUME" >/dev/null
+  created_volume=1
+  owns_test_volume || { echo 'unrecognized verification volume' >&2; exit 1; }
 
-  host_port="$(docker port "$TEST_CONTAINER" 8000/tcp | sed 's/.*://')"
-  auth_status=""
+  # Keep volume-nocopy for both containers. Only the temporary mount root is
+  # chowned. The application must create config and data by itself.
+  mount="type=volume,source=$TEST_VOLUME,target=/link42,volume-nocopy"
+  docker run --rm --user 0:0 --network none --read-only --cap-drop ALL --cap-add CHOWN \
+    --security-opt no-new-privileges --mount "$mount" --entrypoint /bin/sh "$image_id" -ec '
+      contents="$(ls -A /link42)"
+      test -z "$contents"
+      chmod 0700 /link42
+      chown 10001:10001 /link42
+    '
+  container_id="$(docker create --name "$TEST_CONTAINER" --label "io.link42.verify=$run_id" \
+    --read-only --tmpfs /tmp:rw,noexec,nosuid,nodev,size=64m,mode=1777 \
+    --cap-drop ALL --security-opt no-new-privileges --mount "$mount" \
+    -p 127.0.0.1::8000 "$image_id")"
+  created_container=1
+  [[ "$container_id" =~ ^[0-9a-f]{64}$ ]] || { echo 'missing verification container ID' >&2; exit 1; }
+  TEST_CONTAINER="$container_id"
+  docker start "$TEST_CONTAINER" >/dev/null
+  address="$(docker port "$TEST_CONTAINER" 8000/tcp)"
+  [[ "$address" =~ ^127\.0\.0\.1:[0-9]+$ ]] || { echo 'unexpected verification address' >&2; exit 1; }
+  ready=0
   for _ in {1..30}; do
-    auth_status="$(curl -s --connect-timeout 2 --max-time 5 -o "$verify_tmp/auth-me.out" -w '%{http_code}' "http://127.0.0.1:$host_port/api/auth/me" || true)"
-    [[ "$auth_status" == "401" ]] && break
+    if curl --disable --noproxy '*' -fs --connect-timeout 2 --max-time 5 -o /dev/null "http://$address/api/ready"; then
+      ready=1
+      break
+    fi
     sleep 1
   done
-  if [[ "$auth_status" != "401" ]]; then
-    echo "expected /api/auth/me to return 401, got $auth_status" >&2
-    redacted_test_logs >&2 || true
-    exit 1
-  fi
+  [[ "$ready" == 1 ]] || { echo 'controller did not become ready' >&2; exit 1; }
 
-  # Static responses can expose receive/disconnect bugs that JSON-only checks
-  # miss. Confirm that the event loop still serves health after the panel.
-  link42_log "verifying panel and health after first startup with empty runtime"
-  curl -fsS --connect-timeout 2 --max-time 10 "http://127.0.0.1:$host_port/" -o "$verify_tmp/index.html"
-  curl -fsS --connect-timeout 2 --max-time 5 "http://127.0.0.1:$host_port/api/health" -o "$verify_tmp/health.json"
-
-  # 初始密码只写入受限文件，不再记录在日志中；从挂载的运行卷读取。
-  password=""
-  for _ in {1..10}; do
-    password="$(docker exec "$TEST_CONTAINER" awk -F= '$1 == "password" { print substr($0, index($0, "=") + 1); exit }' /link42/config/initial-admin-password 2>/dev/null || true)"
-    [[ -n "$password" ]] && break
-    sleep 1
-  done
-  if [[ -z "$password" ]]; then
-    echo "failed to read initial login password from /link42/config/initial-admin-password" >&2
-    redacted_test_logs >&2 || true
-    exit 1
-  fi
-
-  login_payload="$(
-    LINK42_INITIAL_PASSWORD="$password" python3 -c 'import json, os; print(json.dumps({"username": "pmman", "password": os.environ["LINK42_INITIAL_PASSWORD"]}))'
-  )"
-  login_json="$(
-    printf '%s' "$login_payload" \
-      | curl -fsS -H 'Content-Type: application/json' -d @- "http://127.0.0.1:$host_port/api/auth/login"
-  )"
-  token="$(printf '%s' "$login_json" | python3 -c 'import json, sys; print(json.load(sys.stdin)["token"])')"
-  release_json="$(curl -fsS -H "Authorization: Bearer $token" "http://127.0.0.1:$host_port/api/agent/releases")"
-  release_latest="$(printf '%s' "$release_json" | python3 -c 'import json, sys; print(json.load(sys.stdin)["latest"])')"
-  [[ -n "$release_latest" ]] || {
-    echo "failed to detect latest agent release from /api/agent/releases" >&2
-    exit 1
-  }
-  printf 'local agent release latest: %s\n' "$release_latest"
-  python3 scripts/controller/verify-downloads.py "http://127.0.0.1:$host_port" "$release_latest"
+  # Password and bearer token never enter shell variables, command arguments,
+  # environment variables, files on the build host or verification logs.
+  version="$(link42_agent_version)"
+  docker exec "$TEST_CONTAINER" cat /link42/config/initial-admin-password \
+    | "$PYTHON_BIN" scripts/controller/verify-downloads.py "http://$address" "$version" \
+        --local-release dist/controller-agent-releases
   cleanup_verify
   trap - EXIT
 fi
 
-link42_log "pushing $IMAGE_NAME"
-docker push "$IMAGE_NAME"
-
-if [[ "$PUSH_LATEST" == "1" ]]; then
-  link42_log "pushing $IMAGE_REPO:latest"
-  docker tag "$IMAGE_NAME" "$IMAGE_REPO:latest"
-  docker push "$IMAGE_REPO:latest"
-
-  link42_log "verifying remote digests"
-  tag_digest="$(docker buildx imagetools inspect "$IMAGE_NAME" | awk '/Digest:/ {print $2; exit}')"
-  latest_digest="$(docker buildx imagetools inspect "$IMAGE_REPO:latest" | awk '/Digest:/ {print $2; exit}')"
-  if [[ "$tag_digest" != "$latest_digest" ]]; then
-    echo "digest mismatch: $IMAGE_NAME=$tag_digest latest=$latest_digest" >&2
-    exit 1
-  fi
-  printf '%s\n' "$IMAGE_REPO@$tag_digest"
-else
-  docker buildx imagetools inspect "$IMAGE_NAME" | awk '/Digest:/ {print "'"$IMAGE_REPO"'@" $2; exit}'
+if [[ "$VERIFY_ONLY" == 1 ]]; then
+  link42_log "verified local image $IMAGE_NAME"
+  exit 0
 fi
 
-link42_log "published controller image $IMAGE_NAME"
+[[ "$(docker image inspect --format '{{.Id}}' "$IMAGE_NAME")" == "$image_id" ]] || {
+  echo 'local image tag changed during verification' >&2
+  exit 1
+}
+link42_log "pushing $IMAGE_NAME"
+docker push "$IMAGE_NAME"
+digest="$(link42_registry_digest "$IMAGE_NAME")"
+if [[ "$PUSH_LATEST" == 1 && "$IMAGE_TAG" != latest ]]; then
+  link42_log "pushing $IMAGE_REPO:latest"
+  docker tag "$image_id" "$IMAGE_REPO:latest"
+  docker push "$IMAGE_REPO:latest"
+  latest_digest="$(link42_registry_digest "$IMAGE_REPO:latest")"
+  [[ "$digest" == "$latest_digest" ]] || { echo 'registry digests differ' >&2; exit 1; }
+fi
+printf 'Published %s (%s@%s)\n' "$IMAGE_NAME" "$IMAGE_REPO" "$digest"

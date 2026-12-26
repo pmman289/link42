@@ -4,138 +4,100 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 # shellcheck disable=SC1091
 . "$ROOT_DIR/scripts/lib/release.sh"
+link42_usage 'scripts/agent/build-x64.sh' 0 "$@"
 PYTHON_BIN="$(link42_python)"
 OUT_DIR="$ROOT_DIR/dist/agent"
 NAME="link42-agent-linux-x64"
 PLATFORM_KEY="${LINK42_AGENT_PLATFORM:-linux-x64-glibc2.31}"
 BUILD_MODE="${LINK42_AGENT_BUILD_MODE:-docker}"
 BUILD_IMAGE="${LINK42_AGENT_BUILD_IMAGE:-python:3.11-slim-bullseye}"
-case "$PLATFORM_KEY" in
-  linux-x64) PLATFORM_SUFFIX="" ;;
-  linux-x64-glibc*)
-    [[ "$PLATFORM_KEY" =~ ^linux-x64-glibc[0-9]+\.[0-9]+$ ]] || { echo 'invalid LINK42_AGENT_PLATFORM' >&2; exit 1; }
-    PLATFORM_SUFFIX="-${PLATFORM_KEY#linux-x64-}"
-    ;;
-  *) echo 'LINK42_AGENT_PLATFORM must describe Linux x64' >&2; exit 1 ;;
-esac
+PYINSTALLER_VERSION=6.22.3
+BUILDER="$ROOT_DIR/scripts/agent/build_assets.py"
 
-cd "$ROOT_DIR"
-
-# 写入 Agent 二进制的版本化产物和发布清单。
-write_release_files() {
-  local version="$1"
-  local binary="$OUT_DIR/$NAME"
-  local versioned="$OUT_DIR/$NAME-$version"
-  local platform_versioned="$OUT_DIR/$NAME$PLATFORM_SUFFIX-$version"
-  # A label must never promise an older glibc than the ELF actually requires.
-  if [[ -n "$PLATFORM_SUFFIX" ]]; then
-    command -v readelf >/dev/null || { echo 'readelf is required (install binutils)' >&2; return 1; }
-    readelf --version-info "$binary" | "$PYTHON_BIN" -c '
-import re,sys
-target=tuple(map(int,sys.argv[1].split(".")))
-required=[tuple(map(int,v.split("."))) for v in re.findall(r"GLIBC_([0-9]+(?:\.[0-9]+)+)", sys.stdin.read())]
-if required and max(required)>target:
-    raise SystemExit("ELF requires glibc %s, exceeding platform label %s" % (".".join(map(str,max(required))), sys.argv[1]))
-' "${PLATFORM_KEY#linux-x64-glibc}"
-  fi
-  cp "$binary" "$versioned"
-  [[ "$platform_versioned" == "$versioned" ]] || cp "$binary" "$platform_versioned"
-  chmod +x "$versioned" "$platform_versioned"
-  link42_write_sha256 "$binary"
-  link42_write_sha256 "$versioned"
-  if [[ "$platform_versioned" != "$versioned" ]]; then
-    link42_write_sha256 "$platform_versioned"
-  fi
-  local protocol_version
-  protocol_version="$(link42_version_constant AGENT_PROTOCOL_VERSION)"
-  # 以字典生成清单，显式选择 linux-x64 时只保留一个同名条目。
-  "$PYTHON_BIN" - "$version" "$protocol_version" "$PLATFORM_KEY" "$platform_versioned" "$versioned" <<'PY'
-import json
-from pathlib import Path
-import sys
-
-version, protocol, platform, specific, generic = sys.argv[1:]
-assets = {}
-for key, filename in ((platform, specific), ("linux-x64", generic)):
-    path = Path(filename)
-    checksum = path.with_name(path.name + ".sha256").read_text(encoding="utf-8").split()[0]
-    assets[key] = {"path": path.name, "sha256": checksum, "size": path.stat().st_size}
-
-manifest = {
-    "latest": version,
-    "minimum_supported": "0.1.0",
-    "releases": {
-        version: {"protocol_version": int(protocol), "notes": f"Link42 Agent {version}", "assets": assets},
-    },
-}
-Path(generic).with_name("manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-PY
-}
-
-if [[ "$(uname -m)" != "x86_64" ]]; then
-  echo "This script builds the x64 Linux agent and must run on x86_64." >&2
+if [[ ! "$PLATFORM_KEY" =~ ^linux-x64(-glibc[0-9]+\.[0-9]+)?$ ]]; then
+  echo 'LINK42_AGENT_PLATFORM must describe Linux x64' >&2
   exit 1
 fi
 
-if [[ "$BUILD_MODE" == "docker" ]]; then
-  if ! command -v docker >/dev/null 2>&1; then
-    echo "Docker is required for the default compatible build mode." >&2
-    echo "Set LINK42_AGENT_BUILD_MODE=local to build with the local Python instead." >&2
+# Both the bootloader and bundled Python must work on the advertised libc.
+write_release_files() {
+  local version="$1" binary="${2:-$OUT_DIR/$NAME}" build_glibc="${3:-}"
+  if [[ "$PLATFORM_KEY" != linux-x64 ]]; then
+    LC_ALL=C readelf --version-info "$binary" | "$PYTHON_BIN" -c '
+import re, sys
+target = tuple(map(int, sys.argv[1].split(".")))
+required = [tuple(map(int, value.split("."))) for value in
+            re.findall(r"GLIBC_([0-9]+(?:\.[0-9]+)+)", sys.stdin.read())]
+if not required:
+    raise SystemExit("cannot verify ELF glibc compatibility")
+if sys.argv[2]:
+    required.append(tuple(map(int, sys.argv[2].split("."))))
+if max(required) > target:
+    raise SystemExit("build requires glibc %s, exceeding platform label %s" %
+                     (".".join(map(str, max(required))), sys.argv[1]))
+' "${PLATFORM_KEY#linux-x64-glibc}" "$build_glibc"
+  fi
+  "$PYTHON_BIN" "$BUILDER" binary "$OUT_DIR" "$binary" "$version" "${@:4}"
+}
+
+if [[ "$(uname -m)" != "x86_64" && "$BUILD_MODE" == local ]] ||
+   [[ "$(uname -s)" != Linux && "$BUILD_MODE" == local ]]; then
+  echo 'Local builds require Linux x86_64. Use Docker with linux/amd64 support.' >&2
+  exit 1
+fi
+if [[ "$BUILD_MODE" != local && "$BUILD_MODE" != docker ]]; then
+  echo 'LINK42_AGENT_BUILD_MODE must be local or docker' >&2
+  exit 1
+fi
+if [[ "$PLATFORM_KEY" != linux-x64 ]] && ! command -v readelf >/dev/null; then
+  echo 'readelf is required (install binutils)' >&2
+  exit 1
+fi
+
+WORK="$(mktemp -d)"
+trap 'rm -rf -- "$WORK"' EXIT
+WORK="$(cd -- "$WORK" && pwd -P)"
+VERSION="$(link42_agent_version)"
+SOURCE_DIGEST="$("$PYTHON_BIN" "$BUILDER" snapshot "$WORK/src")"
+BINARY="$WORK/dist/$NAME"
+mkdir -p "$WORK/dist"
+# The build container gets only a read-only snapshot of the Agent modules.
+# Capture the binary over stdout, so no host directory is writable by container root.
+if [[ "$BUILD_MODE" == docker ]]; then
+  link42_check_image "$BUILD_IMAGE"
+  docker run --rm --platform linux/amd64 \
+    --mount "type=bind,src=$WORK/src,target=/src,readonly" -w /src \
+    --entrypoint sh "$BUILD_IMAGE" -ec '
+      {
+        apt-get -o Acquire::Retries=3 update
+        apt-get -o Acquire::Retries=3 install -y --no-install-recommends binutils
+        python -m pip install --no-cache-dir --timeout 120 --retries 5 "pyinstaller==$2"
+        PYTHONHASHSEED=0 python -m PyInstaller --clean --noconfirm --onefile \
+          --name "$1" --distpath /tmp/dist --workpath /tmp/work --specpath /tmp/spec \
+          --paths /src/apps/agent --paths /src/packages /src/apps/agent/agent_entry.py
+      } >&2
+      getconf GNU_LIBC_VERSION
+      cat "/tmp/dist/$1"
+    ' sh "$NAME" "$PYINSTALLER_VERSION" > "$WORK/result"
+  IFS= read -r libc < "$WORK/result"
+  tail -n +2 "$WORK/result" > "$BINARY"
+else
+  if ! "$PYTHON_BIN" -m PyInstaller --version >/dev/null 2>&1; then
+    echo "Install 'pyinstaller==$PYINSTALLER_VERSION' in the selected Python environment." >&2
     exit 1
   fi
-
-  mkdir -p "$OUT_DIR" "$ROOT_DIR/build/pyinstaller"
-  docker run --rm \
-    --platform linux/amd64 \
-    -v "$ROOT_DIR:/src" \
-    -w /src \
-    "$BUILD_IMAGE" \
-    sh -c "
-      for attempt in 1 2 3; do
-        apt-get update && apt-get install -y --no-install-recommends binutils && break
-        if [ \"\$attempt\" = 3 ]; then
-          echo 'failed to install binutils after 3 attempts' >&2
-          exit 1
-        fi
-        rm -rf /var/lib/apt/lists/*
-        sleep \$((attempt * 5))
-      done
-      python -m pip install --no-cache-dir pyinstaller .
-      python -m PyInstaller --clean --noconfirm --onefile --name '$NAME' --distpath /src/dist/agent --workpath /src/build/pyinstaller --specpath /src/build/pyinstaller --paths /src/apps/agent --paths /src/packages /src/apps/agent/agent_entry.py
-    "
-  chmod +x "$OUT_DIR/$NAME"
-  VERSION="$(link42_agent_version)"
-  write_release_files "$VERSION"
-  echo "$OUT_DIR/$NAME"
-  exit 0
+  libc="$(getconf GNU_LIBC_VERSION)"
+  (
+    cd "$WORK/src"
+    unset PYTHONPATH
+    PYTHONHASHSEED=0 "$PYTHON_BIN" -m PyInstaller --clean --noconfirm --onefile \
+      --name "$NAME" --distpath "$WORK/dist" --workpath "$WORK/work" --specpath "$WORK/spec" \
+      --paths "$WORK/src/apps/agent" --paths "$WORK/src/packages" "$WORK/src/apps/agent/agent_entry.py"
+  )
 fi
-
-if [[ ! -x "$PYTHON_BIN" ]]; then
-  echo "Python not found at $PYTHON_BIN. Set PYTHON_BIN or create .venv first." >&2
+if [[ ! "$libc" =~ ^glibc[[:space:]][0-9]+\.[0-9]+$ ]]; then
+  echo 'Could not identify build glibc' >&2
   exit 1
 fi
-
-if ! "$PYTHON_BIN" -m PyInstaller --version >/dev/null 2>&1; then
-  echo "PyInstaller is not installed. Install it with:" >&2
-  echo "  $PYTHON_BIN -m pip install pyinstaller" >&2
-  exit 1
-fi
-
-mkdir -p "$OUT_DIR"
-
-"$PYTHON_BIN" -m PyInstaller \
-  --clean \
-  --noconfirm \
-  --onefile \
-  --name "$NAME" \
-  --distpath "$OUT_DIR" \
-  --workpath "$ROOT_DIR/build/pyinstaller" \
-  --specpath "$ROOT_DIR/build/pyinstaller" \
-  --paths "$ROOT_DIR/apps/agent" \
-  --paths "$ROOT_DIR/packages" \
-  "$ROOT_DIR/apps/agent/agent_entry.py"
-
-chmod +x "$OUT_DIR/$NAME"
-VERSION="$(link42_agent_version)"
-write_release_files "$VERSION"
-echo "$OUT_DIR/$NAME"
+write_release_files "$VERSION" "$BINARY" "${libc#glibc }" "$SOURCE_DIGEST"
+printf '%s\n' "$OUT_DIR/$NAME"

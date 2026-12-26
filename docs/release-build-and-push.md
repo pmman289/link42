@@ -1,319 +1,119 @@
-# Link42 全流程构建与 DockerHub 推送
+# 构建、验收和发布主控镜像
 
-本文面向专门负责构建发布的 Agent。目标是完成：
+主控镜像内置 Web、API、WireGuard 工具、Agent 安装脚本及升级资源、UDP2RAW 安装脚本及白名单二进制。节点只需访问主控即可取得这些资源。构建和验收命令应在获准的隔离构建环境中执行。本文命令以仓库根目录为起点。
 
-1. 构建兼容旧系统的 `link42-agent` 二进制。
-2. 生成 Agent release manifest 和校验文件。
-3. 构建内置 Web、API、udp2raw 资产、Agent release manifest 的主控镜像。
-4. 推送到 DockerHub：`pmman/link42:tagname` 和 `pmman/link42:latest`。
-5. 必要时导出镜像给其它机器离线运行。
+## 按目标选择入口
 
-## 前置条件
+| 目标 | 命令 | 是否推送 |
+| --- | --- | --- |
+| 从干净检出直接构建 | `docker build -f Dockerfile.controller -t link42/controller:local .` | 否 |
+| 首次本地部署 | `docker compose -f deploy/docker-compose.yml up -d --build` | 否 |
+| 在本地准备并检查发布资源，再构建镜像 | `IMAGE_NAME=link42/controller:local scripts/controller/build-image.sh` | 否 |
+| 运行发布前测试及临时空卷验收 | `VERIFY_ONLY=1 IMAGE_REPO=link42/controller scripts/controller/publish-dockerhub.sh` | 否 |
+| 完整发布到已授权仓库 | `scripts/controller/publish-dockerhub.sh` | 是，默认包含 latest |
+| 仅构建和推送指定标签 | `scripts/controller/push-image.sh <tag>` | 是，跳过测试和容器验收 |
+| 导出本地镜像 | `scripts/controller/export-image.sh <tag>` | 否 |
 
-在仓库根目录执行：
+仅打算试用时请使用前四种入口。构建阶段可能下载基础镜像及编译依赖。正式推送需要登录仓库并具备写入权限。不要将生产数据库、运行目录、节点凭据或 Docker 登录凭据放入构建上下文。
+
+## 直接从源码构建
+
+Docker 需要 BuildKit，Compose 需要支持项目使用的构建参数和挂载选项。默认的 `agent-build` 阶段使用 Linux amd64 的 Python 3.11、binutils 与 PyInstaller 构建 x64 程序并生成源码包。其他架构的构建机需要 amd64 模拟支持。主控的运行镜像按目标平台构建。后端用 `deploy/controller.lock` 中带哈希的依赖，Web 使用 `npm ci` 和锁文件。构建无需预先生成 `dist` 或在宿主机安装 Node。
+
+Compose 默认将面板绑定到 `127.0.0.1:8000`。首次安装创建独立运行卷。访问前先确认就绪，再从终端查看首次登录信息。不要把该文件或命令输出提交到仓库或日志系统。
 
 ```bash
-pwd
+docker compose -f deploy/docker-compose.yml ps
+curl -qfsS --noproxy '*' http://127.0.0.1:8000/api/ready
+docker compose -f deploy/docker-compose.yml exec controller cat /link42/config/initial-admin-password
+```
+
+主控以 UID/GID `10001:10001` 运行。运行卷挂载到 `/link42`，数据库位于 `/link42/data`，主密钥和配置位于 `/link42/config`。升级已有实例前先停写并备份原数据库、配置和主密钥，确认原路径及文件可供该身份读写。不要把新的空卷当作原实例升级，也不要对共享目录递归修改权限。回滚时使用旧镜像和匹配的整套备份。
+
+## 使用本地预制发布资源
+
+Linux 脚本环境需要 Bash、Python 3.11 或更高版本、binutils 和 Docker。完整发布还需要 Git、curl、可用的 Docker Buildx、项目 Python 测试依赖和获准运行产物测试的隔离环境。可用独立虚拟环境安装测试依赖。
+
+```bash
+python3 -m venv .venv
+.venv/bin/python -m pip install '.[dev]'
 git status --short --branch
-docker version
-docker login
-```
-
-要求：
-
-- 当前目录是仓库根目录。
-- Docker 可用。
-- DockerHub 已登录，可推送 `pmman/link42`。
-- 工作区没有不明确的脏改动；如果有，先确认这些改动是否应该进入发布。
-
-## 推荐发布标签
-
-建议使用时间戳 tag：
-
-```bash
-export IMAGE_TAG="$(date +%Y%m%d-%H%M%S)"
-export IMAGE_REPO="pmman/link42"
-```
-
-也可以显式指定：
-
-```bash
-export IMAGE_TAG="20260630-041512"
-export IMAGE_REPO="pmman/link42"
-```
-
-## 1. 运行基础验证
-
-```bash
-.venv/bin/python -m pytest -q
-.venv/bin/python -m compileall apps/api apps/agent packages tests
-npm run build --prefix apps/web
 git diff --check
 ```
 
-全部通过后再继续。
-
-## 2. 构建 Agent x64 二进制
-
-默认构建脚本使用 `python:3.11-slim-bullseye` 容器，避免在过新的 glibc 环境构建出无法在旧 Debian 上运行的 PyInstaller 产物。
-
-```bash
-scripts/agent/build-x64.sh
-scripts/agent/build-source.sh
-```
-
-产物位于：
-
-```text
-dist/agent/link42-agent-linux-x64
-dist/agent/link42-agent-linux-x64.sha256
-dist/agent/link42-agent-linux-x64-<agent_version>
-dist/agent/link42-agent-linux-x64-<agent_version>.sha256
-dist/agent/link42-agent-linux-x64-glibc2.31-<agent_version>
-dist/agent/link42-agent-linux-x64-glibc2.31-<agent_version>.sha256
-dist/agent/manifest.json
-dist/agent/link42-agent-source.tar.gz
-dist/agent/link42-agent-source.tar.gz.sha256
-```
-
-检查版本：
-
-```bash
-dist/agent/link42-agent-linux-x64 --version
-cat dist/agent/manifest.json
-```
-
-如果目标机器曾报过类似错误：
-
-```text
-GLIBC_2.38 not found
-```
-
-必须使用默认 Docker 构建模式重新打包，不要用本机新系统直接构建。
-
-## 3. 准备主控镜像内置 Agent release 资产
-
-主控镜像构建脚本会自动执行：
+`build-image.sh` 自动运行 Agent 准备流程。需要检查中间结果时可逐步操作。
 
 ```bash
 scripts/agent/prepare-release-assets.sh
+.venv/bin/python scripts/agent/verify-release-assets.py dist/controller-agent-releases --current
+SKIP_PREPARE_AGENT_RELEASES=1 IMAGE_NAME=link42/controller:local scripts/controller/build-image.sh
 ```
 
-也可以手动检查：
+脚本选择 `--build-arg LINK42_AGENT_ASSETS=agent-prepared`，从 `dist/controller-agent-releases` 读取已准备的资源。即便跳过准备，构建前和镜像构建过程中仍会检查资源。校验覆盖安装脚本、UDP2RAW 白名单、版本、协议、平台、文件大小、SHA-256、源码归档和清单外多余文件。服务器运行目录中的实际安装资源位于 `/opt/link42/releases/agent` 和 `/opt/link42/plugins/udp2raw/assets`。
+
+旧版缓存缺少当前源码指纹，或者当前版本资源缺失时，先运行 `REBUILD_AGENT_RELEASES=1 scripts/agent/prepare-release-assets.sh`。空清单不能用于发布。详细限制见 [Agent 构建指南](agent-binary-build.md)。
+
+## 在推送前验收
 
 ```bash
-scripts/agent/prepare-release-assets.sh
-find dist/controller-agent-releases -maxdepth 1 -type f -print
-cat dist/controller-agent-releases/manifest.json
+export IMAGE_REPO=link42/controller
+export IMAGE_TAG="$(date -u +%Y%m%d-%H%M%S)"
+VERIFY_ONLY=1 scripts/controller/publish-dockerhub.sh
 ```
 
-如果第 2 步已经构建 Agent，`dist/controller-agent-releases` 会包含二进制、源码包、sha256 和 manifest。
+完整流程先执行 Shell 语法检查、Python 测试与编译检查、容器内前端测试及生产构建、Git 空白检查。随后构建镜像并记住本次镜像 ID，验收成功后才进入推送流程。`VERIFY_ONLY=1` 在本地验收后退出。
 
-如果没有构建 Agent，该目录只会生成空 release manifest。主控仍可构建和运行，但前端升级计划会回退为手动升级命令，不能一键自升级。
+1. 验收脚本在本轮随机名称上创建带归属标签的临时空卷。一次性容器关闭网络，根文件系统只读，权限限制为调整挂载根目录的属主。它先检查目录为空，再将该挂载点交给 `10001:10001`。初始化和主控两个容器均使用 `volume-nocopy`，确保主控自行创建数据与配置目录。
+2. 主控容器以镜像默认身份启动，使用只读根文件系统、临时 `/tmp` 和随机回环端口。验收覆盖匿名访问保护、面板、健康与就绪探针、首次登录及受保护的发布清单。
+3. 初始凭据通过管道交给本地验证进程。登录令牌只用于回环地址的清单请求。匿名下载检查对比安装脚本、通用下载、固定版本、所有自升级平台和 UDP2RAW 文件。校验器拒绝重定向并按块计算摘要。
+4. 正常退出或失败时，清理逻辑按本次标签确认资源归属。设置 `TEST_CONTAINER`、`TEST_VOLUME` 只改变随机名称的前缀。已有用户卷不参与验证。
 
-## 4. 构建主控 Docker 镜像
+## 明确授权后推送
+
+只在准备发布的隔离环境中执行本节。先复核工作区和目标仓库。以下示例把 `your-dockerhub-user` 替换为有写入权限的实际命名空间。建议先发唯一标签，记录输出中的 `仓库@sha256摘要`。
 
 ```bash
-IMAGE_TAG="$IMAGE_TAG" IMAGE_REPO="$IMAGE_REPO" scripts/controller/build-image.sh
+docker login
+export IMAGE_REPO=your-dockerhub-user/link42
+export IMAGE_TAG="$(date -u +%Y%m%d-%H%M%S)"
+PUSH_LATEST=0 scripts/controller/publish-dockerhub.sh
 ```
 
-等价镜像名：
+需要同步更新 `latest` 时，运行完整发布脚本并保留默认的 `PUSH_LATEST=1`。它检查镜像标签是否仍对应验收过的本地镜像，推送指定标签，再将同一镜像标记并推送为 `latest`。两个标签的远端摘要均须有效且一致。摘要不符时先确认是否有并发发布，核对远端实际状态。仓库推送可能已经成功，脚本不会自动回退远端标签。
 
-```text
-pmman/link42:<IMAGE_TAG>
-```
+`scripts/release-all.sh` 从 `IMAGE_TAG` 读取标签并调用完整发布入口。快捷入口 `push-image.sh` 共用构建阶段与完整性校验，只推送一个标签，适用于已经有独立验收流程的构建系统。所有入口可用 `--help` 查看用法。额外参数和未知选项会报错。仅本地验收请设置 `VERIFY_ONLY=1`，不支持 `--dry-run`。
 
-构建脚本会把以下内容打进镜像：
+### 配置优先级
 
-- FastAPI API。
-- React Web 构建产物。
-- `wireguard-tools`。
-- `udp2raw_sh/udp2raw_bin`，用于 Agent 安装 udp2raw 中间层。
-- `dist/controller-agent-releases`，用于 Agent 自升级资产。
+可复制 `scripts/release.env.example` 到 `scripts/release.env`。**该文件按受信任的 Bash 脚本加载，其中的命令会以构建用户的权限执行。** 只加载自己审核过的内容。该文件必须是当前用户或 root 所有的普通文件，不允许组或其他用户写入。建议设置为 0600。不要在其中保存注册表令牌或密码。手工导出的同名环境变量优先于配置文件，显式传入的标签优先于 `IMAGE_TAG`。
 
-镜像内重要目录：
+| 变量 | 作用 |
+| --- | --- |
+| `IMAGE_REPO`、`IMAGE_TAG` | 默认仓库为 `pmman/link42`。完整发布默认时间标签，普通构建与快捷推送默认 latest。 |
+| `IMAGE_NAME` | 单独构建或导出时覆盖完整镜像名。发布入口按仓库和标签选择构建及推送目标。 |
+| `VERIFY_ONLY=1` | 只运行本地验收，不推送。必须启用 `LOCAL_VERIFY`。 |
+| `SKIP_CONTROLLER=1` | 仅对 `scripts/release-all.sh` 生效，跳过整个主控发布流程。所有开关参数均使用 0 或 1。 |
+| `PUSH_LATEST=0` | 关闭附加 latest 标签。若主标签本身就是 latest，仍会推送该主标签。 |
+| `REBUILD_AGENT_RELEASES=1` | 重新编译 Agent。 |
+| `SKIP_PREPARE_AGENT_RELEASES=1` | 使用已有预制资源，仍严格校验。 |
+| `SKIP_VERIFY=1`、`LOCAL_VERIFY=0` | 分别跳过前置测试、临时容器验收。仅在相同产物已完成相应独立检查时使用。 |
+| `PYTHON_BIN`、`DOCKERFILE`、`LINK42_WEB_BUILD_IMAGE` | 指定解释器、构建文件、前端校验镜像。默认前端校验镜像为 `node:24-bookworm-slim`。 |
 
-```text
-/opt/link42/web
-/opt/link42/plugins/udp2raw/assets
-/opt/link42/releases/agent
-/link42/data
-/link42/config
-```
-
-运行数据统一挂载母目录 `/link42`：
-
-```text
-/link42/data    SQLite 数据库和运行数据
-/link42/config  预留配置目录
-```
-
-## 5. 推送 DockerHub
-
-```bash
-docker push "$IMAGE_REPO:$IMAGE_TAG"
-docker tag "$IMAGE_REPO:$IMAGE_TAG" "$IMAGE_REPO:latest"
-docker push "$IMAGE_REPO:latest"
-```
-
-记录 digest：
-
-```bash
-docker image inspect "$IMAGE_REPO:$IMAGE_TAG" --format '{{index .RepoDigests 0}}'
-```
-
-## 6. 可选：导出镜像到其它机器
-
-导出：
+## 离线导出与部署后检查
 
 ```bash
 scripts/controller/export-image.sh "$IMAGE_TAG"
+docker load -i "dist/controller/link42-controller-$IMAGE_TAG.tar"
 ```
 
-或直接：
+在构建机执行导出，将归档通过安全渠道复制到目标机后执行导入。可用 `OUTPUT` 指定导出位置，相对路径以仓库根目录为准。导出到临时文件并确认非空后替换目标文件。归档不含主控运行卷，数据迁移必须另行安排。
+
+使用目标机已载入的镜像启动 Compose 时指定 `LINK42_IMAGE`，避免重新构建。完成后检查健康接口和匿名下载。最后一个参数应填写镜像内的 Agent 版本，可能与 Docker 标签不同。
 
 ```bash
-docker save "$IMAGE_REPO:$IMAGE_TAG" | gzip > "dist/link42-controller-$IMAGE_TAG.tar.gz"
+LINK42_IMAGE="$IMAGE_REPO:$IMAGE_TAG" docker compose -f deploy/docker-compose.yml up -d --no-build
+curl -qfsS --noproxy '*' http://127.0.0.1:8000/api/ready
+python3 scripts/controller/verify-downloads.py https://controller.example 0.7.0
 ```
 
-目标机器导入：
-
-```bash
-gunzip -c "link42-controller-$IMAGE_TAG.tar.gz" | docker load
-```
-
-目标机器运行示例：
-
-```bash
-docker run -d \
-  --name link42 \
-  --restart unless-stopped \
-  -p 8000:8000 \
-  -v link42-runtime:/link42 \
-  "$IMAGE_REPO:$IMAGE_TAG"
-```
-
-或使用 compose：
-
-```bash
-docker compose -f deploy/docker-compose.yml up -d
-```
-
-## 7. 随主控发布安装资源
-
-主控镜像内置 Agent/UDP2RAW 安装脚本和资源，无需独立静态站点。构建前会校验 manifest、二进制、源码包、摘要及脚本是否齐全；不完整时终止构建。详细部署和迁移方法见 [主控资源部署](agent-public-deployment.md)。
-
-发布脚本会在临时空数据卷容器中运行下载校验，也可手动执行：
-
-```bash
-python3 scripts/controller/verify-downloads.py http://controller:8000 <agent_version>
-```
-
-## 8. 发布后验证
-
-拉取镜像：
-
-```bash
-docker pull "$IMAGE_REPO:$IMAGE_TAG"
-docker pull "$IMAGE_REPO:latest"
-```
-
-启动主控：
-
-```bash
-docker rm -f link42-test >/dev/null 2>&1 || true
-docker run -d --name link42-test -p 8000:8000 -v link42-test-runtime:/link42 "$IMAGE_REPO:$IMAGE_TAG"
-docker logs link42-test --tail=80
-```
-
-检查主控健康：
-
-```bash
-curl -fsS http://127.0.0.1:8000/api/auth/me || true
-curl -fsS http://127.0.0.1:8000/api/health
-```
-
-`/api/auth/me` 未登录时返回 401 属于正常现象。`/api/agent/releases` 需要登录后读取。
-
-检查公网 Agent 资产，尤其是 OpenWrt 源码包：
-
-```bash
-curl -fsS -o /dev/null http://controller:8000/res/link42/link42-agent-linux-x64
-curl -fsS -o /dev/null http://controller:8000/res/link42/link42-agent-source.tar.gz
-curl -fsS http://controller:8000/res/link42/link42-agent-source.tar.gz.sha256
-```
-
-以上任一命令返回 404 都应检查主控镜像及内置发布资源。
-
-清理测试容器：
-
-```bash
-docker rm -f link42-test
-docker volume rm link42-test-runtime
-```
-
-## 9. Git 提交建议
-
-构建产物默认不提交：
-
-```text
-dist/
-build/
-apps/web/dist/
-```
-
-通常只提交源码、脚本、文档改动。提交前检查：
-
-```bash
-git status --short
-git diff --stat
-```
-
-如果本次只是构建和推送镜像，源码无变化，可以不提交。
-
-## 10. 常见问题
-
-### Agent 在旧系统提示 GLIBC_xxx not found
-
-原因通常是用新系统本机 Python/PyInstaller 构建。处理：
-
-```bash
-scripts/agent/build-x64.sh
-```
-
-不要设置 `LINK42_AGENT_BUILD_MODE=local`。
-
-### 主控镜像里没有 Agent 自升级资产
-
-检查：
-
-```bash
-cat dist/controller-agent-releases/manifest.json
-```
-
-如果 `releases` 是空对象，说明构建主控前没有先构建 Agent 二进制。重新执行：
-
-```bash
-scripts/agent/build-x64.sh
-IMAGE_TAG="$IMAGE_TAG" scripts/controller/build-image.sh
-```
-
-### DockerHub latest 没更新
-
-确认 tag 和 latest digest 是否一致：
-
-```bash
-docker buildx imagetools inspect "$IMAGE_REPO:$IMAGE_TAG"
-docker buildx imagetools inspect "$IMAGE_REPO:latest"
-```
-
-不一致时重新执行：
-
-```bash
-docker tag "$IMAGE_REPO:$IMAGE_TAG" "$IMAGE_REPO:latest"
-docker push "$IMAGE_REPO:latest"
-```
-
-### npm audit 提示漏洞
-
-构建阶段可能出现 npm audit 提示。只要 `npm run build` 成功，不阻断发布。依赖升级应作为单独任务处理，避免发布流程中临时大版本升级。
+下载验证需直接访问主控地址，支持 IPv4、带方括号的 IPv6 和域名，不使用环境代理或重定向。遇到 404、重定向或摘要错误时检查反向代理是否原样转发 `/sh/`、`/res/` 与 `/api/`，并排查缓存和镜像内的发布清单。更多说明见 [主控托管安装资源](agent-public-deployment.md)。

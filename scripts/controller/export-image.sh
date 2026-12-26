@@ -4,16 +4,25 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 # shellcheck disable=SC1091
 . "$ROOT_DIR/scripts/lib/release.sh"
+link42_usage 'scripts/controller/export-image.sh [tag]' 1 "$@"
 link42_load_release_env
 
-# 导出 Link42 主控镜像，便于复制到其它机器后用 docker load 导入。
-IMAGE_REPO="${IMAGE_REPO:-pmman/link42}"
 IMAGE_TAG="${1:-${IMAGE_TAG:-latest}}"
-IMAGE_NAME="${IMAGE_NAME:-$IMAGE_REPO:$IMAGE_TAG}"
+tagged="$(link42_tagged_image "${IMAGE_REPO:-pmman/link42}" "$IMAGE_TAG")"
+IMAGE_NAME="${IMAGE_NAME:-$tagged}"
+link42_check_image "$IMAGE_NAME"
 OUTPUT="${OUTPUT:-dist/controller/link42-controller-$IMAGE_TAG.tar}"
 
 cd "$ROOT_DIR"
-mkdir -p "$(dirname "$OUTPUT")"
-docker save -o "$OUTPUT" "$IMAGE_NAME"
-
-printf '%s\n' "Exported $IMAGE_NAME to $OUTPUT"
+if [[ -L "$OUTPUT" || ( -e "$OUTPUT" && ! -f "$OUTPUT" ) ]]; then
+  echo 'output must be a regular file' >&2
+  exit 1
+fi
+directory="$(dirname -- "$OUTPUT")"
+mkdir -p -- "$directory"
+temporary="$(mktemp -- "$directory/.link42-image-XXXXXXXX")"
+trap 'rm -f -- "$temporary"' EXIT
+docker save -o "$temporary" "$IMAGE_NAME"
+[[ -s "$temporary" ]] || { echo 'empty Docker image export' >&2; exit 1; }
+mv -fT -- "$temporary" "$OUTPUT"
+printf 'Exported %s to %s\n' "$IMAGE_NAME" "$OUTPUT"

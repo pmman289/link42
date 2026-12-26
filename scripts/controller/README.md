@@ -1,77 +1,20 @@
-# 主控 Docker 构建发布
+# 主控镜像脚本
 
-## 构建镜像
-
-只构建本地镜像：
+下列两条命令分别用于本地构建和完整的本地验收，均不推送。
 
 ```bash
-IMAGE_TAG=20260630-120000 scripts/controller/build-image.sh
+IMAGE_NAME=link42/controller:local scripts/controller/build-image.sh
+VERIFY_ONLY=1 IMAGE_REPO=link42/controller scripts/controller/publish-dockerhub.sh
 ```
 
-默认镜像仓库：
+| 脚本 | 操作 |
+| --- | --- |
+| `build-image.sh` | 准备并严格校验 Agent 资源，选择 Dockerfile 的 `agent-prepared` 阶段构建镜像。 |
+| `publish-dockerhub.sh [tag]` | 运行测试、构建、独立空卷启动和匿名下载检查。默认会推送指定标签及 latest 并比较远端摘要。仅本地验收须设 `VERIFY_ONLY=1`。 |
+| `push-image.sh [tag]` | 快捷构建并推送一个标签，包含资源校验，默认不运行测试和空卷验收。 |
+| `export-image.sh [tag]` | 导出本地镜像到 `dist/controller/link42-controller-<tag>.tar` 或 `OUTPUT`。 |
+| `verify-downloads.py <主控地址> <Agent版本>` | 仅下载核对主控公开的安装脚本、版本资产和摘要，不安装软件。 |
 
-```text
-pmman/link42
-```
+发布前确认 `IMAGE_REPO` 指向已授权的仓库。脚本读取 `scripts/release.env` 中的受信任 Bash 配置，其中的命令会执行。命令行变量优先。请勿在配置文件中存放凭据。
 
-## 构建并推送 DockerHub
-
-推荐使用完整发布脚本：
-
-```bash
-scripts/controller/publish-dockerhub.sh
-```
-
-它会执行：
-
-```text
-pytest
-compileall
-npm run build
-git diff --check
-prepare-release-assets
-docker build
-本地容器验证
-docker push <tag>
-docker tag/push latest
-远端 digest 校验
-```
-
-常用参数：
-
-```bash
-IMAGE_TAG=20260630-120000 scripts/controller/publish-dockerhub.sh
-IMAGE_REPO=pmman/link42 scripts/controller/publish-dockerhub.sh
-SKIP_VERIFY=1 scripts/controller/publish-dockerhub.sh
-LOCAL_VERIFY=0 scripts/controller/publish-dockerhub.sh
-PUSH_LATEST=0 scripts/controller/publish-dockerhub.sh
-REBUILD_AGENT_RELEASES=1 scripts/controller/publish-dockerhub.sh
-```
-
-`IMAGE_REPO` 也可以写入统一配置：
-
-```bash
-cp scripts/release.env.example scripts/release.env
-```
-
-也可以传入 tag：
-
-```bash
-scripts/controller/publish-dockerhub.sh 20260630-120000
-```
-
-本地容器验证使用空数据卷启动，检查面板、健康接口，登录后读取 `/api/agent/releases`，并匿名下载主控托管的安装脚本、Agent latest/固定版本及摘要、UDP2RAW 白名单二进制。日志里的密码、token 和 secret 会自动打码。
-
-`build-image.sh`、`push-image.sh` 和 `export-image.sh` 也会读取 `scripts/release.env`，并从仓库根目录执行；命令行环境变量优先级高于配置文件。
-
-## 导出镜像
-
-```bash
-scripts/controller/export-image.sh 20260630-120000
-```
-
-默认输出：
-
-```text
-dist/controller/link42-controller-<tag>.tar
-```
+查看 [完整发布指南](../../docs/release-build-and-push.md) 了解环境准备、配置、非 root 运行卷权限、离线部署和常见问题。

@@ -1,70 +1,109 @@
 #!/usr/bin/env bash
 
-# 按显式配置、项目虚拟环境、系统 Python 3 的顺序选择解释器。
+# Keep the venv's final symlink so a later cd cannot change the interpreter.
 link42_python() {
+  local executable directory
   if [[ -n "${PYTHON_BIN:-}" ]]; then
-    command -v "$PYTHON_BIN" || { echo "Python not found: $PYTHON_BIN" >&2; return 1; }
+    executable="$(type -P -- "$PYTHON_BIN")" || { echo 'PYTHON_BIN not found' >&2; return 1; }
   elif [[ -x "$ROOT_DIR/.venv/bin/python" ]]; then
-    printf '%s\n' "$ROOT_DIR/.venv/bin/python"
+    executable="$ROOT_DIR/.venv/bin/python"
   else
-    command -v python3 || { echo 'Python 3 is required; set PYTHON_BIN.' >&2; return 1; }
+    executable="$(type -P python3)" || { echo 'Python 3.11 or later is required' >&2; return 1; }
   fi
-}
-
-# 三个构建入口使用同一份 Agent 版本。只读取常量，不导入运行时代码。
-link42_version_constant() {
-  "$PYTHON_BIN" - "$ROOT_DIR/packages/link42_common/version.py" "$1" <<'PY'
-import ast
-from pathlib import Path
-import sys
-
-module = ast.parse(Path(sys.argv[1]).read_text(encoding="utf-8"))
-for line in module.body:
-    if isinstance(line, ast.Assign) and any(isinstance(name, ast.Name) and name.id == sys.argv[2] for name in line.targets):
-        print(ast.literal_eval(line.value))
-        break
-else:
-    raise SystemExit(f"{sys.argv[2]} not found")
-PY
+  directory="$(cd -- "$(dirname -- "$executable")" && pwd)" || return 1
+  printf '%s/%s\n' "$directory" "$(basename -- "$executable")"
 }
 
 link42_agent_version() {
-  link42_version_constant AGENT_VERSION
+  "$PYTHON_BIN" - "$ROOT_DIR" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+from scripts.agent.release_assets import PROJECT, VERSION_FILE, read_bytes, version_constants
+print(version_constants(read_bytes(PROJECT / VERSION_FILE, 65536))[0])
+PY
 }
 
-# 输出带时间戳的发布日志。
 link42_log() {
   printf '\n[%s] %s\n' "$(date '+%H:%M:%S')" "$*"
 }
 
-# 读取发布环境文件并导出允许的变量。
+# Check the command line before loading any executable configuration. In
+# particular, never interpret an ignored --dry-run option as permission to push.
+link42_usage() {
+  local synopsis="$1" maximum="$2"
+  shift 2
+  if [[ "${1:-}" == --help || "${1:-}" == -h ]]; then
+    printf 'Usage: %s\n' "$synopsis"
+    exit 0
+  fi
+  if (( $# > maximum )) || [[ $# == 1 && ( -z "${1:-}" || "${1:-}" == -* ) ]]; then
+    printf 'Usage: %s\n' "$synopsis" >&2
+    exit 2
+  fi
+}
+
+link42_check_flags() {
+  local flag
+  for flag in "$@"; do
+    if [[ -v "$flag" && "${!flag}" != 0 && "${!flag}" != 1 ]]; then
+      printf '%s must be 0 or 1\n' "$flag" >&2
+      return 1
+    fi
+  done
+}
+
+link42_check_image() {
+  # Exclude option injection, credentials and control characters before logging.
+  if [[ ! "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._:/-]*(@sha256:[0-9a-f]{64})?$ ]]; then
+    echo 'invalid Docker image reference' >&2
+    return 1
+  fi
+}
+
+link42_tagged_image() {
+  if [[ ! "$2" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ || "$1" == *@* ]]; then
+    echo 'invalid Docker repository or tag' >&2
+    return 1
+  fi
+  link42_check_image "$1:$2" || return 1
+  printf '%s:%s\n' "$1" "$2"
+}
+
+link42_registry_digest() {
+  local digest
+  # Read the complete output. Early exit in awk could mask a failed inspection.
+  digest="$(docker buildx imagetools inspect "$1" | awk '$1 == "Digest:" && !seen++ {print $2}')" || return 1
+  if [[ ! "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]; then
+    echo 'registry returned no valid image digest' >&2
+    return 1
+  fi
+  printf '%s\n' "$digest"
+}
+
+# This is an explicitly trusted Bash file. Its commands run with the caller's
+# permissions. Only accept regular files owned by the caller or root.
 link42_load_release_env() {
-  local env_file="${1:-$ROOT_DIR/scripts/release.env}"
-  [[ -f "$env_file" ]] || return 0
+  local env_file="${1:-$ROOT_DIR/scripts/release.env}" mode owner
+  [[ -e "$env_file" || -L "$env_file" ]] || return 0
+  if [[ ! -f "$env_file" || -L "$env_file" ]]; then
+    echo 'release configuration must be a regular file' >&2
+    return 1
+  fi
+  mode="$(stat -c '%a' -- "$env_file")" || return 1
+  owner="$(stat -c '%u' -- "$env_file")" || return 1
+  if (( (owner != EUID && owner != 0) || (8#$mode & 022) != 0 )); then
+    echo 'unsafe release configuration owner or permissions' >&2
+    return 1
+  fi
 
   local vars=(
-    IMAGE_REPO
-    IMAGE_TAG
-    IMAGE_NAME
-    PUSH_LATEST
-    SKIP_VERIFY
-    LOCAL_VERIFY
-    TEST_CONTAINER
-    TEST_VOLUME
-    SKIP_CONTROLLER
-    SKIP_PREPARE_AGENT_RELEASES
-    REBUILD_AGENT_RELEASES
-    LINK42_AGENT_PLATFORM
-    LINK42_AGENT_BUILD_MODE
-    LINK42_AGENT_BUILD_IMAGE
-    LINK42_WEB_BUILD_IMAGE
-    PYTHON_BIN
-    DOCKERFILE
-    OUTPUT
+    IMAGE_REPO IMAGE_TAG IMAGE_NAME PUSH_LATEST SKIP_VERIFY LOCAL_VERIFY VERIFY_ONLY TEST_CONTAINER
+    TEST_VOLUME SKIP_CONTROLLER SKIP_PREPARE_AGENT_RELEASES REBUILD_AGENT_RELEASES
+    LINK42_AGENT_PLATFORM LINK42_AGENT_BUILD_MODE LINK42_AGENT_BUILD_IMAGE
+    LINK42_WEB_BUILD_IMAGE PYTHON_BIN DOCKERFILE OUTPUT
   )
-
-  # 只在子 shell 加载受信任的配置文件。用 NUL 分隔赋值，原样保留空格、
-  # 引号、等号和换行。读到末尾的空记录后再一次性合并，加载失败不改变调用者。
+  # Merge only after the whole file has succeeded. NUL delimiters preserve
+  # quotes, embedded equals signs, whitespace and multi-line values.
   local var assignment complete=0
   local -a assignments=()
   while IFS= read -r -d '' assignment; do
@@ -100,53 +139,4 @@ link42_load_release_env() {
       export "$var=${assignment#*=}"
     fi
   done
-}
-
-# 检查发布流程所需文件是否存在。
-link42_require_files() {
-  local file
-  for file in "$@"; do
-    [[ -f "$file" ]] || {
-      echo "missing required file: $file" >&2
-      return 1
-    }
-  done
-}
-
-# 为指定文件生成 sha256 校验文件。
-link42_write_sha256() {
-  local file="$1"
-  local dir base
-  dir="$(dirname "$file")"
-  base="$(basename "$file")"
-  (cd "$dir" && sha256sum "$base") > "$file.sha256"
-}
-
-# 校验文件内容是否匹配 sha256 文件。
-link42_verify_sha256() {
-  local file="$1"
-  local checksum_file="$2"
-  local expected actual
-
-  [[ -f "$file" ]] || {
-    echo "missing file for checksum verification: $file" >&2
-    return 1
-  }
-  [[ -f "$checksum_file" ]] || {
-    echo "missing checksum file: $checksum_file" >&2
-    return 1
-  }
-
-  expected="$(awk 'NF {print $1; exit}' "$checksum_file")"
-  actual="$(sha256sum "$file" | awk '{print $1}')"
-  if [[ -z "$expected" || "$actual" != "$expected" ]]; then
-    echo "sha256 mismatch: $file expected=$expected actual=$actual" >&2
-    return 1
-  fi
-  printf '%s: OK\n' "$file"
-}
-
-# 从日志中遮盖可能的敏感字段。
-link42_redact_secrets() {
-  sed -E 's/(password|PASSWORD|token|TOKEN|secret|SECRET)=[^ ]+/\1=<redacted>/g'
 }
