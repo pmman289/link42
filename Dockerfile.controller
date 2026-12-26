@@ -1,51 +1,86 @@
-FROM node:24-bookworm-slim AS web-build
+# 默认可直接构建干净检出。预制发布资源使用 LINK42_AGENT_ASSETS=agent-prepared。
+ARG LINK42_AGENT_ASSETS=agent-build
+ARG LINK42_AGENT_TARGET=linux/amd64
 
+FROM node:24-bookworm-slim AS web-build
 WORKDIR /src/apps/web
 COPY apps/web/package*.json ./
-RUN npm ci
+RUN --mount=type=cache,target=/root/.npm npm ci --no-fund --no-audit
 COPY apps/web/ ./
 RUN npm run build
 
-FROM python:3.12-slim AS runtime
-
-ENV PYTHONDONTWRITEBYTECODE=1 \
-    PYTHONUNBUFFERED=1 \
-    LINK42_DATABASE_URL=sqlite:////link42/data/link42.db \
-    LINK42_WEB_DIST_DIR=/opt/link42/web \
-    LINK42_CONFIG_DIR=/link42/config
-
-WORKDIR /opt/link42
-
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends wireguard-tools \
-    && rm -rf /var/lib/apt/lists/*
-
-RUN python -m pip install --no-cache-dir --timeout 120 --retries 10 --upgrade pip
-
+FROM python:3.12-slim-bookworm AS controller-wheel
+WORKDIR /src
+COPY deploy/controller.lock ./controller.lock
+RUN --mount=type=cache,target=/root/.cache/pip \
+    python -m pip wheel --only-binary=:all: --require-hashes -r controller.lock --wheel-dir /wheels
 COPY pyproject.toml README.md ./
 COPY apps/api ./apps/api
 COPY apps/agent ./apps/agent
 COPY packages ./packages
-COPY udp2raw_sh/udp2raw_bin ./plugins/udp2raw/assets
-COPY dist/controller-agent-releases ./releases/agent
-COPY deploy/sh/link42-agent.sh ./deploy/sh/link42-agent.sh
-COPY udp2raw_sh/udp2raw.sh ./udp2raw_sh/udp2raw.sh
-COPY scripts/agent/verify-release-assets.py ./scripts/agent/verify-release-assets.py
-RUN python scripts/agent/verify-release-assets.py ./releases/agent
-RUN for attempt in 1 2 3; do \
-      pip install --no-cache-dir --timeout 120 --retries 10 . && break; \
-      if [ "$attempt" = 3 ]; then \
-        echo "failed to install Python dependencies after 3 attempts" >&2; \
-        exit 1; \
-      fi; \
-      sleep $((attempt * 10)); \
-    done
+RUN --mount=type=cache,target=/root/.cache/pip python -m pip wheel --no-deps --wheel-dir /wheels .
 
-COPY --from=web-build /src/apps/web/dist ./web
+# x64 兼容包单独使用 glibc 2.31 基线，控制器镜像仍按目标平台构建。
+FROM --platform=${LINK42_AGENT_TARGET} python:3.11-slim-bullseye AS agent-tools
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends binutils \
+    && rm -rf /var/lib/apt/lists/*
+RUN --mount=type=cache,target=/root/.cache/pip python -m pip install pyinstaller==6.22.3
 
-RUN mkdir -p /link42/data /link42/config
+FROM agent-tools AS agent-build
+WORKDIR /src
+COPY scripts/lib/release.sh ./scripts/lib/
+COPY scripts/agent/ ./scripts/agent/
+COPY apps/agent/ ./apps/agent/
+COPY packages/ ./packages/
+COPY deploy/sh/link42-agent.sh ./deploy/sh/
+COPY udp2raw_sh/ ./udp2raw_sh/
+RUN LINK42_AGENT_BUILD_MODE=local bash scripts/agent/prepare-release-assets.sh /opt/releases
 
+FROM scratch AS agent-prepared
+COPY dist/controller-agent-releases/ /opt/releases/
+
+FROM ${LINK42_AGENT_ASSETS} AS agent-assets
+
+FROM python:3.12-slim-bookworm AS verify-assets
+WORKDIR /opt/link42
+COPY deploy/sh/link42-agent.sh ./deploy/sh/
+COPY udp2raw_sh/ ./udp2raw_sh/
+COPY scripts/agent/ ./scripts/agent/
+COPY apps/agent/ ./apps/agent/
+COPY packages/ ./packages/
+COPY --from=agent-assets /opt/releases/ ./releases/agent/
+RUN python scripts/agent/verify-release-assets.py ./releases/agent --current \
+    && chmod -R a+rX ./releases/agent ./deploy/sh ./udp2raw_sh
+
+FROM python:3.12-slim-bookworm AS runtime-base
+WORKDIR /opt/link42
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    LINK42_DATABASE_URL=sqlite:////link42/data/link42.db \
+    LINK42_WEB_DIST_DIR=/opt/link42/web \
+    LINK42_INSTALL_ASSET_DIR=/opt/link42 \
+    LINK42_CONFIG_DIR=/link42/config \
+    FORWARDED_ALLOW_IPS=""
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends wireguard-tools \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --gid 10001 link42 \
+    && useradd --uid 10001 --gid 10001 --home-dir /link42 --no-create-home --shell /usr/sbin/nologin link42 \
+    && install -d -m 0700 -o 10001 -g 10001 /link42 /link42/data /link42/config
+RUN --mount=type=bind,from=controller-wheel,source=/wheels,target=/wheels \
+    python -m pip install --no-index --no-cache-dir --find-links=/wheels /wheels/link42-*.whl \
+    && python -m pip check
+
+FROM runtime-base AS runtime
+COPY --from=web-build /src/apps/web/dist/ ./web/
+COPY --from=verify-assets /opt/link42/releases/agent/ ./releases/agent/
+COPY --from=verify-assets /opt/link42/deploy/sh/link42-agent.sh ./deploy/sh/
+COPY --from=verify-assets /opt/link42/udp2raw_sh/udp2raw.sh ./udp2raw_sh/
+COPY --from=verify-assets /opt/link42/udp2raw_sh/udp2raw_bin/ ./plugins/udp2raw/assets/
+USER 10001:10001
 VOLUME ["/link42"]
 EXPOSE 8000
-
-CMD ["uvicorn", "link42_api.main:app", "--host", "0.0.0.0", "--port", "8000", "--proxy-headers", "--timeout-keep-alive", "65", "--no-access-log"]
+HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
+    CMD ["python", "-c", "import http.client as h,sys; c=h.HTTPConnection('127.0.0.1',8000,timeout=3); c.request('GET','/api/ready'); sys.exit(c.getresponse().status != 200)"]
+CMD ["uvicorn", "link42_api.main:app", "--host", "0.0.0.0", "--port", "8000", "--proxy-headers", "--timeout-keep-alive", "65", "--timeout-graceful-shutdown", "30", "--no-access-log"]

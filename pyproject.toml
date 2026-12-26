@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "link42"
 dynamic = ["version"]
-description = "Lightweight WireGuard link management panel"
+description = "Self-hosted WireGuard and GRE control plane with outbound Linux and OpenWrt agents"
 requires-python = ">=3.11"
 dependencies = [
   "fastapi>=0.115.0",
@@ -13,15 +13,22 @@ dependencies = [
   "sqlalchemy>=2.0.0",
   "pydantic>=2.7.0",
   "pydantic-settings>=2.3.0",
-  "httpx>=0.27.0",
-  "certifi>=2026.10.19",
   "argon2-cffi>=23.1.0",
   "cryptography>=42.0.0",
 ]
 
 [project.optional-dependencies]
 dev = [
-  "pytest>=8.0.0",
+  "pytest>=8.0.0,<10",
+  "httpx>=0.27.0,<1",
+  "httpx2>=2.0,<3",
+  "certifi>=2026.10.19",
+  "build>=1.2,<2",
+  "mypy>=1.19,<3",
+  "ruff>=0.14,<1",
+]
+browser = [
+  "playwright>=1.55,<2",
 ]
 
 [tool.pytest.ini_options]

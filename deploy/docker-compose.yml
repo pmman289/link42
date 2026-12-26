@@ -1,19 +1,43 @@
 services:
   controller:
-    image: pmman/link42:latest
+    image: ${LINK42_IMAGE:-link42/controller:local}
+    pull_policy: never
     build:
       context: ..
       dockerfile: Dockerfile.controller
+      args:
+        LINK42_AGENT_ASSETS: ${LINK42_AGENT_ASSETS:-agent-build}
+    restart: unless-stopped
+    stop_grace_period: 40s
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=64m,mode=1777
     volumes:
       - link42-runtime:/link42
     environment:
       LINK42_DATABASE_URL: sqlite:////link42/data/link42.db
       LINK42_CONFIG_DIR: /link42/config
       LINK42_WEB_DIST_DIR: /opt/link42/web
-      LINK42_TRUSTED_PROXY_CIDRS: ${LINK42_TRUSTED_PROXY_CIDRS:-127.0.0.1/32}
-      FORWARDED_ALLOW_IPS: ${FORWARDED_ALLOW_IPS:-127.0.0.1}
+      LINK42_LOG_LEVEL: ${LINK42_LOG_LEVEL:-INFO}
+      LINK42_WEB_COOKIE_SECURE: ${LINK42_WEB_COOKIE_SECURE:-auto}
+      LINK42_TRUSTED_PROXY_CIDRS: ${LINK42_TRUSTED_PROXY_CIDRS:-}
+      FORWARDED_ALLOW_IPS: ${FORWARDED_ALLOW_IPS:-}
     ports:
-      - "8000:8000"
+      - "${LINK42_BIND_ADDRESS:-127.0.0.1}:${LINK42_PORT:-8000}:8000"
+    healthcheck:
+      interval: 30s
+      timeout: 5s
+      start_period: 60s
+      retries: 3
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "5"
 
 volumes:
   link42-runtime:

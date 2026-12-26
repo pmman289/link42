@@ -1,16 +1,41 @@
 [Unit]
-Description=Link42 API
+Description=Link42 control plane
 After=network-online.target
 Wants=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=5
 
 [Service]
 Type=simple
+User=link42
+Group=link42
 WorkingDirectory=/opt/link42
-Environment=LINK42_DATABASE_URL=sqlite:////opt/link42/link42.db
-Environment=FORWARDED_ALLOW_IPS=127.0.0.1
-ExecStart=/opt/link42/.venv/bin/uvicorn link42_api.main:app --host 0.0.0.0 --port 8000 --proxy-headers --timeout-keep-alive 65 --no-access-log
-Restart=always
+StateDirectory=link42-controller
+StateDirectoryMode=0700
+UMask=0077
+Environment=LINK42_DATABASE_URL=sqlite:////var/lib/link42-controller/data/link42.db
+Environment=LINK42_CONFIG_DIR=/var/lib/link42-controller/config
+Environment=LINK42_WEB_DIST_DIR=/opt/link42/apps/web/dist
+Environment=LINK42_AGENT_RELEASE_DIR=/opt/link42/dist/controller-agent-releases
+Environment=LINK42_INSTALL_ASSET_DIR=/opt/link42
+Environment=FORWARDED_ALLOW_IPS=
+EnvironmentFile=-/etc/link42/controller.env
+ExecStart=/opt/link42/.venv/bin/uvicorn link42_api.main:app --host 127.0.0.1 --port 8000 --proxy-headers --timeout-keep-alive 65 --timeout-graceful-shutdown 30 --no-access-log
+Restart=on-failure
 RestartSec=5
+TimeoutStopSec=40
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
 
 [Install]
 WantedBy=multi-user.target
