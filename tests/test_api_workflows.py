@@ -118,7 +118,7 @@ def test_http_both_sides_keep_roles_and_restart_after_interrupted_deployment(bro
         return task["payload"]
 
     for agent in agents:
-        finish(agent, "wireguard.stop_interface")
+        # 首次部署从未被领取。即使节点恰好已有同名设备，也无权停止它。
         finish(agent, "middleware.udp2raw.stop")
     browser.post(f"{right}/start").raise_for_status()
     for agent, role in zip(agents, ("client", "server"), strict=True):
@@ -129,3 +129,15 @@ def test_http_both_sides_keep_roles_and_restart_after_interrupted_deployment(bro
     view = browser.get(left).raise_for_status()
     assert all(view.json()[key]["runtime_status"] == "running" for key in ("local_interface", "peer_interface"))
     assert "service-secret" not in view.text
+
+    # 已部署实例仍要依次停接口和中间层，反向启动时不重复安装。
+    browser.post(f"{right}/stop").raise_for_status()
+    for index, agent in enumerate(agents, 1):
+        assert finish(agent, "wireguard.stop_interface")["interface_name"] == f"wg{index}"
+        finish(agent, "middleware.udp2raw.stop")
+    browser.post(f"{left}/start").raise_for_status()
+    for agent, role in zip(agents, ("client", "server"), strict=True):
+        assert finish(agent, "middleware.udp2raw.start")["mode"] == role
+        finish(agent, "wireguard.start_interface")
+    view = browser.get(right).raise_for_status()
+    assert all(view.json()[key]["runtime_status"] == "running" for key in ("local_interface", "peer_interface"))
