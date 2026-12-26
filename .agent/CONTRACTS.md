@@ -17,3 +17,4 @@
 - Web 把 X-Link42-If-Revision 绑定打开时的节点、配置、双端连接、监测、插件、集成令牌或台账条目，主控在写事务中复核，过期返回 412。版本由响应 revision 或 X-Link42-Revision 提供。旧调用方可省略。令牌使用记录不改变授权版本。
 - effective_controller_url 表示当前有效主控地址。LinkMonitorSummary.enabled 与 last_success 区分暂停、缺样本、探测失败和成功但无时延。BIRD 等变更任务在领取时失去必需能力会明确失败。
 - 文件保护适用于部署、启停和删除。OpenWrt 按 uci_ownership 区分 absent、managed、imported，核对 uci_guard_verified 和 deployed_on_uci。切换后端前须核实原配置。
+- 端口台账读取和新增条目可携带节点版本。读取台账与保存范围返回 X-Link42-Revision，提交范围时将该值置于 X-Link42-If-Revision。更新或删除单条记录则传入行级 revision。范围与用途编辑互不干扰。

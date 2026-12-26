@@ -43,3 +43,10 @@
 - 最终前端 Node 24，Vitest 25 文件 193 通过，tsc、Vite 生产构建通过。Ruff、mypy 138 文件、actionlint、Compose config、git diff --check 通过。性能与负载记录见 docs/performance.md、docs/stability.md。
 - 未获得隔离执行技能和 SYSTEM broker。没有验证完整镜像运行、实机 Agent、安装程序、跨机链路、真实网络写入与升级重启。早期意外外部命令调用见 REVIEW.md。
 - 安装版 Python 3.11 使用独立 wheel 且清空 pytest 源码搜索路径，Firefox 补测 12 项全部通过，80.45 秒。覆盖焦点恢复、令牌编辑版本、连续台账写入、插件、节点地址及空目录初始化和重启。最终 Web 目录与隔离生产构建逐文件一致。
+
+## 合并前复验
+
+- 修订范围校验前，Python 3.11 全量可执行单测与集成测试 2,470 通过，289 项产物测试排除，169.46 秒。补跑此前中断的安装版 Chromium 12 项均通过。0.6.34 原版临时建库、0.7.0 迁移和恢复旧版三个进程各 1 项通过。
+- c5a4260 独立检出构建 wheel 并安装，依赖检查通过。Python 3.11 复测受影响接口、契约、升级和节点地址等 165 项通过。Chromium、Firefox 安装版分别 6 项通过，包含空目录首次启动、再次启动、范围保存冲突和关闭弹窗后的键盘焦点。WebKit 源码版相应交互 5 项通过。
+- Node 24 前端 25 个文件共 193 项通过，TypeScript 和 Vite 构建成功。Ruff、mypy 138 个文件、actionlint、ShellCheck、实验脚本语法、Compose 配置与 Dockerfile 构建检查均通过。完整镜像运行及真实主机安装仍未验证。
+- 最终代码 c5a4260 使用 Python 3.12 执行 pytest -m 'not runs_artifact'，2,471 项通过，289 项按隔离要求排除，207.29 秒。README、docs 与 .agent 中检查到的 281 个相对文件链接均有对应路径。
