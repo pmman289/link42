@@ -22,7 +22,7 @@ from ..node_runtime import (
     require_online_node,
     require_task_supported,
 )
-from ..node_tasks import enqueue_node_task
+from ..node_tasks import enqueue_node_task, lock_node
 from ..schemas.validation import PathId
 from ..task_summary import summarize_agent_task
 
@@ -62,9 +62,7 @@ def request_node_plugin_action(
 ) -> schemas.NodePluginActionResult:
     """创建节点插件任务。"""
 
-    node = db.get(models.Node, node_id)
-    if node is None:
-        raise HTTPException(status_code=404, detail="node not found")
+    node = lock_node(db, node_id)
     plugin = get_node_plugin(plugin_type)
     if plugin is None:
         raise HTTPException(status_code=404, detail="plugin not found")

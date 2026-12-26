@@ -226,7 +226,7 @@ export type MimicMiddleware = {
   local_bind_interface: string;
   peer_bind_interface: string;
   xdp_mode: "auto" | "native" | "skb";
-  link_type: string;
+  link_type: "eth" | "none";
   handshake_interval: number | null;
   keepalive_interval: number | null;
   padding: number | null;

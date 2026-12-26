@@ -13,6 +13,16 @@ LOOKING_GLASS_PING_TASK = "looking_glass.ping"
 LOOKING_GLASS_TRACEROUTE_TASK = "looking_glass.traceroute"
 
 
+def validate_udp2raw_password(value: str) -> str:
+    """共享密码必须适合单行实例文件和工具的 1000 字节缓冲区（含终止符）。"""
+
+    if any(ord(char) < 32 or 127 <= ord(char) <= 159 or char in "\u2028\u2029" for char in value):
+        raise ValueError("udp2raw password must not contain control characters")
+    if len(value.encode("utf-8")) > 999:
+        raise ValueError("udp2raw password must not exceed 999 UTF-8 bytes")
+    return value
+
+
 @dataclass(frozen=True)
 class ConnectionTaskSet:
     """连接后端对应的一组标准 Agent 任务名。"""

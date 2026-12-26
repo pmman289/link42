@@ -256,6 +256,6 @@ def test_controller_workflows(controller, size):
     print("BENCH " + json.dumps({
         "controller": main.CONTROLLER_VERSION, "source": main.__file__,
         "python": platform.python_version(), "sqlite": sqlite3.sqlite_version,
-        "packages": {p: version(p) for p in ("fastapi", "starlette", "sqlalchemy", "pydantic", "httpx")},
+        "packages": {p: version(p) for p in ("fastapi", "starlette", "sqlalchemy", "pydantic", "httpx", "httpx2")},
         "nodes": size, "samples_per_direction": SAMPLES, "initial_tasks": TASKS, "results": results,
     }, ensure_ascii=False))

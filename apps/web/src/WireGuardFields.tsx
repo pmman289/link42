@@ -120,8 +120,11 @@ function MimicFields({
             <option value="native">native</option>
           </select>
         </Field>
-        <Field label="链路类型" hint="用于告诉 mimic 外层网卡的链路类型；普通以太网和云服务器保持 eth。">
-          <input name="mimic_link_type" defaultValue={defaults?.link_type || "eth"} disabled={disabled} />
+        <Field label="链路类型" hint="普通以太网网卡使用 eth。无链路层头的接口可选 none。">
+          <select name="mimic_link_type" defaultValue={defaults?.link_type || "eth"} disabled={disabled}>
+            <option value="eth">eth</option>
+            <option value="none">none</option>
+          </select>
         </Field>
         <Field label="握手间隔" hint="控制 mimic 重新发送握手的间隔；通常留空使用默认值。">
           <input name="mimic_handshake_interval" defaultValue={defaults?.handshake_interval ?? ""} inputMode="numeric" disabled={disabled} />

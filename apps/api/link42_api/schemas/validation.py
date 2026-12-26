@@ -295,15 +295,31 @@ def _validate_optional_asset_url(value: str | None) -> str | None:
 
 
 def _validate_endpoint_host(value: str | None) -> str | None:
-    """校验 WireGuard Endpoint 主机字段，阻止配置行注入。"""
+    """端口单独传递，主机只允许域名、IPv4 或可带方括号和作用域的 IPv6。"""
 
     if value is None:
         return None
     cleaned = value.strip()
     if not cleaned:
         return None
-    if len(cleaned) > 255 or not re.fullmatch(r"[A-Za-z0-9_.:%\-\[\]]+", cleaned, flags=re.ASCII):
+    if len(cleaned) > 255:
+        raise ValueError("endpoint host is too long")
+    if ":" in cleaned or any(char in cleaned for char in "[]%"):
+        address = cleaned[1:-1] if cleaned.startswith("[") and cleaned.endswith("]") else cleaned
+        try:
+            ipv6 = ipaddress.IPv6Address(address)
+        except ValueError as exc:
+            raise ValueError("invalid IPv6 address or embedded endpoint port") from exc
+        if ipv6.scope_id is not None and not valid_ipv6_zone(ipv6.scope_id):
+            raise ValueError("invalid IPv6 interface name")
+        return address
+    if not re.fullmatch(r"[A-Za-z0-9_.\-]+", cleaned, flags=re.ASCII):
         raise ValueError("endpoint host contains unsupported characters")
+    labels = cleaned.removesuffix(".").split(".")
+    if any(not label or len(label) > 63 or label.startswith("-") or label.endswith("-") for label in labels):
+        raise ValueError("invalid endpoint host label")
+    if len(labels) == 4 and all(label.isdecimal() for label in labels):
+        return str(ipaddress.IPv4Address(cleaned))
     return cleaned
 
 

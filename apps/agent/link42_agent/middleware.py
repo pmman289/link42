@@ -15,6 +15,8 @@ from typing import Any, Optional
 from urllib import request
 from urllib.parse import urlsplit
 
+from link42_common.connection_types import validate_udp2raw_password
+
 from .commands import service_unit_is_absent
 from .config import AgentConfig
 from .controller_http import open_controller_asset
@@ -25,6 +27,7 @@ from .validation import (
     atomic_write_text,
     ensure_managed_directory,
     managed_child_path,
+    read_existing_bytes,
     read_existing_text,
     validate_instance_name as validate_managed_instance_name,
     validate_interface_name,
@@ -68,9 +71,7 @@ MAX_MANAGED_MIDDLEWARE_CONFIG_BYTES = 256 * 1024
 def read_managed_middleware_text(path: Path) -> str:
     """读取受管中间层配置并限制单文件大小，避免本地文件耗尽 Agent 内存。"""
 
-    if path.stat().st_size > MAX_MANAGED_MIDDLEWARE_CONFIG_BYTES:
-        raise ValueError(f"managed middleware config is too large: {path.name}")
-    return read_existing_text(path)
+    return read_existing_bytes(path, max_bytes=MAX_MANAGED_MIDDLEWARE_CONFIG_BYTES).decode("utf-8")
 
 
 def install_middleware(payload: dict[str, Any], config: AgentConfig, dry_run: bool = False) -> dict[str, Any]:
@@ -776,7 +777,9 @@ def build_udp2raw_args(payload: dict[str, Any]) -> str:
     listen_port = validate_udp2raw_port(payload["listen_port"], "udp2raw listen port")
     remote_host = validate_udp2raw_ip(str(payload["remote_host"]), "udp2raw remote host")
     remote_port = validate_udp2raw_port(payload["remote_port"], "udp2raw remote port")
-    password = shell_quote(str(payload["password"]))
+    if not isinstance(payload["password"], str):
+        raise ValueError("udp2raw password must be a string")
+    password = shell_quote(validate_udp2raw_password(payload["password"]))
     raw_mode = validate_udp2raw_raw_mode(str(payload.get("raw_mode") or "faketcp"))
     cipher_mode = validate_udp2raw_cipher_mode(str(payload.get("cipher_mode") or "xor"))
     auth_mode = validate_udp2raw_auth_mode(str(payload.get("auth_mode") or "md5"))
@@ -788,6 +791,8 @@ def build_udp2raw_args(payload: dict[str, Any]) -> str:
         f"--raw-mode {raw_mode}",
         f"--cipher-mode {cipher_mode}",
         f"--auth-mode {auth_mode}",
+        # 工具的 info 级别会输出启动参数。新实例仅保留警告及以上日志。
+        "--log-level 3",
     ]
     if payload.get("auto_rule", True):
         args.append(auto_rule_arg())
@@ -1129,7 +1134,10 @@ def upsert_instance(path: Path, instance: str, args: str) -> None:
             if key != instance:
                 lines.append(line)
     lines.append(f"{instance} {args}")
-    atomic_write_text(path, "\n".join(lines).rstrip() + "\n", mode=0o600)
+    content = "\n".join(lines).rstrip() + "\n"
+    if len(content.encode("utf-8")) > MAX_MANAGED_MIDDLEWARE_CONFIG_BYTES:
+        raise ValueError("managed udp2raw config is too large")
+    atomic_write_text(path, content, mode=0o600)
 
 
 def remove_instance(path: Path, instance: str) -> None:

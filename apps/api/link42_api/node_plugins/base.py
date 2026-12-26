@@ -7,6 +7,7 @@ from link42_common.connection_types import TASK_REQUIREMENTS
 from sqlalchemy.orm import Session
 
 from .. import models
+from ..node_runtime import parse_version
 
 
 @dataclass(frozen=True)
@@ -49,11 +50,17 @@ class NodePlugin:
     def describe(self) -> dict[str, Any]:
         """返回插件元数据和可执行 action 列表。"""
 
+        # 目录、详情和下发使用同一门槛。插件必须支持本版本暴露的全部动作。
+        versions = [self.min_agent_version]
+        for action in self.actions.values():
+            minimum = TASK_REQUIREMENTS.get(action.task_type, {}).get("min_agent_version")
+            if isinstance(minimum, str):
+                versions.append(minimum)
         return {
             "type": self.type,
             "display_name": self.display_name,
             "description": self.description,
-            "min_agent_version": self.min_agent_version,
+            "min_agent_version": max(versions, key=parse_version),
             "capabilities": self.capabilities,
             "actions": [
                 {
@@ -71,16 +78,10 @@ class NodePlugin:
 
         capabilities = set(context.node.agent_capabilities or [])
         missing = [capability for capability in self.capabilities if capability not in capabilities]
-        task_requirements = [
-            TASK_REQUIREMENTS[action.task_type]
-            for action in self.actions.values()
-            if action.task_type in TASK_REQUIREMENTS
-        ]
-        min_versions = [str(requirement.get("min_agent_version") or "0.0.0") for requirement in task_requirements]
-        required_min_version = max([self.min_agent_version, *min_versions], key=parse_semver)
-        version_supported = parse_semver(context.node.agent_version) >= parse_semver(required_min_version)
+        description = self.describe()
+        version_supported = parse_version(context.node.agent_version) >= parse_version(description["min_agent_version"])
         return {
-            **self.describe(),
+            **description,
             "available": not missing and version_supported,
             "missing_capabilities": missing,
             "agent_version": context.node.agent_version,
@@ -100,20 +101,3 @@ class NodePlugin:
 
         action_spec = self.actions[action]
         return AgentTaskSpec(task_type=action_spec.task_type, payload=payload)
-
-
-def parse_semver(value: str | None) -> tuple[int, int, int]:
-    """解析三段式版本号，缺失或非法段按 0 处理。"""
-
-    if not value:
-        return (0, 0, 0)
-    parts = value.split("-", 1)[0].split(".")
-    parsed: list[int] = []
-    for part in parts[:3]:
-        try:
-            parsed.append(int(part))
-        except ValueError:
-            parsed.append(0)
-    while len(parsed) < 3:
-        parsed.append(0)
-    return parsed[0], parsed[1], parsed[2]

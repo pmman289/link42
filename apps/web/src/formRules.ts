@@ -353,8 +353,11 @@ function validatePeerEndpoint(values: FormValues, prefix = ""): FormValidationIs
 
 function validEndpointHost(host: string) {
   if (host.length > 255) return false;
-  const address = host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : host;
-  return isIpAddress(address) || /^[A-Za-z0-9_.-]+$/.test(host);
+  if (host.startsWith("[") && host.endsWith("]")) return isIpv6Address(host.slice(1, -1));
+  if (isIpAddress(host)) return true;
+  const labels = host.replace(/\.$/, "").split(".");
+  if (labels.length === 4 && labels.every((item) => /^\d+$/.test(item))) return false;
+  return labels.every((label) => /^[A-Za-z0-9_-]{1,63}$/.test(label) && !label.startsWith("-") && !label.endsWith("-"));
 }
 
 const wireGuardDns: FieldValidator = (value) => {
@@ -470,12 +473,18 @@ export const managedWireGuardFormRule: FormRule<ManagedWireGuardFormContext> = {
     field({ name: "udp2raw_server_forward_port", label: "服务端转发到端口", validate: portRule("服务端转发到端口") }),
     field({ name: "udp2raw_client_listen_host", label: "客户端本地监听地址", required: (_values, context) => context.middlewareType === "udp2raw", validate: (value) => isIpAddress(stringValue(value)) ? null : "客户端本地监听地址必须是 IP" }),
     field<ManagedWireGuardFormContext>({ name: "udp2raw_client_listen_port", label: "客户端本地监听端口", required: (_values, context) => context.middlewareType === "udp2raw", validate: portRule("客户端本地监听端口") }),
+    field({ name: "udp2raw_password", label: "共享密码", validate: (value) => {
+      const text = stringValue(value);
+      if (/[\x00-\x1f\x7f-\x9f\u2028\u2029]/.test(text)) return "共享密码不能包含换行或控制字符";
+      return new TextEncoder().encode(text).byteLength > 999 ? "共享密码不能超过 999 个 UTF-8 字节" : null;
+    } }),
     field({ name: "mimic_padding", label: "mimic 填充长度", validate: integerRule("mimic 填充长度", 0, 16) }),
     field({ name: "mimic_handshake_interval", label: "mimic 握手间隔", validate: integerRule("mimic 握手间隔", 0) }),
     field({ name: "mimic_keepalive_interval", label: "mimic 保活时间", validate: integerRule("mimic 保活时间", 0) }),
     field<ManagedWireGuardFormContext>({ name: "mimic_local_bind_interface", label: "mimic 本端出口网卡", required: (_values, context) => context.middlewareType === "mimic" }),
     field<ManagedWireGuardFormContext>({ name: "mimic_peer_bind_interface", label: "mimic 对端出口网卡", required: (_values, context) => context.middlewareType === "mimic" }),
     field({ name: "mimic_xdp_mode", label: "mimic XDP 模式", validate: (value) => ["auto", "native", "skb"].includes(stringValue(value)) ? null : "mimic XDP 模式无效" }),
+    field({ name: "mimic_link_type", label: "mimic 链路类型", validate: (value) => ["eth", "none"].includes(stringValue(value)) ? null : "mimic 链路类型必须为 eth 或 none" }),
   ],
   validate: (values, context) => {
     const issues = validateWireGuardMtu(values, ["local_tunnel_ips", "peer_tunnel_ips"]);
@@ -483,6 +492,9 @@ export const managedWireGuardFormRule: FormRule<ManagedWireGuardFormContext> = {
       const name = side + "_endpoint_host";
       const host = fieldString(values, name);
       if (host && !validEndpointHost(host)) issues.push({ field: name, message: "入口地址应填写 IP 或域名，不含协议和端口" });
+      else if (host && context.middlewareType === "mimic" && !isIpAddress(host.replace(/^\[|\]$/g, ""))) {
+        issues.push({ field: name, message: "mimic 的两端入口地址都必须是 IP" });
+      }
     }
     const udp2rawHost = context.middlewareType === "udp2raw" && fieldString(values, "udp2raw_server_connect_host");
     if (!udp2rawHost && !fieldString(values, "local_endpoint_host") && !fieldString(values, "peer_endpoint_host")) {

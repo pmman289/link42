@@ -178,3 +178,45 @@ function managedWireGuardData(overrides: Record<string, string> = {}): FormData 
     ...overrides,
   });
 }
+
+describe("部署前校验", () => {
+  it("拒绝不会被正确渲染的入口主机，接受带作用域的 IPv6", () => {
+    const validate = (host: string) => validateFormData(
+      managedWireGuardData({ local_endpoint_host: host }), managedWireGuardFormRule,
+      { middlewareType: "none", requirePeerNode: true },
+    ).filter(({ field }) => field === "local_endpoint_host");
+    for (const value of ["[2001:db8::1]", "[fe80::1%eth0]", "name.tld.", "example-test", "192.0.2.1"]) {
+      expect(validate(value)).toEqual([]);
+    }
+    for (const value of ["[2001:db8::1]:443", "host:1234", "[bad]", "host..tld", "192.0.2.500", "a".repeat(64)]) {
+      expect(validate(value)).toHaveLength(1);
+    }
+  });
+
+  it("mimic 只能选择目标 IP 和支持的链路类型", () => {
+    const data = managedWireGuardData({
+      mimic_local_bind_interface: "eth0", mimic_peer_bind_interface: "eth1",
+      mimic_link_type: "other", peer_endpoint_host: "peer.example", local_listen_port: "51820",
+    });
+    const check = () => validateFormData(data, managedWireGuardFormRule, { middlewareType: "mimic", requirePeerNode: true });
+    expect(check().map(({ field }) => field)).toEqual(expect.arrayContaining(["peer_endpoint_host", "mimic_link_type"]));
+    data.set("peer_endpoint_host", "[2001:db8::2]");
+    for (const kind of ["eth", "none"]) {
+      data.set("mimic_link_type", kind);
+      expect(check()).toEqual([]);
+    }
+  });
+
+  it("共享密码以 UTF-8 字节计数，错误信息不回显输入", () => {
+    const validate = (secret: string) => validateFormData(
+      managedWireGuardData({ udp2raw_password: secret }), managedWireGuardFormRule,
+      { middlewareType: "udp2raw", requirePeerNode: true },
+    ).filter(({ field }) => field === "udp2raw_password");
+    expect(validate("端".repeat(333))).toEqual([]);
+    for (const secret of ["端".repeat(334), "a\u2028b", "a\x85b"]) {
+      const issues = validate(secret);
+      expect(issues).toHaveLength(1);
+      expect(issues[0].message).not.toContain(secret);
+    }
+  });
+});

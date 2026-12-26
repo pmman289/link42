@@ -13,3 +13,5 @@
 11. 将 PATCH 的“可省略”和“允许 null”分开建模。通过 [Pydantic 的 SkipJsonSchema](https://pydantic.dev/docs/validation/latest/concepts/json_schema/#skipjsonschema-annotation) 排除仅用于识别缺省的 None 分支，实时验证器仍拒绝显式 null。
 12. 高频轮询先只读校验令牌，再以已确认的令牌摘要为条件更新心跳并锁定节点。仅非空队列预读索引，持锁复查任务身份、状态和能力。旧版 SQLite 使用写入后重查方案。超时检查在写锁内使用同一时间点，避免过期任务在等待期间越过截止时间。
 13. 控制器只需要生成 WireGuard 密钥。使用已依赖的 [cryptography X25519](https://cryptography.io/en/latest/hazmat/primitives/asymmetric/x25519/) 实现和系统随机源，私钥序列化与 [wg genkey](https://git.zx2c4.com/wireguard-tools/tree/src/genkey.c) 的[格式](https://git.zx2c4.com/wireguard-tools/tree/src/curve25519.h)一致。用 [RFC 7748 第 6.1 节](https://www.rfc-editor.org/rfc/rfc7748.html#section-6.1) 的公开向量及临时双节点 HTTP 请求验证。减少每次建链的五个外部进程及镜像依赖，执行节点仍使用系统工具。
+14. 端口占用报告仅解析节点已有的本机监听信息，不对外发包探测。数据源缺失或超限时，控制台保留可用记录，同时明确提示结果不完整。OpenWrt 与 wg-quick 复用配置解析逻辑。
+15. [udp2raw 参数与日志](https://github.com/wangyu-/udp2raw/blob/master/misc.cpp)与[日志级别](https://github.com/wangyu-/udp2raw/blob/master/log.h)决定了密码的字节上限和新服务参数。实例文件整份写前检查，避免一条更新阻断同一文件中其他实例的读取。进程参数对有权限的本机用户仍可见。

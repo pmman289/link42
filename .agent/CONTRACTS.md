@@ -8,3 +8,5 @@
 - [0.6.34 OpenAPI 结构](../tests/contracts/v0_6_34.openapi)由旧版实际应用导出。每行是 HTTP 操作或模型，按制表符列出方法标识、参数、媒体类型、状态或字段，! 必传，? 可省略。test_openapi_compatibility.py 对比 107 个接口与 89 个模型，另保留五个隐藏下载/品牌路由测试。新增模型为 HttpMetrics、TaskActivity 和 TaskPage。
 - 变更清单包括四个输入模型。创建 Looking Glass 令牌必须提供非空 scopes，避免旧默认值绕过验证。监测 PATCH 允许省略目标地址。更新节点名称、入口列表与端口台账的协议、端口、用途、来源可省略但拒绝 null。监测上报新增可选 target_host 以排除目标切换前的旧结果。保留既有允许清空的字段，例如令牌 expires_at。路径编号须为范围内的十进制正整数，GRE 数值范围和错误响应见接口校验及测试。
 - 安装脚本与 UDP2RAW 白名单文件从 LINK42_INSTALL_ASSET_DIR 加载，设置后缺文件不回退至其他版本。未指定时支持镜像与源码检出。版本化 Agent 资产仍由 LINK42_AGENT_RELEASE_DIR 的清单控制。
+- 插件目录与节点状态用全部动作的最高版本门槛，BIRD 0.5.9、端口台账 0.5.10。扫描响应的 partial 指数据来源未完整读取，truncated 指记录或字节预算不足。缺字段按旧版本处理。
+- WireGuard 主机与端口分栏，IPv6 可带方括号和有效的本地接口作用域。mimic 绑定网卡须非空，link_type 仅接受 eth、none。新设 udp2raw 共享密码单行，最多 999 个 UTF-8 字节，留空继续使用旧值或自动生成。

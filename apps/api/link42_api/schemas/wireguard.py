@@ -5,8 +5,9 @@ from __future__ import annotations
 import ipaddress
 import re
 from datetime import datetime
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
+from link42_common.connection_types import validate_udp2raw_password
 from pydantic import AfterValidator, BaseModel, Field, field_validator, model_validator
 
 from .monitoring import LinkMonitorSummary
@@ -326,7 +327,7 @@ class Udp2RawMiddlewareConfig(BaseModel):
     raw_mode: str = "faketcp"
     cipher_mode: str = "xor"
     auth_mode: str = "md5"
-    password: str | None = None
+    password: str | None = Field(default=None, max_length=999, repr=False)
     auto_rule: bool = True
 
     @field_validator("server_side")
@@ -366,9 +367,7 @@ class Udp2RawMiddlewareConfig(BaseModel):
     def validate_password(cls, value: str | None) -> str | None:
         """udp2raw 实例配置按行读取，口令不能插入控制字符。"""
 
-        if value is not None and any(ord(char) < 32 or ord(char) == 127 for char in value):
-            raise ValueError("udp2raw password must not contain control characters")
-        return value
+        return validate_udp2raw_password(value) if value is not None else None
 
     @field_validator("raw_mode")
     @classmethod
@@ -405,7 +404,7 @@ class MimicMiddlewareConfig(BaseModel):
     local_bind_interface: str | None = None
     peer_bind_interface: str | None = None
     xdp_mode: str = "skb"
-    link_type: str = "eth"
+    link_type: Literal["eth", "none"] = "eth"
     handshake_interval: int | None = None
     keepalive_interval: int | None = None
     padding: int | None = None
@@ -416,8 +415,7 @@ class MimicMiddlewareConfig(BaseModel):
         """校验 mimic 绑定接口名。"""
 
         if value is None or not value.strip():
-            return value
-        value = value.strip()
+            return None
         return _validate_linux_interface_name(value)
 
     @field_validator("xdp_mode")
