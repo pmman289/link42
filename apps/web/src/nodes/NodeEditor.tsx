@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { api } from "../api";
+import { api, revisionHeaders } from "../api";
 import { useNetwork } from "../console/useNetwork";
 import { useNotify, useOperations } from "../console/useOperations";
 import { formatTaskResultForUser, translateApiDetail } from "../errors";
@@ -16,6 +16,7 @@ export default function NodeEditor({ node, controllerUrl, close, removed }: Prop
   const notify = useNotify();
   const { pending, run, lifetime } = useOperations(true);
   const [plan, setPlan] = useState<AgentUpgradePlan | null>(null);
+  const [revision, setRevision] = useState(node.revision);
   const plans = useMemo(() => new RequestGeneration(), []);
   const base = "/api/nodes/" + node.id;
   useEffect(() => () => plans.invalidate(), [plans]);
@@ -28,7 +29,7 @@ export default function NodeEditor({ node, controllerUrl, close, removed }: Prop
   async function remove(retirement?: { name: string; revision: string }) {
     const current = lifetime.capture();
     if (retirement) await api(base + "/retirement", { method: "POST", body: JSON.stringify(retirement) });
-    else await api(base, { method: "DELETE" });
+    else await api(base, { method: "DELETE", headers: revisionHeaders(revision) });
     current();
     removed();
     notify("success", retirement ? "离线节点已退役，原 Agent 令牌已失效。" : "节点已删除。");
@@ -52,6 +53,7 @@ export default function NodeEditor({ node, controllerUrl, close, removed }: Prop
     const mimic = mimicPluginStatus(node);
     if (!upgrade && !mimic.installable) throw new Error(mimic.detail);
     const result = await api<TaskRequestResult>(base + (upgrade ? "/agent/upgrade" : "/middleware/mimic/install"), {
+      headers: revisionHeaders(revision),
       method: "POST", body: upgrade ? JSON.stringify({ target_version: plan?.target_version, force: false }) : undefined,
     });
     current();
@@ -71,6 +73,7 @@ export default function NodeEditor({ node, controllerUrl, close, removed }: Prop
 
   return <NodeSettingsDialog node={node} controllerUrl={controllerUrl} plan={plan} refreshPlan={refreshPlan}
     copyCommand={copyCommand} upgrade={() => request("Agent 升级")} installMimic={() => request("mimic 安装")}
-    pending={pending} run={(key, callback) => void run(key, callback)} saved={saveNode} remove={remove}
+    pending={pending} run={(key, callback) => void run(key, callback)} revision={revision}
+    saved={(updated) => { setRevision(updated.revision); saveNode(updated); }} remove={remove}
     notify={notify} close={close} />;
 }

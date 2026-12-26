@@ -1,6 +1,6 @@
 import { useState, type FormEvent } from "react";
 import { Check, GitBranch } from "lucide-react";
-import { api } from "../api";
+import { api, apiWithRevision, revisionHeaders } from "../api";
 import { useNetwork } from "../console/useNetwork";
 import { useNotify } from "../console/useOperations";
 import { useResource } from "../console/useResource";
@@ -19,7 +19,7 @@ type Props = {
   busy: boolean;
   run: (work: () => Promise<void>) => void;
 } & (
-  | { link: ManagedLink; replaceId?: never; saved: (link: ManagedLink) => void }
+  | { link: ManagedLink; revision: string | null; replaceId?: never; saved: (link: ManagedLink, revision: string | null) => void }
   | { link?: undefined; replaceId?: number; created: (local: ConfigItem, peer: ConfigItem) => void }
 );
 
@@ -63,8 +63,8 @@ export function ManagedForm(props: Props) {
   const peerOnline = !!peerNode && isNodeSelectable(peerNode);
   const ready = online && peerOnline && !missing && !loading && !(replacing && errors.length) && !(localId && !remoteId);
   // 列表和详情的请求状态不能改变字段身份，否则切换加载状态就会清空已编辑的草稿。
-  const local = `local-${node.id}-${localId ?? 0}`;
-  const peer = `peer-${peerId ?? 0}-${remoteId ?? 0}`;
+  const local = `local-${node.id}-${localId ?? 0}-${localConfig?.revision ?? ""}`;
+  const peer = `peer-${peerId ?? 0}-${remoteId ?? 0}-${remoteConfig?.revision ?? ""}`;
   const scope = { local, peer, pair: local + "-" + peer, portRevision };
   const fields = { draft, middleware, scope, disabled: !online || busy, editing: !!link };
   const remoteHint = !peerOnline ? "请先选择对端节点" : remote.loading ? "正在读取…"
@@ -88,20 +88,22 @@ export function ManagedForm(props: Props) {
       if (!ready || !peerId) throw new Error("请确认双方节点均在线，并重新核对所选导入配置。");
       const payload = managedInterfacePayload(values, middlewareType);
       if (props.link) {
-        const result = await api<ManagedLink>(`/api/wireguard/configs/${props.link.local_interface.id}/managed-link`, {
-          method: "PATCH", body: JSON.stringify(payload),
+        const result = await apiWithRevision<ManagedLink>(`/api/wireguard/configs/${props.link.local_interface.id}/managed-link`, {
+          method: "PATCH", headers: revisionHeaders(props.revision), body: JSON.stringify(payload),
         });
         clearSubmittedKey(form, values, "udp2raw_password");
         if (form.isConnected) {
           // 主控可能为清空的监听字段补回原端口，保存后即使端口号没变也要显示实际值。
           refreshPorts((version) => version + 1);
-          props.saved(result);
+          props.saved(result.data, result.revision);
         }
       } else {
         const authorization = replacementOptions(values, localId, remoteId, mismatch);
+        const versions = replacing ? `${localConfig?.revision ?? "-"}.${remoteConfig?.revision ?? "-"}` : null;
         const result = await api<Pick<ManagedLink, "local_interface" | "peer_interface">>(
           `/api/nodes/${node.id}/wireguard/managed-links`, {
             method: "POST",
+            headers: revisionHeaders(versions),
             body: JSON.stringify({ ...payload, peer_node_id: peerId, ...authorization }),
           });
         if (form.isConnected) props.created(result.local_interface, result.peer_interface);
@@ -155,7 +157,7 @@ export function ManagedForm(props: Props) {
       {replacing && ready && <div key={scope.pair + "-" + mismatch} className="stack wideField">
         <p className="formNotice dangerText">
           将替换 {[localConfig && `${node.name} / ${localConfig.name}`, remoteConfig && `${peerNode?.name} / ${remoteConfig.name}`].filter(Boolean).join("、")}。
-          提交后，主控会删除对应的旧记录与监测历史，通知 Agent 停止并删除旧接口配置，再使用新密钥部署双方连接。请先备份。
+          提交后，主控会移除所选记录与监测历史，用新密钥部署双方。节点上的旧配置可能被替换或移除，请先备份。
         </p>
         {!!(localConfig?.dns?.length || remoteConfig?.dns?.length) &&
           <p className="formNotice">旧接口设置了 DNS，新建受管连接不会继承这些 DNS 条目。</p>}

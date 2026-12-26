@@ -43,7 +43,8 @@ function ConnectionDialog({ target, open }: { target: ConnectionTarget; open: Op
     notify("info", "该连接已不在节点的配置列表中。");
   }, [missing, notify, open]);
 
-  if (config && node) return <WireGuardDialog key={config.id} config={config} node={node} open={open} />;
+  if (config && node) return <WireGuardDialog key={`${node.id}-${config.id}-${config.source}-${config.managed}`}
+    config={config} node={node} open={open} />;
   if (gre) return <GreDialog key={gre.connection_ref} item={gre} close={() => open(null)} />;
   return (
     <Modal title="读取连接配置" close={() => open(null)}>

@@ -1,6 +1,6 @@
 import { useState, type FormEvent } from "react";
 import { Check, Copy, KeyRound, RefreshCw, Server, Trash2, Upload, X } from "lucide-react";
-import { api } from "./api";
+import { api, revisionHeaders } from "./api";
 import { DialogSwitcher } from "./DialogSwitcher";
 import { formatDateTime } from "./dateTime";
 import { EndpointListInput, EndpointSelect, endpointOptionsFrom } from "./EndpointFields";
@@ -27,6 +27,7 @@ type RetirementPreview = {
 };
 type Props = {
   node: NodeItem;
+  revision?: string | null;
   plan: AgentUpgradePlan | null;
   controllerUrl: string;
   pending: (action: Action) => boolean;
@@ -46,7 +47,7 @@ function topologyDefault(node: NodeItem) {
 }
 
 export default function NodeSettingsDialog({
-  node, plan, controllerUrl, pending, run, saved, remove, upgrade, refreshPlan, copyCommand, installMimic, notify, close,
+  node, revision, plan, controllerUrl, pending, run, saved, remove, upgrade, refreshPlan, copyCommand, installMimic, notify, close,
 }: Props) {
   const [page, setPage] = useState<Page>("node-info");
   const [endpoints, setEndpoints] = useState(() => nodeEndpointOptions(node));
@@ -109,6 +110,7 @@ export default function NodeSettingsDialog({
     run("save", async () => {
       const updated = await api<NodeItem>(`/api/nodes/${node.id}`, {
         method: "PATCH",
+        headers: revisionHeaders(revision),
         body: JSON.stringify(nodeFormPayload(values, endpoints, node)),
       });
       setEndpoints(updated.endpoint_ips);
@@ -120,7 +122,9 @@ export default function NodeSettingsDialog({
   }
 
   async function rotate() {
-    const result = await api<NodeCreateResult>(`/api/nodes/${node.id}/rotate-agent-token`, { method: "POST" });
+    const result = await api<NodeCreateResult>(`/api/nodes/${node.id}/rotate-agent-token`, {
+      method: "POST", headers: revisionHeaders(revision),
+    });
     saved(result.node);
     setToken(result.agent_token);
     setConfirm(null);
@@ -139,6 +143,9 @@ export default function NodeSettingsDialog({
             <X size={18} />
           </button>
         </header>
+        {revision && node.revision && revision !== node.revision && <div className="syncIssue" role="alert">
+          节点信息或凭据已改变。请保留需要的输入，关闭并重新打开节点设置。
+        </div>}
         <DialogSwitcher label="节点设置分类" active={page} select={select} disabled={busy}
           options={[["node-info", "节点信息"], ["node-agent", "Agent 管理"], ["node-access", "凭据与删除"]]} />
         <form id="node-info" hidden={page !== "node-info"} className="gridForm" onSubmit={save}>

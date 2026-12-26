@@ -1,6 +1,6 @@
 import { useState, type FormEvent } from "react";
 import { Check, Plus } from "lucide-react";
-import { api } from "../api";
+import { api, revisionHeaders } from "../api";
 import { useNetwork } from "../console/useNetwork";
 import { useNotify } from "../console/useOperations";
 import { EndpointSelect, greOuterIpOptionsFromNode } from "../EndpointFields";
@@ -153,6 +153,7 @@ export function GreForm({ node, managed, connection, busy, run, saved }: Props) 
         : `/api/nodes/${node.id}/connections/${managed ? "managed" : "manual"}`;
       const result = await api<ConnectionItem>(path, {
         method: connection ? "PATCH" : "POST",
+        headers: revisionHeaders(connection?.revision),
         body: JSON.stringify(managed && !connection ? { ...payload, protocol_type: "gre", peer_node_id: peerId } : payload),
       });
       if (form.isConnected) {

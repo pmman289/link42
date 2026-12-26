@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { api } from "./api";
+import { api, revisionHeaders } from "./api";
 import { formatTaskResultForUser, formatUserError } from "./errors";
 import { RequestGeneration, StaleRequestError } from "./requestGeneration";
 import type { ChangePlan, Toast } from "./types";
@@ -20,11 +20,11 @@ export function useDeploymentPlan(notify: (type: Toast["type"], message: string)
     setPlan(null);
   }
 
-  async function requestPlan(path: string, confirmId?: number) {
+  async function requestPlan(path: string, confirmId?: number, revision?: string | null) {
     if (confirmId !== undefined && activeId.current !== confirmId) throw new StaleRequestError();
     if (confirmId === undefined) clearPlan();
     return requests.current.run(async (assertCurrent) => {
-      const updated = await api<ChangePlan>(path, { method: "POST" });
+      const updated = await api<ChangePlan>(path, { method: "POST", headers: revisionHeaders(revision) });
       assertCurrent();
       activeId.current = updated.id;
       setPlan(updated);

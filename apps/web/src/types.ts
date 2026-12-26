@@ -1,5 +1,6 @@
 export type NodeItem = {
   id: number;
+  revision?: string | null;
   name: string;
   hostname: string | null;
   region: string | null;
@@ -25,6 +26,8 @@ export type NodeItem = {
 
 export type ConfigItem = {
   id: number;
+  revision?: string | null;
+  node_config_owned?: boolean | null;
   node_id: number;
   name: string;
   tunnel_ips: string[];
@@ -64,6 +67,7 @@ export type ConnectionEndpointItem = {
 
 export type ConnectionItem = {
   id: number;
+  revision?: string | null;
   connection_ref: string;
   protocol_type: "wireguard" | "gre" | string;
   protocol_label: string;
