@@ -2,36 +2,33 @@
 
 本文面向独立 Looking Glass 服务开发者，说明如何调用 Link42 暴露的第三方 API。
 
-接口根路径：
+所有示例使用保留域名、文档地址和占位令牌。实际请求从 Looking Glass 服务端发出，使用 HTTPS 访问主控的 `/third-party-api/looking-glass/v1` 路径。请勿把密钥发送到浏览器或记录在 URL 中。
 
-```text
-/third-party-api/looking-glass/v1
-```
+管理员可在系统设置中创建令牌，具体权限、来源地址和轮换策略见[接口契约](looking-glass-api.md)。需要展示节点并允许提交查询的服务同时勾选两项权限。
 
-管理端 Token 由 Link42 管理员在主控面板的“系统设置 -> Looking Glass API Token”中生成。Looking Glass 服务只保存生成出的 Token，并通过 Bearer Token 调用第三方 API。
+| 权限 | 访问范围 |
+| --- | --- |
+| `looking_glass.nodes.read` | 读取当前节点和后续新增节点的列表和详情 |
+| `looking_glass.bird.route` | 提交 BIRD、ping、traceroute 查询并读取本令牌记录创建的结果 |
 
-每个有效 Token 均可访问主控中的全部当前节点和后续新增节点，不需要在添加节点后重新生成 Token。
-
-第三方接口里的时间字段统一使用 Unix 秒级时间戳，例如 `1783675800`。判断查询是否超时时，直接比较当前 Unix 时间和 `deadline_at`。
-
-如果 Link42 主控位于反向代理后方，Token 的最后来源 IP 会优先使用 `X-Forwarded-For`、`X-Real-IP`、`CF-Connecting-IP` 或 `Forwarded` 中的合法客户端 IP。
+第三方 API 时间使用 Unix 秒。响应中的 `X-Request-ID` 可用于排查失败请求。主控返回 `Cache-Control: no-store`。经过反向代理时，管理员必须显式配置可信网段，主控才按从右到左的顺序解析转发链。
 
 ## 1. 鉴权
 
-所有第三方 API 请求都需要携带：
+每次调用均应携带同一服务的专用令牌。
 
 ```http
 Authorization: Bearer <API_TOKEN>
 ```
 
-示例：
+示例
 
 ```bash
-curl -H "Authorization: Bearer l42lg_xxx_xxx" \
+curl -H "Authorization: Bearer <API_TOKEN>" \
   https://link42.example.com/third-party-api/looking-glass/v1/nodes
 ```
 
-Token 无效、过期、禁用或已吊销时返回：
+令牌缺失、无效、被替换、到期、停用或吊销时返回 HTTP 401。
 
 ```json
 {
@@ -48,43 +45,43 @@ Token 无效、过期、禁用或已吊销时返回：
 GET /third-party-api/looking-glass/v1/nodes
 ```
 
-权限要求：
+权限要求
 
 ```text
 looking_glass.nodes.read
 ```
 
-查询参数：
+查询参数
 
 ```text
 region    可选，按节点地域精确过滤
 online    可选，true 或 false
 limit     可选，默认 100，最大 500
-cursor    可选，上一页返回的 next_cursor
+cursor    可选，原样传回上一页的 next_cursor。值为 null 时结束分页
 ```
 
-请求示例：
+请求示例
 
 ```bash
-curl -H "Authorization: Bearer l42lg_xxx_xxx" \
+curl -H "Authorization: Bearer <API_TOKEN>" \
   "https://link42.example.com/third-party-api/looking-glass/v1/nodes?online=true&limit=100"
 ```
 
-响应示例：
+响应示例
 
 ```json
 {
   "items": [
     {
       "node_ref": "node_8",
-      "name": "tencguangzhou",
+      "name": "sample-node",
       "region": "华南",
       "online": true,
       "last_seen_at": 1783675800,
       "ips": {
-        "management_ip": "10.1.0.6",
-        "public_ip": "1.14.226.49",
-        "endpoint_ips": ["1.14.226.49", "10.1.0.6"]
+        "management_ip": "198.51.100.8",
+        "public_ip": "192.0.2.8",
+        "endpoint_ips": ["192.0.2.8", "198.51.100.8"]
       },
       "capabilities": {
         "bird": true,
@@ -100,21 +97,21 @@ curl -H "Authorization: Bearer l42lg_xxx_xxx" \
 }
 ```
 
-字段说明：
+字段说明
 
-- `node_ref`：Looking Glass 后续调用使用的节点引用。
-- `name`：节点名称。
-- `region`：节点地域。
-- `online`：节点 Agent 是否在线。
-- `last_seen_at`：节点最后心跳时间，Unix 秒级时间戳。
-- `ips.management_ip`：管理地址。
-- `ips.public_ip`：公网地址。
-- `ips.endpoint_ips`：节点入口地址列表。
-- `capabilities.bird_route_lookup`：该节点是否支持 BIRD 路由查询。
-- `capabilities.bird_routes_by_origin_as`：该节点是否支持按来源 ASN 查询 BIRD 路由。
-- `capabilities.bird_protocols`：该节点是否支持 BIRD 协议状态和协议详情查询。
-- `capabilities.ping`：该节点是否支持 ping 查询。
-- `capabilities.traceroute`：该节点是否支持 traceroute 查询。
+- `node_ref`  Looking Glass 后续调用使用的节点引用。
+- `name`  节点名称。
+- `region`  节点地域。
+- `online`  节点 Agent 是否在线。
+- `last_seen_at`  节点最后心跳时间，Unix 秒级时间戳。
+- `ips.management_ip`  管理地址。
+- `ips.public_ip`  公网地址。
+- `ips.endpoint_ips`  节点入口地址列表。
+- `capabilities.bird_route_lookup`  该节点是否支持 BIRD 路由查询。
+- `capabilities.bird_routes_by_origin_as`  该节点是否支持按来源 ASN 查询 BIRD 路由。
+- `capabilities.bird_protocols`  该节点是否支持 BIRD 协议状态和协议详情查询。
+- `capabilities.ping`  该节点是否支持 ping 查询。
+- `capabilities.traceroute`  该节点是否支持 traceroute 查询。
 
 ## 3. 获取节点详情
 
@@ -122,20 +119,20 @@ curl -H "Authorization: Bearer l42lg_xxx_xxx" \
 GET /third-party-api/looking-glass/v1/nodes/{node_ref}
 ```
 
-权限要求：
+权限要求
 
 ```text
 looking_glass.nodes.read
 ```
 
-请求示例：
+请求示例
 
 ```bash
-curl -H "Authorization: Bearer l42lg_xxx_xxx" \
+curl -H "Authorization: Bearer <API_TOKEN>" \
   https://link42.example.com/third-party-api/looking-glass/v1/nodes/node_8
 ```
 
-响应结构与节点列表中的单个 `item` 相同。
+响应结构与节点列表中的单个对象相同。使用接口返回的 `node_ref`，并检查 `online` 和所需操作的具体能力。
 
 ## 4. 提交 BIRD 路由查询
 
@@ -143,33 +140,33 @@ curl -H "Authorization: Bearer l42lg_xxx_xxx" \
 POST /third-party-api/looking-glass/v1/nodes/{node_ref}/bird/routes:lookup
 ```
 
-权限要求：
+权限要求
 
 ```text
 looking_glass.bird.route
 ```
 
-请求体：
+请求体
 
 ```json
 {
-  "ip": "1.1.1.1"
+  "ip": "192.0.2.42"
 }
 ```
 
 `ip` 必须是合法 IPv4 或 IPv6 字面量。
 
-请求示例：
+请求示例
 
 ```bash
 curl -i \
-  -H "Authorization: Bearer l42lg_xxx_xxx" \
+  -H "Authorization: Bearer <API_TOKEN>" \
   -H "Content-Type: application/json" \
-  -d '{"ip":"1.1.1.1"}' \
+  -d '{"ip":"192.0.2.42"}' \
   https://link42.example.com/third-party-api/looking-glass/v1/nodes/node_8/bird/routes:lookup
 ```
 
-成功时返回 `202 Accepted`：
+成功时返回 `202 Accepted`，响应头包含轮询地址和等待秒数。
 
 ```http
 HTTP/1.1 202 Accepted
@@ -184,8 +181,8 @@ Retry-After: 1
   "node_ref": "node_8",
   "operation": "bird.route_lookup",
   "request": {
-    "ip": "1.1.1.1",
-    "normalized_ip": "1.1.1.1"
+    "ip": "192.0.2.42",
+    "normalized_ip": "192.0.2.42"
   },
   "created_at": 1783675800,
   "started_at": null,
@@ -197,7 +194,7 @@ Retry-After: 1
 }
 ```
 
-调用方应保存 `query_id`，随后轮询查询结果。
+保存 `query_id` 和 `Location`。相同令牌、节点、操作和规范化参数会复用进行中的查询，创建后 5 秒内的成功结果也可复用。检查响应中的 `status`，只在 `queued` 或 `running` 时继续轮询。
 
 ## 5. 提交 BIRD ASN 路由查询
 
@@ -205,13 +202,13 @@ Retry-After: 1
 POST /third-party-api/looking-glass/v1/nodes/{node_ref}/bird/routes:lookup-origin-as
 ```
 
-权限要求：
+权限要求
 
 ```text
 looking_glass.bird.route
 ```
 
-请求体：
+请求体
 
 ```json
 {
@@ -219,7 +216,7 @@ looking_glass.bird.route
 }
 ```
 
-`asn` 必须是 1 到 4294967295 的整数。Agent 固定执行：
+`asn` 必须是 1 到 4294967295 的整数。Agent 使用下列固定格式。
 
 ```text
 birdc show route where bgp_path.last = 64512 all primary
@@ -233,25 +230,25 @@ birdc show route where bgp_path.last = 64512 all primary
 POST /third-party-api/looking-glass/v1/nodes/{node_ref}/ping
 ```
 
-权限要求：
+权限要求
 
 ```text
 looking_glass.bird.route
 ```
 
-请求体：
+请求体
 
 ```json
 {
-  "target": "1.1.1.1",
+  "target": "192.0.2.42",
   "count": 4,
   "per_probe_timeout_seconds": 2
 }
 ```
 
-- `target`：必填，IP 或普通域名。
-- `count`：可选，1 到 10，默认 4。
-- `per_probe_timeout_seconds`：可选，1 到 10，默认 2。
+- `target`  必填，IP 或普通域名。
+- `count`  可选，1 到 10，默认 4。
+- `per_probe_timeout_seconds`  可选，1 到 10，默认 2。
 
 成功时返回 `202 Accepted` 和 `query_id`，`operation` 为 `ping`。
 
@@ -261,13 +258,13 @@ looking_glass.bird.route
 POST /third-party-api/looking-glass/v1/nodes/{node_ref}/bird/protocols:lookup
 ```
 
-权限要求：
+权限要求
 
 ```text
 looking_glass.bird.route
 ```
 
-该接口不需要请求体。Agent 固定执行：
+该接口不需要请求体。Agent 使用下列固定格式。
 
 ```text
 birdc show protocols
@@ -281,13 +278,13 @@ birdc show protocols
 POST /third-party-api/looking-glass/v1/nodes/{node_ref}/bird/protocols:lookup-detail
 ```
 
-权限要求：
+权限要求
 
 ```text
 looking_glass.bird.route
 ```
 
-请求体：
+请求体
 
 ```json
 {
@@ -295,7 +292,7 @@ looking_glass.bird.route
 }
 ```
 
-`protocol_name` 只允许 1 到 64 个字符，可使用字母、数字、`_`、`.`、`:`、`-`，且首字符必须是字母、数字或 `_`。Agent 固定执行：
+`protocol_name` 只允许 1 到 64 个字符，可使用字母、数字、`_`、`.`、`:`、`-`，且首字符必须是字母、数字或 `_`。Agent 使用下列固定格式。
 
 ```text
 birdc show protocols all bgp_peer1
@@ -309,13 +306,13 @@ birdc show protocols all bgp_peer1
 POST /third-party-api/looking-glass/v1/nodes/{node_ref}/traceroute
 ```
 
-权限要求：
+权限要求
 
 ```text
 looking_glass.bird.route
 ```
 
-请求体：
+请求体
 
 ```json
 {
@@ -326,10 +323,10 @@ looking_glass.bird.route
 }
 ```
 
-- `target`：必填，IP 或普通域名。
-- `max_hops`：可选，1 到 64，默认 30。
-- `wait_seconds`：可选，1 到 10，默认 3。
-- `queries`：可选，1 到 5，默认 3。
+- `target`  必填，IP 或普通域名。
+- `max_hops`  可选，1 到 64，默认 30。
+- `wait_seconds`  可选，1 到 10，默认 3。
+- `queries`  可选，1 到 5，默认 3。
 
 成功时返回 `202 Accepted` 和 `query_id`，`operation` 为 `traceroute`。
 
@@ -339,20 +336,20 @@ looking_glass.bird.route
 GET /third-party-api/looking-glass/v1/queries/{query_id}
 ```
 
-权限要求：
+权限要求
 
 ```text
 looking_glass.bird.route
 ```
 
-请求示例：
+请求示例
 
 ```bash
-curl -H "Authorization: Bearer l42lg_xxx_xxx" \
+curl -H "Authorization: Bearer <API_TOKEN>" \
   https://link42.example.com/third-party-api/looking-glass/v1/queries/lgq_xxx
 ```
 
-处理中响应：
+处理中响应
 
 ```json
 {
@@ -361,8 +358,8 @@ curl -H "Authorization: Bearer l42lg_xxx_xxx" \
   "node_ref": "node_8",
   "operation": "bird.route_lookup",
   "request": {
-    "ip": "1.1.1.1",
-    "normalized_ip": "1.1.1.1"
+    "ip": "192.0.2.42",
+    "normalized_ip": "192.0.2.42"
   },
   "created_at": 1783675800,
   "started_at": 1783675801,
@@ -374,7 +371,7 @@ curl -H "Authorization: Bearer l42lg_xxx_xxx" \
 }
 ```
 
-成功响应：
+成功响应
 
 ```json
 {
@@ -383,8 +380,8 @@ curl -H "Authorization: Bearer l42lg_xxx_xxx" \
   "node_ref": "node_8",
   "operation": "bird.route_lookup",
   "request": {
-    "ip": "1.1.1.1",
-    "normalized_ip": "1.1.1.1"
+    "ip": "192.0.2.42",
+    "normalized_ip": "192.0.2.42"
   },
   "created_at": 1783675800,
   "started_at": 1783675801,
@@ -392,7 +389,7 @@ curl -H "Authorization: Bearer l42lg_xxx_xxx" \
   "deadline_at": 1783675860,
   "expires_at": 1783676400,
   "result": {
-    "command": "birdc show route for 1.1.1.1 all",
+    "command": "birdc show route for 192.0.2.42 all",
     "exit_code": 0,
     "stdout": "BIRD 2.0.12 ready.\nTable master4:\n...",
     "stderr": "",
@@ -403,7 +400,7 @@ curl -H "Authorization: Bearer l42lg_xxx_xxx" \
 }
 ```
 
-失败响应示例：
+失败响应示例
 
 ```json
 {
@@ -412,8 +409,8 @@ curl -H "Authorization: Bearer l42lg_xxx_xxx" \
   "node_ref": "node_8",
   "operation": "bird.route_lookup",
   "request": {
-    "ip": "1.1.1.1",
-    "normalized_ip": "1.1.1.1"
+    "ip": "192.0.2.42",
+    "normalized_ip": "192.0.2.42"
   },
   "created_at": 1783675800,
   "started_at": 1783675801,
@@ -421,7 +418,7 @@ curl -H "Authorization: Bearer l42lg_xxx_xxx" \
   "deadline_at": 1783675860,
   "expires_at": 1783676400,
   "result": {
-    "command": "birdc show route for 1.1.1.1 all",
+    "command": "birdc show route for 192.0.2.42 all",
     "exit_code": 1,
     "stdout": "",
     "stderr": "bird: No such table",
@@ -437,33 +434,33 @@ curl -H "Authorization: Bearer l42lg_xxx_xxx" \
 }
 ```
 
-注意：即使 `status=failed`，`result.stdout` 和 `result.stderr` 仍可能包含原始输出，Looking Glass 可以按需要展示或解析。
+HTTP 200 表示读取成功。应根据正文中的 `status` 判断查询是否成功。失败时先处理 `error.code` 和 `error.message`。`result` 可能为空，也可能保留裁剪后的原始输出。展示时作为纯文本处理，并提示用户 `truncated=true` 代表输出不完整。
 
-ping 成功时，`result.command` 类似：
+ping 成功时，`result.command` 示例如下。
 
 ```text
-ping -c 4 -W 2 1.1.1.1
+ping -c 4 -W 2 192.0.2.42
 ```
 
-traceroute 成功时，`result.command` 类似：
+traceroute 成功时，`result.command` 示例如下。
 
 ```text
 traceroute -n -m 30 -w 3 -q 3 example.com
 ```
 
-BIRD ASN 路由查询成功时，`result.command` 类似：
+BIRD ASN 路由查询成功时，`result.command` 示例如下。
 
 ```text
 birdc show route where bgp_path.last = 64512 all primary
 ```
 
-BIRD 协议状态查询成功时，`result.command` 为：
+BIRD 协议状态查询成功时，`result.command` 采用下列格式。
 
 ```text
 birdc show protocols
 ```
 
-BIRD 协议详情查询成功时，`result.command` 类似：
+BIRD 协议详情查询成功时，`result.command` 示例如下。
 
 ```text
 birdc show protocols all bgp_peer1
@@ -476,20 +473,20 @@ queued       已入队，等待节点 Agent 拉取
 running      节点 Agent 正在执行
 succeeded    执行完成
 failed       执行失败
-expired      查询结果已过期
 cancelled    查询被取消
 ```
 
-建议轮询策略：
+建议轮询策略
 
 ```text
-第一次等待 500ms
-之后按 1s、2s 间隔退避
-响应头有 Retry-After 时优先使用 Retry-After
-超过 deadline_at 后停止等待并提示超时，deadline_at 是 Unix 秒级时间戳
+首次按 Retry-After 指定的秒数等待，当前为 1 秒
+后续在 queued 或 running 状态下按 1 秒、2 秒退避
+达到 deadline_at 后读取一次最终状态并停止轮询
 ```
 
-结果默认保留 10 分钟。过期后读取查询结果会返回 `410 result_expired`。
+排队等待领取最多 30 秒，单条命令时限为 15 秒，整体截止时间为创建后 60 秒。已按时完成的结果在截止后仍可读取。自创建起满 10 分钟，读取会返回 `410 result_expired`。
+
+轮换、吊销、停用、删除或移除查询权限会取消该令牌的未完成查询。轮换会更换密钥，保留令牌记录和可读期限内的历史结果。若需平滑切换，先创建另一条新令牌，再等待旧令牌的查询完成后吊销它。新建的令牌不能读取原令牌的查询。
 
 ## 12. 常见错误
 
@@ -498,14 +495,20 @@ cancelled    查询被取消
 401 invalid_api_key          API Token 不存在、禁用、吊销或过期
 403 permission_denied        Token 缺少所需权限
 404 node_not_found           节点不存在
-404 query_not_found          查询不存在或不属于当前 Token
+404 query_not_found          查询不存在或不属于当前令牌
+404 not_found                路径不存在
+405 method_not_allowed       HTTP 方法不匹配
 409 node_offline             节点离线
 409 capability_missing       节点不支持对应查询能力
+409 conflict                 更新冲突
 410 result_expired           查询结果已过期
-429 query_queue_full         节点查询队列已满
+413 request_too_large        请求体大于 64 KiB
+429 query_queue_full         节点已有 20 个未完成查询
+500 internal_error           主控请求失败
+503 unavailable              数据库暂不可用，遵守 Retry-After
 ```
 
-错误响应格式：
+下例为 HTTP 409 的错误正文。遇到连接中断或 5xx 时，先核对已有查询状态，避免重复提交。
 
 ```json
 {
@@ -520,17 +523,17 @@ cancelled    查询被取消
 
 ```bash
 # 1. 读取节点
-curl -H "Authorization: Bearer l42lg_xxx_xxx" \
+curl -H "Authorization: Bearer <API_TOKEN>" \
   https://link42.example.com/third-party-api/looking-glass/v1/nodes
 
 # 2. 对指定节点提交 BIRD 查询
 curl -i \
-  -H "Authorization: Bearer l42lg_xxx_xxx" \
+  -H "Authorization: Bearer <API_TOKEN>" \
   -H "Content-Type: application/json" \
-  -d '{"ip":"1.1.1.1"}' \
+  -d '{"ip":"192.0.2.42"}' \
   https://link42.example.com/third-party-api/looking-glass/v1/nodes/node_8/bird/routes:lookup
 
 # 3. 使用返回的 query_id 轮询结果
-curl -H "Authorization: Bearer l42lg_xxx_xxx" \
+curl -H "Authorization: Bearer <API_TOKEN>" \
   https://link42.example.com/third-party-api/looking-glass/v1/queries/lgq_xxx
 ```

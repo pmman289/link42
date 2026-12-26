@@ -10,7 +10,7 @@ from typing import Annotated
 from pydantic import AfterValidator, BaseModel, Field, field_validator
 
 from .agent import AgentCredentials
-from .validation import PositiveId, _validate_display_text, valid_ipv6_zone
+from .validation import PatchField, PositiveId, _validate_display_text, valid_ipv6_zone
 
 
 def _monitor_target(value: str) -> str:
@@ -62,18 +62,11 @@ class LinkMonitorCreate(BaseModel):
 class LinkMonitorUpdate(BaseModel):
     """PATCH 仅覆盖明确提交的字段，避免单独停用监测时重置保留期。"""
 
-    target_host: MonitorTarget | None = None
+    target_host: PatchField[MonitorTarget]
     name: MonitorName | None = None
-    interval_seconds: MonitorInterval | None = None
-    retention_days: MonitorRetention | None = None
-    enabled: bool | None = None
-
-    @field_validator("target_host", "interval_seconds", "retention_days", "enabled")
-    @classmethod
-    def reject_explicit_null(cls, value: object) -> object:
-        if value is None:
-            raise ValueError("monitor setting cannot be null")
-        return value
+    interval_seconds: PatchField[MonitorInterval]
+    retention_days: PatchField[MonitorRetention]
+    enabled: PatchField[bool]
 
 
 class LinkMonitorRead(BaseModel):

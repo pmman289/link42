@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any
+from typing import Annotated
 
 from pydantic import BaseModel, Field, field_validator
 
-from .validation import _validate_port
+from .validation import PatchField, _validate_port
 
 
 class PortInventorySettingRead(BaseModel):
@@ -66,22 +66,13 @@ class PortInventoryEntryCreate(PortInventoryEntryBase):
 class PortInventoryEntryUpdate(BaseModel):
     """更新端口台账条目请求。"""
 
-    protocol: str | None = Field(default=None, pattern="^(?i:tcp|udp)$")
-    port: int | None = None
-    purpose: str | None = Field(default=None, max_length=255)
-    source: str | None = Field(default=None, max_length=32)
+    protocol: PatchField[Annotated[str, Field(pattern="^(?i:tcp|udp)$")]]
+    port: PatchField[int]
+    purpose: PatchField[Annotated[str, Field(max_length=255)]]
+    source: PatchField[Annotated[str, Field(max_length=32)]]
     detected_process: str | None = Field(default=None, max_length=255)
     detected_pid: str | None = Field(default=None, max_length=64)
     detected_source: str | None = Field(default=None, max_length=255)
-
-    @field_validator("protocol", "port", "purpose", "source", mode="before")
-    @classmethod
-    def reject_required_field_null(cls, value: Any) -> Any:
-        """PATCH 可省略必填列，但不能将其清空为 NULL。"""
-
-        if value is None:
-            raise ValueError("field must not be null")
-        return value
 
     @field_validator("protocol")
     @classmethod

@@ -14,8 +14,11 @@
 ```bash
 scripts/agent/prepare-release-assets.sh
 export LINK42_AGENT_RELEASE_DIR="$PWD/dist/controller-agent-releases"
-uvicorn link42_api.main:app --host 0.0.0.0 --port 8000
+export LINK42_INSTALL_ASSET_DIR="$PWD"
+uvicorn link42_api.main:app --host 127.0.0.1 --port 8000 --no-access-log
 ```
+
+该命令只监听回环地址，节点通过同源反向代理访问。主控运行目录、配置及代理设置见[运维手册](operations-notes.md)。
 
 ## 准备节点
 

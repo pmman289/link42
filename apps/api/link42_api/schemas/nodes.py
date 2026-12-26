@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import ipaddress
 from datetime import datetime
-from typing import Any
+from typing import Annotated, Any
 
 from pydantic import BaseModel, Field, field_validator
 
 from .validation import (
+    PatchField,
     _read_object,
     _read_string_list,
     _validate_display_text,
@@ -84,15 +85,8 @@ class NodeCreate(_NodeFields):
 class NodeUpdate(_NodeFields):
     """仅更新已提交的字段。名称和地址列表可省略，但不能清空。"""
 
-    name: str | None = Field(default=None, min_length=1, max_length=80)
-    endpoint_ips: list[str] | None = Field(default=None, min_length=1, max_length=32)
-
-    @field_validator("name", "endpoint_ips", mode="before")
-    @classmethod
-    def reject_required_field_null(cls, value: Any) -> Any:
-        if value is None:
-            raise ValueError("field must not be null")
-        return value
+    name: PatchField[Annotated[str, Field(min_length=1, max_length=80)]]
+    endpoint_ips: PatchField[Annotated[list[str], Field(min_length=1, max_length=32)]]
 
 
 class NodeRead(BaseModel):

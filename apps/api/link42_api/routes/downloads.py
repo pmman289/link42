@@ -14,11 +14,25 @@ from ..agent_releases import (
     load_agent_release_manifest,
     resolve_agent_release_asset_path,
 )
+from ..config import settings
 from ..database import get_db
 from ..file_paths import reject_symlink_components
 from ..node_runtime import require_agent
+from ..schemas.validation import parse_url_id
 
 router = APIRouter(tags=["安装资源"])
+
+
+def _install_roots() -> tuple[Path, ...]:
+    """显式指定目录时只使用该目录，防止错用另一个版本的脚本或资产。"""
+
+    if settings.install_asset_dir is not None:
+        return (Path(settings.install_asset_dir),)
+    base = Path("/opt/link42")
+    module = Path(__file__).resolve()
+    if tuple(module.parts[-5:-1]) == ("apps", "api", "link42_api", "routes"):
+        return base, module.parents[4]
+    return (base,)
 
 
 @router.get("/sh/{script_name}", include_in_schema=False)
@@ -32,7 +46,7 @@ def download_install_script(script_name: str) -> FileResponse:
     relative_path = scripts.get(script_name)
     if relative_path is None:
         raise HTTPException(status_code=404, detail="install script not found")
-    for root in (Path("/opt/link42"), Path(__file__).resolve().parents[4]):
+    for root in _install_roots():
         path = root / relative_path
         reject_symlink_components(path.parent)
         if path.is_symlink():
@@ -76,7 +90,8 @@ def download_udp2raw_install_asset(asset_name: str) -> Response:
     binary_name = asset_name[:-7] if is_checksum else asset_name
     path = resolve_udp2raw_asset_path(binary_name)
     if is_checksum:
-        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        with path.open("rb") as handle:
+            digest = hashlib.file_digest(handle, "sha256").hexdigest()
         return Response(f"{digest}  {binary_name}\n", media_type="text/plain", headers={"Cache-Control": "no-cache"})
     return FileResponse(path, headers={"Cache-Control": "no-cache"})
 
@@ -137,11 +152,11 @@ def resolve_udp2raw_asset_path(asset_name: str) -> Path:
     }
     if asset_name not in allowed:
         raise HTTPException(status_code=404, detail="udp2raw asset not found")
-    roots = [
-        Path("/opt/link42/plugins/udp2raw/assets"),
-        Path(__file__).resolve().parents[4] / "plugins" / "udp2raw" / "assets",
-        Path(__file__).resolve().parents[4] / "udp2raw_sh" / "udp2raw_bin",
-    ]
+    roots = (
+        base / directory
+        for base in _install_roots()
+        for directory in ("plugins/udp2raw/assets", "udp2raw_sh/udp2raw_bin")
+    )
     for root in roots:
         path = root / asset_name
         try:
@@ -163,14 +178,12 @@ def get_udp2raw_asset(
     """为已鉴权 Agent 提供主控内置的 udp2raw 二进制资产。"""
 
     try:
-        node_id = int(request.headers.get("X-Link42-Node-ID", ""))
+        node_id = parse_url_id(request.headers.get("X-Link42-Node-ID", ""))
     except ValueError as exc:
         raise HTTPException(status_code=401, detail="invalid agent credentials") from exc
     token = request.headers.get("X-Link42-Agent-Token", "")
     require_agent(db, node_id, token)
     path = resolve_udp2raw_asset_path(asset_name)
-    digest = hashlib.sha256()
     with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
+        digest = hashlib.file_digest(handle, "sha256")
     return FileResponse(path, headers={"X-Link42-Asset-SHA256": digest.hexdigest()})

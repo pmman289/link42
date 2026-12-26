@@ -1,109 +1,34 @@
-# Looking Glass 外部 API 设计
+# Looking Glass API 契约
 
-本文定义 Link42 为独立 Looking Glass 服务提供的外部 API。目标是让 Looking Glass 能读取可公开展示的节点信息，并通过 Link42 Agent 在指定节点上执行受限的 BIRD 查询。
+Link42 为独立 Looking Glass 服务提供只读节点信息和六种异步查询。外部服务只需访问 `/third-party-api/looking-glass/v1`。管理员在面板中维护令牌。有关请求和响应示例，请参阅[调用指南](looking-glass-api-usage.md)。
 
-该接口面向外部集成，不复用 Web 面板接口、节点插件接口或 Agent 内部接口。
+## 1. 授权边界
 
-## 1. 目标
+第三方服务在每个请求中发送 `Authorization: Bearer <API_TOKEN>`。在服务端保管令牌，避免把它放进网页脚本、URL、日志或共享缓存。管理员登录态和 Agent 身份不能代替第三方令牌。
 
-- Looking Glass 可以获取节点名称、节点 IP、节点地域和在线状态。
-- Looking Glass 可以请求节点执行 `birdc show route for <ip> all`。
-- Looking Glass 可以请求节点执行 `birdc show route where bgp_path.last = <asn> all primary`。
-- Looking Glass 可以请求节点执行 `birdc show protocols` 和 `birdc show protocols all <protocol name>`。
-- Looking Glass 可以请求节点执行受限的 `ping` 和 `traceroute` 网络诊断。
-- 查询结果默认返回原始输出，由 Looking Glass 自行解析和展示。
-- 查询采用异步提交、轮询读取结果的方式，适配 Agent 高延迟、离线、排队和超时场景。
-- 外部接口必须有独立鉴权、权限范围和限流能力。
-- 外部接口不能暴露主控管理能力、内部任务 ID、节点插件能力或任意命令执行能力。
+| 权限 | 可以执行的操作 |
+| --- | --- |
+| `looking_glass.nodes.read` | 获取节点列表和单个节点详情 |
+| `looking_glass.bird.route` | 提交全部六种查询，包括 ping 和 traceroute，并读取同一令牌记录创建的查询 |
 
-## 2. 非目标
+这两个权限互相独立。需要展示节点并允许查询的服务应同时申请两项。权限覆盖所有当前节点和后续新增节点。历史列 `allowed_node_ids` 保留在数据库中，当前接口不提供按节点授权。
 
-- 不提供任意 `birdc` 命令执行。
-- 不开放 `/api/tasks/{id}`、`/api/agent/...` 或节点插件任务结果。
-- 不把 Looking Glass 调用放进主控配置变更任务队列，避免公开查询阻塞部署任务。
-- 不要求 Link42 解析 BIRD 路由输出。Link42 只负责执行受限命令、裁剪超大输出、记录状态和返回原始文本。
+查询返回的路由信息、管理地址和诊断输出可能包含内部数据。对外展示前应筛选必要字段，将命令输出作为普通文本渲染。令牌只授予可信服务。面向公众的应用还应在入口按用户和来源限流。
 
-## 3. API 命名空间
+## 2. 管理端令牌
 
-所有外部接口放在独立根命名空间，不挂在 Link42 自用的 `/api` 路径下：
+管理接口需要管理员会话。使用 Cookie 会话发送写请求时同时提供 `X-Link42-CSRF: 1`。管理端错误沿用 `/api` 的 `detail` 结构。令牌的时间字段是 UTC 日期时间字符串，未带偏移的值按 UTC 读取。第三方接口的时间字段则是 Unix 秒。
 
-```text
-/third-party-api/looking-glass/v1
-```
+| 请求 | 行为 |
+| --- | --- |
+| `GET /api/integrations/looking-glass/tokens` | 返回 `items`，包含令牌元数据、启用状态、最后使用信息和吊销时间 |
+| `POST /api/integrations/looking-glass/tokens` | 创建令牌并返回一次性明文 `token` |
+| `PATCH /api/integrations/looking-glass/tokens/{token_id}` | 修改名称、权限、启用状态或期限。省略字段保持原值 |
+| `POST /api/integrations/looking-glass/tokens/{token_id}/rotate` | 更换密钥并使旧值立即失效，返回一次性明文。启用新密钥并清除吊销时间，原有到期时间保持不变 |
+| `POST /api/integrations/looking-glass/tokens/{token_id}/revoke` | 禁用并记录吊销时间，保留令牌与已有查询记录。再次吊销保留首次时间 |
+| `DELETE /api/integrations/looking-glass/tokens/{token_id}` | 删除令牌和关联查询记录，返回 `{"status":"deleted"}` |
 
-版本号放在路径中，后续如果响应结构需要破坏性调整，可以新增 `/v2`，保留 `/v1` 兼容。
-
-第三方接口里的时间字段统一使用 Unix 秒级时间戳，例如 `1783675800`。调用方判断超时时直接比较当前 Unix 时间和 `deadline_at`。
-
-实现要求：
-
-- `/third-party-api/looking-glass/v1` 必须使用独立路由和独立鉴权依赖。
-- 不复用 Web 面板 `/api` 的会话鉴权和白名单规则。
-- 不复用 Agent `/api/agent/...` 的 token 鉴权规则。
-- 反向代理可以把 `/third-party-api/looking-glass/v1` 单独暴露给公开 Looking Glass 服务，同时继续把 `/api` 作为 Link42 面板私有管理接口。
-
-## 4. 鉴权
-
-Looking Glass 使用专用 API Key，不使用 Web 登录态，不使用 Agent token。
-
-请求头：
-
-```http
-Authorization: Bearer l42lg_xxx
-```
-
-建议新增数据表：
-
-```text
-integration_api_keys
-- id
-- name
-- token_prefix
-- token_hash
-- token_hint
-- scopes
-- enabled
-- expires_at
-- last_used_at
-- last_used_ip
-- created_at
-- created_by
-- updated_at
-- revoked_at
-```
-
-权限范围：
-
-```text
-looking_glass.nodes.read        # 读取节点列表和节点详情
-looking_glass.bird.route        # 发起 BIRD route lookup 查询
-```
-
-暂不建议提供 `looking_glass.bird.raw` 单独权限，因为本设计默认就返回原始 BIRD 输出。如果未来需要同时提供结构化结果和原始结果，可以再拆分该权限。
-
-校验规则：
-
-- API Key 不存在、已禁用或过期，返回 `401`。
-- 缺少对应 scope，返回 `403`。
-- 有效 Token 可以访问主控中的全部当前节点和后续新增节点。
-- 每次成功调用更新 `last_used_at`。
-
-## 5. API Token 生成和管理
-
-API Token 由 Link42 管理员在主控面板的“系统设置 -> Looking Glass API Token”中生成，不在第三方公开接口中提供自助生成能力。Token 管理接口属于 Link42 自用管理接口，可以继续放在现有 `/api` 命名空间，并使用 Web 管理员会话鉴权。
-
-管理端接口建议：
-
-```text
-GET    /api/integrations/looking-glass/tokens
-POST   /api/integrations/looking-glass/tokens
-PATCH  /api/integrations/looking-glass/tokens/{token_id}
-POST   /api/integrations/looking-glass/tokens/{token_id}/rotate
-POST   /api/integrations/looking-glass/tokens/{token_id}/revoke
-DELETE /api/integrations/looking-glass/tokens/{token_id}
-```
-
-创建 Token 请求：
+创建请求示例
 
 ```json
 {
@@ -113,606 +38,69 @@ DELETE /api/integrations/looking-glass/tokens/{token_id}
 }
 ```
 
-创建 Token 响应：
+- 名称长度为 1 至 120 个字符，不能仅包含空白或嵌入控制字符。
+- 创建时必须提供 `scopes`。更新权限时提交完整列表，至少包含一项受支持的权限。主控去重并排序。
+- `expires_at` 可省略。PATCH 显式传 `null` 会清除期限。已经到期的令牌在延长期限前无法使用。
+- 吊销后直接 PATCH `enabled=true` 返回 HTTP 409。要恢复访问，应轮换密钥或创建另一条令牌记录。
+- 令牌格式为 `l42lg_<public_id>_<secret>`。数据库记录完整令牌的 SHA-256 摘要、公开前缀和末尾 10 个字符。列表、编辑和吊销响应不含明文。
 
-```json
-{
-  "id": 1,
-  "name": "public-looking-glass",
-  "token": "<REDACTED_LOOKING_GLASS_TOKEN>",
-  "token_prefix": "l42lg_01JZEXAMPLE",
-  "token_hint": "xxxxxxwxyz",
-  "scopes": ["looking_glass.nodes.read", "looking_glass.bird.route"],
-  "enabled": true,
-  "expires_at": "2027-07-10T00:00:00Z",
-  "created_at": "2026-07-10T09:30:00Z"
-}
-```
+禁用、吊销、删除、轮换、移除查询权限或将期限改到过去，会在同一事务内取消对应的未完成查询。已交给 Agent 的命令可能仍在节点上完成，主控不会用迟到结果重开已取消的查询。轮换保留原令牌记录 ID、新密钥仍可按原权限读取未过期的历史查询。需要完全隔离历史数据时应另建令牌。
 
-Token 生成规则：
+## 3. 来源地址与响应头
 
-- Token 格式建议为 `l42lg_<public_id>_<secret>`。
-- `public_id` 使用 ULID 或随机短 ID，便于日志定位。
-- `secret` 使用密码学安全随机数生成，至少 32 bytes，使用 URL-safe base64 编码。
-- 完整 Token 只在创建和轮换响应中返回一次，后续列表和详情接口不再返回。
-- 数据库只保存 `token_hash`、`token_prefix` 和 `token_hint`，不保存明文 Token。
-- `token_hash` 建议使用 `HMAC-SHA256(server_secret, full_token)`；如果没有独立 server secret，也必须至少保存 SHA-256 摘要，不能保存明文。
-- `token_hint` 保存末尾 8 到 10 个字符，方便管理员识别正在使用的 Token。
+成功验证凭据时更新 `last_used_at` 和 `last_used_ip`。缺少所需权限的请求也可能已经通过凭据验证。登录限流与令牌审计共用来源判定。
 
-Token 列表响应不返回明文：
+1. 默认记录 TCP 直连来源。仅当直连地址位于 `LINK42_TRUSTED_PROXY_CIDRS` 列出的网段内时解析代理头。配置使用逗号分隔的 IPv4 或 IPv6 网段。
+2. 优先读取 `X-Forwarded-For`，缺失时读取标准 `Forwarded` 的 `for` 参数。跨多个同名头保持原始顺序，从最右端逐跳验证。遇到首个不可信地址即停止，忽略其左侧内容。
+3. 两种链式头都缺失时，才依次尝试单值 `X-Real-IP` 和 `CF-Connecting-IP`。可信链中存在损坏字段或解析超过 32 跳时回退到直连来源。
+4. 代理应清理外部请求携带的转发头，至少确保每一层都追加其真实直连地址。只信任实际的代理地址，避免把整个业务客户端网段列为可信。
 
-```json
-{
-  "items": [
-    {
-      "id": 1,
-      "name": "public-looking-glass",
-      "token_prefix": "l42lg_01JZEXAMPLE",
-      "token_hint": "xxxxxxwxyz",
-      "scopes": ["looking_glass.nodes.read", "looking_glass.bird.route"],
-      "enabled": true,
-      "expires_at": "2027-07-10T00:00:00Z",
-      "last_used_at": "2026-07-10T09:35:00Z",
-      "last_used_ip": "203.0.113.10",
-      "created_at": "2026-07-10T09:30:00Z",
-      "revoked_at": null
-    }
-  ]
-}
-```
+例如，直连代理为 `10.1.0.2`，可信网段为 `10.1.0.0/16`，转发链为 `192.0.2.3, 203.0.113.9, 10.1.0.1`。主控记录 `203.0.113.9`，不采用更左侧的值。
 
-轮换规则：
+管理和第三方 API 响应带有 `Cache-Control: no-store` 和 `X-Request-ID`。报障时可提供请求编号，无需附带令牌或原始输出。
 
-- `rotate` 生成新 Token，立即替换旧 `token_hash`。
-- 轮换响应只返回一次新明文 Token。
-- 如果需要无中断轮换，建议创建第二个 Token，确认 Looking Glass 切换后再吊销旧 Token。
+## 4. 第三方端点
 
-吊销和删除规则：
+下表所有路径均相对于 `/third-party-api/looking-glass/v1`。请求正文使用 JSON，最大 64 KiB。协议只接受规定的参数，不提供任意命令入口。
 
-- `revoke` 设置 `enabled=false` 和 `revoked_at`，保留审计记录。
-- `DELETE` 会先让 Token 失效，再删除 Token 元数据和它关联的 Looking Glass 查询记录。
-- 被吊销、禁用或过期的 Token 调用第三方接口统一返回 `401 invalid_api_key`。
+| 请求 | 参数或请求体 | `operation` |
+| --- | --- | --- |
+| `GET /nodes` | `region` 精确匹配，`online` 按心跳过滤，`limit` 默认 100、最大 500，`cursor` 使用上页的 `next_cursor` | — |
+| `GET /nodes/{node_ref}` | 使用节点列表返回的 `node_ref` | — |
+| `POST /nodes/{node_ref}/bird/routes:lookup` | `ip` 为 IPv4 或 IPv6 字面量 | `bird.route_lookup` |
+| `POST /nodes/{node_ref}/bird/routes:lookup-origin-as` | `asn` 为 1 至 4294967295 的整数 | `bird.routes_by_origin_as` |
+| `POST /nodes/{node_ref}/bird/protocols:lookup` | 无需正文 | `bird.protocols` |
+| `POST /nodes/{node_ref}/bird/protocols:lookup-detail` | `protocol_name` 匹配 `[A-Za-z0-9_][A-Za-z0-9_.:-]{0,63}` | `bird.protocol_detail` |
+| `POST /nodes/{node_ref}/ping` | `target` 必填，`count` 为 1 至 10，默认 4，`per_probe_timeout_seconds` 为 1 至 10，默认 2 | `ping` |
+| `POST /nodes/{node_ref}/traceroute` | `target` 必填，`max_hops` 为 1 至 64，默认 30，`wait_seconds` 为 1 至 10，默认 3，`queries` 为 1 至 5，默认 3 | `traceroute` |
+| `GET /queries/{query_id}` | 使用提交响应或 `Location` 提供的查询编号 | 由原查询确定 |
 
-来源 IP 记录：
+- 节点列表返回 `items` 和 `next_cursor`，末页游标为 `null`。节点引用格式为 `node_<正整数>`。客户端应使用服务端返回值，节点删除后不要继续沿用旧引用。
+- 节点对象包含 `name`、`region`、`online`、`last_seen_at`、`ips` 和 `capabilities`。`ips` 包含管理地址、公网地址和入口地址列表。
+- `capabilities.bird` 是汇总标记。应分别检查 `bird_route_lookup`、`bird_routes_by_origin_as`、`bird_protocols`、`ping` 和 `traceroute`。两种协议查询共用 `bird_protocols`。
+- 诊断目标 `target` 接受 IP 字面量或普通域名。单次探测参数仍受整条命令的时间限制。
 
-- `last_used_ip` 优先使用 `X-Forwarded-For` 的第一个合法 IP。
-- 如果没有 `X-Forwarded-For`，再依次尝试 `X-Real-IP`、`CF-Connecting-IP` 和 `Forwarded`。
-- 没有反向代理转发头时，使用直连客户端 IP。
+## 5. 排队、复用与结果
 
-## 6. 节点信息接口
+提交成功返回 HTTP 202、`Location` 和 `Retry-After: 1`。主控按令牌记录、节点、操作和规范化参数识别重复请求。未完成的请求会复用同一查询，成功的请求在其创建后 5 秒内也可复用。因此 202 响应中的 `status` 可能已经是 `succeeded`。
 
-### 6.1 获取节点列表
+| 约束 | 当前行为 |
+| --- | --- |
+| 排队容量 | 每个节点最多 20 个未完成的查询。可复用的请求不再占用新名额 |
+| 调度 | Agent 单次最多领取 5 项任务。控制任务优先，查询使用 `query` 队列。自升级单独领取，重启确认期间暂停派发 |
+| 等待领取 | 创建后 30 秒 |
+| 命令时限 | 每项 15 秒 |
+| 整体截止 | 创建后 60 秒，由 `deadline_at` 表示 |
+| 输出限制 | 下发给 Agent 的 `output_limit_bytes` 为 262144。遇到 `truncated=true` 时输出可能不完整 |
+| 可读期限 | 创建后 10 分钟，由 `expires_at` 表示。超过该时间返回 HTTP 410，不能据此认定数据库记录已经物理删除 |
 
-```http
-GET /third-party-api/looking-glass/v1/nodes
-```
+`GET /queries/{query_id}` 正常返回 HTTP 200。根据 `status` 处理 `queued`、`running`、`succeeded`、`failed` 和 `cancelled`。未完成时按响应指示退避轮询。完成时间早于截止的结果在可读期限内仍可获取，迟到的成功报告不能覆盖超时。
 
-所需权限：
+查询对象包含 `query_id`、`node_ref`、`operation`、`request`、`status`、五个时间字段、`result` 和 `error`。外部查询编号使用 `lgq_` 前缀，与主控内部 Agent 任务编号分离。失败时应查看 `error.code` 和 `error.message`，并允许 `result` 为 `null`。常见执行错误包括 `query_timeout`、`timeout`、`command_failed` 和 `permission_revoked`。
 
-```text
-looking_glass.nodes.read
-```
+## 6. HTTP 错误
 
-查询参数：
-
-```text
-region      可选，按节点地域过滤
-online      可选，true/false
-limit       可选，默认 100，最大 500
-cursor      可选，分页游标
-```
-
-响应示例：
-
-```json
-{
-  "items": [
-    {
-      "node_ref": "node_8",
-      "name": "tencguangzhou",
-      "region": "华南",
-      "online": true,
-      "last_seen_at": 1783675800,
-      "ips": {
-        "management_ip": "10.1.0.6",
-        "public_ip": "1.14.226.49",
-        "endpoint_ips": ["1.14.226.49", "10.1.0.6"]
-      },
-      "capabilities": {
-        "bird": true,
-        "bird_route_lookup": true,
-        "bird_routes_by_origin_as": true,
-        "bird_protocols": true,
-        "ping": true,
-        "traceroute": true
-      }
-    }
-  ],
-  "next_cursor": null
-}
-```
-
-字段说明：
-
-- `node_ref`：外部稳定引用，不直接暴露数据库自增 ID。可以使用 `node_<id>` 或后续迁移为 UUID。
-- `name`：节点名称。
-- `region`：节点地域。没有配置时返回空字符串或 `null`，建议前端按“未分组”展示。
-- `online`：根据 Agent 心跳计算的在线状态。
-- `last_seen_at`：最后一次 Agent 心跳时间，Unix 秒级时间戳。
-- `ips.management_ip`：节点管理地址。
-- `ips.public_ip`：节点公网地址。
-- `ips.endpoint_ips`：节点配置中的入口地址列表，适合 Looking Glass 展示或选择。
-- `capabilities.bird_route_lookup`：节点当前 Agent 是否支持 Looking Glass BIRD 查询。
-- `capabilities.bird_routes_by_origin_as`：节点当前 Agent 是否支持按来源 ASN 查询 BIRD 路由。
-- `capabilities.bird_protocols`：节点当前 Agent 是否支持 Looking Glass BIRD 协议状态和协议详情查询。
-- `capabilities.ping`：节点当前 Agent 是否支持 Looking Glass ping 查询。
-- `capabilities.traceroute`：节点当前 Agent 是否支持 Looking Glass traceroute 查询。
-
-节点 IP 返回策略：
-
-- 只返回 Link42 节点模型中已经显式维护的 IP 字段。
-- 不从系统接口扫描额外地址，避免泄露节点内网细节。
-- 如果某个地址为空，字段保留为 `null` 或空数组，不从响应中删除字段，方便 Looking Glass 兼容。
-
-### 6.2 获取节点详情
-
-```http
-GET /third-party-api/looking-glass/v1/nodes/{node_ref}
-```
-
-所需权限：
-
-```text
-looking_glass.nodes.read
-```
-
-响应结构与节点列表中的单个 `item` 一致，可以额外返回描述信息：
-
-```json
-{
-  "node_ref": "node_8",
-  "name": "tencguangzhou",
-  "region": "华南",
-  "online": true,
-  "last_seen_at": 1783675800,
-  "ips": {
-    "management_ip": "10.1.0.6",
-    "public_ip": "1.14.226.49",
-    "endpoint_ips": ["1.14.226.49", "10.1.0.6"]
-  },
-  "capabilities": {
-    "bird": true,
-    "bird_route_lookup": true,
-    "bird_routes_by_origin_as": true,
-    "bird_protocols": true,
-    "ping": true,
-    "traceroute": true
-  }
-}
-```
-
-## 7. BIRD Route Lookup 查询
-
-### 7.1 提交查询
-
-```http
-POST /third-party-api/looking-glass/v1/nodes/{node_ref}/bird/routes:lookup
-```
-
-所需权限：
-
-```text
-looking_glass.bird.route
-```
-
-请求体：
-
-```json
-{
-  "ip": "1.1.1.1"
-}
-```
-
-校验规则：
-
-- `ip` 必须是合法 IPv4 或 IPv6 字面量。
-- 主控使用标准 IP 解析库规范化 `ip`，不能把用户输入拼接进 shell。
-- 节点必须在线，否则返回 `409 node is offline`。
-- 节点 Agent 必须上报 `bird_route_lookup` 能力，否则返回 `409 node does not support bird route lookup`。
-- 同一 API Key、同一节点、同一 IP 的短时间重复请求可以复用缓存结果或返回同一个未完成查询。
-
-成功响应：
-
-```http
-HTTP/1.1 202 Accepted
-Location: /third-party-api/looking-glass/v1/queries/lgq_01JZ...
-Retry-After: 1
-```
-
-```json
-{
-  "query_id": "lgq_01JZ...",
-  "status": "queued",
-  "node_ref": "node_8",
-  "operation": "bird.route_lookup",
-  "request": {
-    "ip": "1.1.1.1",
-    "normalized_ip": "1.1.1.1"
-  },
-  "created_at": 1783675800,
-  "deadline_at": 1783675860,
-  "expires_at": 1783676400
-}
-```
-
-### 7.2 查询状态和结果
-
-```http
-GET /third-party-api/looking-glass/v1/queries/{query_id}
-```
-
-所需权限：
-
-```text
-looking_glass.bird.route
-```
-
-处理中响应：
-
-```json
-{
-  "query_id": "lgq_01JZ...",
-  "status": "running",
-  "node_ref": "node_8",
-  "operation": "bird.route_lookup",
-  "request": {
-    "ip": "1.1.1.1",
-    "normalized_ip": "1.1.1.1"
-  },
-  "created_at": 1783675800,
-  "started_at": 1783675801,
-  "finished_at": null,
-  "deadline_at": 1783675860,
-  "expires_at": 1783676400,
-  "result": null,
-  "error": null
-}
-```
-
-成功响应：
-
-```json
-{
-  "query_id": "lgq_01JZ...",
-  "status": "succeeded",
-  "node_ref": "node_8",
-  "operation": "bird.route_lookup",
-  "request": {
-    "ip": "1.1.1.1",
-    "normalized_ip": "1.1.1.1"
-  },
-  "created_at": 1783675800,
-  "started_at": 1783675801,
-  "finished_at": 1783675802,
-  "deadline_at": 1783675860,
-  "expires_at": 1783676400,
-  "result": {
-    "command": "birdc show route for 1.1.1.1 all",
-    "exit_code": 0,
-    "stdout": "BIRD 2.0.12 ready.\nTable master4:\n...",
-    "stderr": "",
-    "truncated": false,
-    "duration_ms": 83
-  },
-  "error": null
-}
-```
-
-失败响应：
-
-```json
-{
-  "query_id": "lgq_01JZ...",
-  "status": "failed",
-  "node_ref": "node_8",
-  "operation": "bird.route_lookup",
-  "request": {
-    "ip": "1.1.1.1",
-    "normalized_ip": "1.1.1.1"
-  },
-  "created_at": 1783675800,
-  "started_at": 1783675801,
-  "finished_at": 1783675802,
-  "deadline_at": 1783675860,
-  "expires_at": 1783676400,
-  "result": null,
-  "error": {
-    "code": "command_failed",
-    "message": "BIRD 查询执行失败"
-  }
-}
-```
-
-状态枚举：
-
-```text
-queued       已入队，等待 Agent 拉取
-running      Agent 已拉取并正在执行
-succeeded    执行完成
-failed       执行失败
-expired      查询结果已过期
-cancelled    被主控取消
-```
-
-结果保留：
-
-- `succeeded` 和 `failed` 结果默认保留 10 分钟。
-- 过期后 `GET /queries/{query_id}` 返回 `410 result expired`。
-- 查询 ID 是不透明 ID，不暴露内部 `agent_tasks.id`。
-
-### 7.3 BIRD ASN 路由查询
-
-```http
-POST /third-party-api/looking-glass/v1/nodes/{node_ref}/bird/routes:lookup-origin-as
-```
-
-请求体：
-
-```json
-{
-  "asn": 64512
-}
-```
-
-校验规则：
-
-- `asn` 必须是 1 到 4294967295 的整数。
-- 节点 Agent 必须上报 `bird_routes_by_origin_as` 能力。
-- 成功提交后返回 `202 Accepted`，`operation` 为 `bird.routes_by_origin_as`。
-- Agent 固定执行 `birdc show route where bgp_path.last = <asn> all primary`，返回原始 stdout/stderr。
-
-### 7.4 ping 查询
-
-```http
-POST /third-party-api/looking-glass/v1/nodes/{node_ref}/ping
-```
-
-请求体：
-
-```json
-{
-  "target": "1.1.1.1",
-  "count": 4,
-  "per_probe_timeout_seconds": 2
-}
-```
-
-校验规则：
-
-- `target` 必须是合法 IP 字面量或普通域名。
-- `count` 范围为 1 到 10，默认 4。
-- `per_probe_timeout_seconds` 范围为 1 到 10，默认 2。
-- 节点 Agent 必须上报 `ping` 能力。
-- 成功提交后返回 `202 Accepted`，`operation` 为 `ping`。
-
-### 7.5 BIRD 协议状态查询
-
-```http
-POST /third-party-api/looking-glass/v1/nodes/{node_ref}/bird/protocols:lookup
-```
-
-请求体为空。
-
-校验规则：
-
-- 节点 Agent 必须上报 `bird_protocols` 能力。
-- 成功提交后返回 `202 Accepted`，`operation` 为 `bird.protocols`。
-- Agent 固定执行 `birdc show protocols`，返回原始 stdout/stderr。
-
-### 7.6 BIRD 协议详情查询
-
-```http
-POST /third-party-api/looking-glass/v1/nodes/{node_ref}/bird/protocols:lookup-detail
-```
-
-请求体：
-
-```json
-{
-  "protocol_name": "bgp_peer1"
-}
-```
-
-校验规则：
-
-- `protocol_name` 只允许 1 到 64 个字符，可使用字母、数字、`_`、`.`、`:`、`-`，且首字符必须是字母、数字或 `_`。
-- 节点 Agent 必须上报 `bird_protocols` 能力。
-- 成功提交后返回 `202 Accepted`，`operation` 为 `bird.protocol_detail`。
-- Agent 固定执行 `birdc show protocols all <protocol_name>`，返回原始 stdout/stderr。
-
-### 7.7 traceroute 查询
-
-```http
-POST /third-party-api/looking-glass/v1/nodes/{node_ref}/traceroute
-```
-
-请求体：
-
-```json
-{
-  "target": "example.com",
-  "max_hops": 30,
-  "wait_seconds": 3,
-  "queries": 3
-}
-```
-
-校验规则：
-
-- `target` 必须是合法 IP 字面量或普通域名。
-- `max_hops` 范围为 1 到 64，默认 30。
-- `wait_seconds` 范围为 1 到 10，默认 3。
-- `queries` 范围为 1 到 5，默认 3。
-- 节点 Agent 必须上报 `traceroute` 能力。
-- 成功提交后返回 `202 Accepted`，`operation` 为 `traceroute`。
-
-## 8. 高延迟和队列设计
-
-Looking Glass 查询不能阻塞 Link42 的配置部署任务。建议扩展 Agent 任务模型：
-
-```text
-agent_tasks
-- queue          # control / query
-- priority
-- deadline_at
-```
-
-队列语义：
-
-- `control`：现有配置部署、启动、停止、删除任务，保持串行和依赖顺序。
-- `query`：Looking Glass、只读诊断等查询任务，允许独立并发。
-- Agent 默认同时执行最多 2 个 `query` 任务。
-- 单节点 `query` 队列默认最多保留 10 到 20 个未完成任务。
-- 队列满时提交接口返回 `429 query queue is full`。
-- `query` 任务超时、取消或过期不能影响 `control` 队列。
-
-建议超时：
-
-```text
-排队超时       30 秒
-命令执行超时   15 秒
-总截止时间     60 秒
-结果保留       10 分钟
-重复查询缓存   3 到 5 秒
-```
-
-客户端轮询建议：
-
-```text
-首次 500ms 后轮询
-之后 1s、2s 退避
-收到 Retry-After 时优先遵守服务端建议
-超过 deadline_at 后停止等待并提示超时，deadline_at 是 Unix 秒级时间戳
-```
-
-## 9. Agent 执行约束
-
-Agent 新增受限任务类型：
-
-```text
-looking_glass.bird.route_lookup
-looking_glass.bird.routes_by_origin_as
-looking_glass.bird.protocols
-looking_glass.bird.protocol_detail
-looking_glass.ping
-looking_glass.traceroute
-```
-
-任务 payload：
-
-```json
-{
-  "ip": "1.1.1.1",
-  "command_timeout_seconds": 8,
-  "output_limit_bytes": 262144
-}
-```
-
-Agent 执行要求：
-
-- 固定执行 `birdc show route for <normalized_ip> all`。
-- 固定执行 `birdc show route where bgp_path.last = <asn> all primary`，ASN 必须通过主控和 Agent 双重校验。
-- 固定执行 `birdc show protocols`。
-- 固定执行 `birdc show protocols all <protocol_name>`，协议名必须通过主控和 Agent 双重校验。
-- 使用 argv 调用，例如 `["birdc", "show", "route", "for", normalized_ip, "all"]`。
-- 固定执行 `ping -c <count> -W <timeout> <target>`，`count` 和超时必须由主控限制范围。
-- 固定执行 `traceroute -n -m <max_hops> -w <wait> -q <queries> <target>`，跳数、等待时间和探测次数必须由主控限制范围。
-- 禁止 shell 拼接。
-- 禁止调用方指定 BIRD socket、配置文件、表名、traceroute 协议模式或额外参数。
-- 命令超时后必须杀死子进程并返回 `timeout` 错误。
-- `stdout` 和 `stderr` 分别限制最大 256 KiB，超出后截断并设置 `truncated=true`。
-- 返回 `exit_code`、`stdout`、`stderr`、`truncated`、`duration_ms`。
-
-Agent 能力上报建议：
-
-```json
-{
-  "capabilities": [
-    "bird",
-    "looking_glass.bird.route_lookup",
-    "looking_glass.bird.routes_by_origin_as",
-    "looking_glass.bird.protocols",
-    "looking_glass.ping",
-    "looking_glass.traceroute"
-  ]
-}
-```
-
-主控展示给外部 API 时可以折叠为：
-
-```json
-{
-  "capabilities": {
-    "bird": true,
-    "bird_route_lookup": true,
-    "bird_routes_by_origin_as": true,
-    "bird_protocols": true,
-    "ping": true,
-    "traceroute": true
-  }
-}
-```
-
-## 10. 数据模型
-
-建议新增查询表：
-
-```text
-looking_glass_queries
-- id
-- public_id
-- api_key_id
-- node_id
-- operation
-- request
-- request_fingerprint
-- status
-- agent_task_id
-- result
-- error_code
-- error_message
-- created_at
-- started_at
-- finished_at
-- deadline_at
-- expires_at
-```
-
-字段说明：
-
-- `public_id`：外部查询 ID，例如 `lgq_` 前缀 ULID。
-- `request_fingerprint`：用于短时间复用相同查询，建议包含 API Key、节点、操作和规范化 IP。
-- `agent_task_id`：内部任务 ID，只在主控内部关联，不返回给外部调用方。
-- `result`：保存原始命令结果。
-- `error_code` 和 `error_message`：保存给外部调用方展示的稳定错误。
-
-## 11. 错误码
-
-```text
-400 invalid_request          请求格式错误、IP 非法或目标地址非法
-401 invalid_api_key          API Key 不存在、禁用或过期
-403 permission_denied        缺少 scope
-404 node_not_found           节点不存在
-404 query_not_found          查询不存在或不属于当前 API Key
-409 node_offline             节点离线
-409 capability_missing       节点不支持该查询
-410 result_expired           查询结果已过期
-429 rate_limited             触发限流
-429 query_queue_full         节点查询队列已满
-503 query_queue_unavailable  查询队列不可用
-```
-
-错误响应格式：
+第三方 API 使用统一的错误对象。例如，节点离线时返回 HTTP 409 和以下正文。
 
 ```json
 {
@@ -723,45 +111,23 @@ looking_glass_queries
 }
 ```
 
-## 12. 安全边界
+| HTTP | `error.code` | 含义 |
+| --- | --- | --- |
+| 400 | `invalid_request` | 参数、请求体或分页游标无效 |
+| 401 | `invalid_api_key` | 凭据缺失、无效、被替换、过期、禁用或吊销 |
+| 403 | `permission_denied` | 缺少对应权限 |
+| 404 | `node_not_found`、`query_not_found`、`not_found` | 节点不存在、查询不存在或不属于该令牌、路径不存在 |
+| 405 | `method_not_allowed` | 方法不匹配，检查 `Allow` 响应头 |
+| 409 | `node_offline`、`capability_missing`、`conflict` | 节点离线、能力缺失或存储冲突 |
+| 410 | `result_expired` | 查询已超过可读期限 |
+| 413 | `request_too_large` | 请求体过大 |
+| 429 | `query_queue_full` | 节点查询队列已满 |
+| 500 | `internal_error` | 主控请求失败 |
+| 503 | `unavailable` | 数据库暂不可用。参考 `Retry-After` 并先确认原操作是否已生效 |
 
-- 外部 API Key 只能访问授权节点。
-- 外部 API 不返回 Agent token、安装命令、配置文件内容、插件任务输出或主控敏感设置。
-- BIRD 查询只接受 IP，不接受任意命令片段。
-- 主控不把内部任务 ID 暴露给 Looking Glass。
-- Looking Glass 查询任务使用独立 `query` 队列，避免大量公开查询拖慢部署。
-- 对同一 API Key 和同一节点做速率限制。
-- 日志中只记录 API Key 前缀，不记录完整 token。
-- 原始 BIRD 输出可能包含路由策略、社区值和下一跳信息，因此 API Key 应只发给可信 Looking Glass 服务。
+## 7. 实现与验证
 
-## 13. 推荐调用流程
-
-```mermaid
-sequenceDiagram
-    participant LG as Looking Glass
-    participant API as Link42 API
-    participant Agent as Link42 Agent
-    participant BIRD as BIRD
-
-    LG->>API: GET /third-party-api/looking-glass/v1/nodes
-    API-->>LG: 节点名称、IP、地域、在线状态
-    LG->>API: POST /third-party-api/looking-glass/v1/nodes/{node_ref}/bird/routes:lookup
-    API-->>LG: 202 + query_id + Retry-After
-    Agent->>API: poll query task
-    API-->>Agent: looking_glass.bird.route_lookup
-    Agent->>BIRD: birdc show route for <ip> all
-    BIRD-->>Agent: 原始输出
-    Agent->>API: report result
-    LG->>API: GET /third-party-api/looking-glass/v1/queries/{query_id}
-    API-->>LG: 原始 stdout/stderr/exit_code
-```
-
-## 14. 实施顺序
-
-1. 新增集成 API Key 表、Token 生成、Token 轮换、吊销和 scope 校验。
-2. 新增 `/third-party-api/looking-glass/v1/nodes` 和节点详情接口。
-3. 新增 `looking_glass_queries` 表和异步查询提交、轮询接口。
-4. 新增 Agent 受限任务 `looking_glass.bird.route_lookup`。
-5. 将 Agent 任务区分为 `control` 和 `query` 队列，避免查询阻塞部署。
-6. 增加超时、输出限制、短缓存、限流和过期清理。
-7. 增加单元测试，覆盖 Token 鉴权、节点查询、IP 校验、任务入队、超时、输出截断和查询结果读取。
+- [令牌维护](../apps/api/link42_api/routes/integrations.py)和[授权复核](../apps/api/link42_api/looking_glass_permissions.py)处理轮换、吊销和队列取消。
+- [第三方路由](../apps/api/link42_api/routes/looking_glass.py)和[请求模型](../apps/api/link42_api/schemas/looking_glass.py)定义公开契约。
+- [查询入队](../apps/api/link42_api/looking_glass_requests.py)和[状态聚合](../apps/api/link42_api/looking_glass_queries.py)负责复用、排队和结果投影。
+- [授权测试](../tests/test_control_permissions.py)、[代理测试](../tests/test_control_proxy.py)和[任务测试](../tests/test_task_lifecycle.py)覆盖过期、权限变更、来源和迟到结果。

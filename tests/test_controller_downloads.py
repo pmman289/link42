@@ -344,3 +344,27 @@ download_agent
     url = prefix + "link42-agent-linux-x64"
     assert capture.read_text().splitlines() == [url, url + ".sha256"]
     assert target.read_bytes() == (binary.read_bytes() if checksum_ok else b"old agent")
+
+
+@pytest.mark.parametrize("tree", ("udp2raw_sh/udp2raw_bin", "plugins/udp2raw/assets"))
+def test_explicit_installer_root_never_falls_back_to_another_checkout(client, tmp_path, monkeypatch, tree):
+    root = tmp_path / "installation files"
+    monkeypatch.setattr(main.settings, "install_asset_dir", str(root))
+    script = "/sh/link42-agent.sh"
+    binary = "/sh/udp2raw_bin/udp2raw_amd64"
+    assert client.get(script).status_code == 404
+    assert client.get(binary).status_code == 404
+    (root / "deploy/sh").mkdir(parents=True)
+    (root / "deploy/sh/link42-agent.sh").write_text("# selected checkout")
+    (root / tree).mkdir(parents=True)
+    (root / tree / "udp2raw_amd64").write_bytes(b"selected asset")
+    assert client.get(script).text == "# selected checkout"
+    assert client.get(binary).content == b"selected asset"
+    digest = hashlib.sha256(b"selected asset").hexdigest()
+    assert client.get(binary + ".sha256").text == digest + "  udp2raw_amd64\n"
+
+
+@pytest.mark.parametrize("node_id", ["", "-1", "0", "1e5", "1.0", "9223372036854775808", "7" * 1024])
+def test_udp2raw_agent_id_header_rejects_malformed_numbers_before_database(client, node_id):
+    result = client.get("/api/agent/plugins/udp2raw/assets/udp2raw_amd64", headers={"X-Link42-Node-ID": node_id})
+    assert result.status_code == 401

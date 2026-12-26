@@ -5,10 +5,11 @@ from __future__ import annotations
 import ipaddress
 import re
 from datetime import datetime, timezone
-from typing import Annotated, Any
+from typing import Annotated, Any, TypeVar
 from urllib.parse import urlparse
 
 from pydantic import BeforeValidator, Field
+from pydantic.json_schema import SkipJsonSchema
 
 # SQLite INTEGER 最大值为有符号 64 位。送入数据库前拒绝越界编号与布尔值。
 MAX_DATABASE_ID = 2**63 - 1
@@ -26,7 +27,22 @@ def parse_url_id(value: str) -> int:
     return parsed
 
 
-PathId = Annotated[int, BeforeValidator(parse_url_id), Field(ge=1, le=MAX_DATABASE_ID)]
+PathId = Annotated[PositiveId, BeforeValidator(parse_url_id)]
+
+
+def _require_non_null(value: object) -> object:
+    if value is None:
+        raise ValueError("field must not be null")
+    return value
+
+
+_Value = TypeVar("_Value")
+# PATCH 省略时用 None 标记未提交。显式 null 由校验器拒绝，客户端契约也不声明可空。
+PatchField = Annotated[
+    _Value | SkipJsonSchema[None],
+    BeforeValidator(_require_non_null),
+    Field(default_factory=lambda: None),
+]
 
 
 def _read_string_list(value: Any) -> list[str]:

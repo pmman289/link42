@@ -12,6 +12,7 @@ from link42_api import secret_store
 
 @pytest.mark.parametrize("option, value", [
     ("database_url", "  "), ("config_dir", ""), ("agent_release_dir", "  "),
+    ("install_asset_dir", "/"), ("install_asset_dir", "../other"), ("install_asset_dir", "/one/../other"),
     ("agent_offline_after_seconds", 0), ("login_concurrency", -5), ("sqlite_busy_timeout_ms", 2**31),
     ("web_session_idle_seconds", 59), ("web_session_absolute_seconds", 10),
     ("log_level", "FOO"), ("trusted_proxy_cidrs", "*"), ("web_cookie_secure", "sometimes"),

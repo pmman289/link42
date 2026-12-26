@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from ipaddress import ip_network
+from pathlib import Path
 from urllib.parse import urlsplit
 
 from pydantic import Field, SecretStr, field_validator
@@ -17,6 +18,7 @@ class Settings(BaseSettings):
     config_dir: str = "/link42/config"
     web_dist_dir: str | None = None
     agent_release_dir: str = "/opt/link42/releases/agent"
+    install_asset_dir: str | None = None
     master_key: SecretStr | None = Field(default=None, exclude=True, repr=False)
     master_key_file: str | None = None
 
@@ -49,6 +51,15 @@ class Settings(BaseSettings):
     def require_location(cls, value: str) -> str:
         if not value.strip():
             raise ValueError("storage location must not be blank")
+        return value
+
+    @field_validator("install_asset_dir")
+    @classmethod
+    def check_asset_dir(cls, value: str | None) -> str | None:
+        if value is not None:
+            path = Path(value)
+            if not path.is_absolute() or path.parent == path or ".." in path.parts:
+                raise ValueError("installation assets require an absolute directory below root")
         return value
 
     @field_validator("web_cookie_secure")
