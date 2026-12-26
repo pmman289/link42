@@ -12,7 +12,7 @@ import { prepareForm } from "./formValidation";
 import { statusNames } from "./networkOverview";
 import { issuedControllerUrl, nodeEndpointOptions, nodeFormPayload } from "./nodeForms";
 import { mimicPluginStatus, nodeServiceManager, nodeSystemLabel, workflowStatusLabel } from "./nodePlatform";
-import { AgentCredentials } from "./NodeProvisioning";
+import { AgentCredentials, AgentInstallLocationNotice } from "./NodeProvisioning";
 import type { AgentUpgradePlan, NodeCreateResult, NodeItem, Toast } from "./types";
 
 type Page = "node-info" | "node-agent" | "node-access";
@@ -204,7 +204,10 @@ export default function NodeSettingsDialog({
               </div>
               {plan.matched_platform && <p className="muted">匹配平台 {plan.matched_platform}</p>}
               {plan.reason && <p className="muted">{translateApiDetail(plan.reason)}</p>}
-              {plan.manual_command && <pre className="tokenBox">{plan.manual_command}</pre>}
+              {plan.manual_command && <>
+                <AgentInstallLocationNotice />
+                <pre className="tokenBox" dir="ltr">{plan.manual_command}</pre>
+              </>}
               {node.agent_last_error && <p className="muted">上次错误 {translateTaskText(node.agent_last_error)}</p>}
               <div className="actionRow">
                 {plan.upgrade_mode === "self_upgrade" ? (

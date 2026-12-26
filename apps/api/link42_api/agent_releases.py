@@ -8,7 +8,7 @@ import shlex
 from pathlib import Path
 
 from fastapi import HTTPException
-from link42_common.version import AGENT_VERSION
+from link42_common.version import AGENT_PROTOCOL_VERSION, AGENT_VERSION
 from pydantic import ValidationError
 from sqlalchemy.orm import Session
 
@@ -64,6 +64,13 @@ def load_agent_release_manifest() -> dict:
         return schemas.AgentReleaseManifest.model_validate(data).model_dump(mode="python")
     except ValidationError as exc:
         raise HTTPException(status_code=500, detail="invalid agent release manifest") from exc
+
+
+def compatible_release_protocol(release: dict) -> bool:
+    """旧清单可以没有协议字段。显式版本同时约束升级计划、领取和安装下载。"""
+
+    protocol = release.get("protocol_version")
+    return protocol is None or protocol == AGENT_PROTOCOL_VERSION
 
 
 def normalize_agent_arch(value: str | None) -> str | None:
@@ -259,6 +266,8 @@ def build_agent_upgrade_plan(
         return plan("unavailable", "请先在节点信息或系统设置中配置节点可访问的主控地址")
     if not isinstance(release, dict):
         return plan("unavailable", "主控缺少目标版本 Agent 资产")
+    if not compatible_release_protocol(release):
+        return plan("unavailable", f"目标 Agent 协议版本与主控不兼容，请使用协议 {AGENT_PROTOCOL_VERSION} 的发布资产")
 
     platform = agent_upgrade_platform(node)
     platform_key, asset = select_agent_release_asset(node, release)
@@ -312,6 +321,13 @@ def build_agent_upgrade_plan(
         return manual("未确认节点架构或 C 库版本，请先核对目标版本要求再手动覆盖安装")
     if manager == "systemd" and json_object(node.agent_platform).get("has_systemd_run") is False:
         return manual("节点缺少 systemd-run，无法独立调度升级，请手动覆盖安装")
+    # 旧升级器只替换固定路径，且无法证明默认服务属于当前进程。
+    # 该检查同时作用于预览、强制升级及领取旧队列中的任务。
+    if manager == "systemd" and parse_version(node.agent_version) < (0, 7, 0):
+        return manual(
+            "旧版 systemd Agent 无法核实当前服务和程序路径，请在节点上手动覆盖安装。"
+            "自定义实例须指定原服务名和安装路径，避免覆盖默认实例"
+        )
     if manager not in {"systemd", "openwrt-uci"}:
         return manual("节点服务后端不支持自升级，请手动覆盖安装")
     if not agent_satisfies_task(node, "agent.self_upgrade"):

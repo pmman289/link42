@@ -189,8 +189,9 @@ def test_dispatch_rechecks_upgrade_capabilities_and_queue_after_prefetch(session
 @pytest.mark.parametrize("first", ["agent.self_upgrade", "wireguard.start_interface"])
 def test_two_polls_preserve_upgrade_and_device_exclusivity(sessions, monkeypatch, tmp_path, first):
     with sessions.begin() as db:
+        db.get(models.Node, 1).agent_version = "0.7.0"
         payload = (
-            prepare_upgrade_release(db, tmp_path, monkeypatch)
+            prepare_upgrade_release(db, tmp_path, monkeypatch, "0.7.1")
             if first == "agent.self_upgrade" else {"interface_id": 4}
         )
         db.add_all([

@@ -17,7 +17,7 @@ from ..agent_releases import (
     controller_url_for_agent,
 )
 from ..database import get_db
-from ..node_runtime import require_task_supported
+from ..node_runtime import parse_version, require_task_supported
 from ..node_tasks import enqueue_node_task, lock_node
 from ..revisions import RevisionHeader, check_revision, node_revision
 from ..schemas.validation import PathId
@@ -83,7 +83,8 @@ def request_agent_upgrade(
             "size": asset.size,
             "upgrade_mode": asset.install_mode,
             "binary_args": ["--version"],
-            "install_path": "/usr/local/bin/link42-agent",
+            # 仅保留旧协议的兼容字段。新版由节点核实服务和程序路径。
+            **({"install_path": "/usr/local/bin/link42-agent"} if parse_version(node.agent_version) < (0, 7, 0) else {}),
             "rollback": True,
         },
     )

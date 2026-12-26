@@ -19,6 +19,16 @@ type CredentialsProps = {
   notify: Notify;
 };
 
+export function AgentInstallLocationNotice() {
+  return (
+    <p className="formNotice">
+      下方命令用于默认实例。自定义实例请在 <code>env</code> 后按原安装值指定
+      <code> LINK42_AGENT_SERVICE_NAME</code>、<code>LINK42_ENV_DIR</code>、
+      <code>LINK42_AGENT_BIN</code> 和 <code>LINK42_INSTALL_DIR</code>，避免覆盖其他服务。
+    </p>
+  );
+}
+
 /** 创建和轮换都只展示一次，不把令牌写进全局通知、浏览器缓存或 URL。 */
 export function AgentCredentials({ nodeId, token, controllerUrl, defaultOpenWrt = false, notify }: CredentialsProps) {
   const [openWrt, setOpenWrt] = useState(defaultOpenWrt);
@@ -54,6 +64,7 @@ export function AgentCredentials({ nodeId, token, controllerUrl, defaultOpenWrt 
           </div>
           {controllerUrl.trim().toLowerCase().startsWith("http://") &&
             <p className="formNotice dangerText">此主控使用 HTTP。建议先配置 HTTPS，再通过网络下载脚本和提交凭据。</p>}
+          <AgentInstallLocationNotice />
           <pre className="tokenBox" dir="ltr">{command}</pre>
           <button type="button" onClick={() => void copy(command, "安装命令")}><Copy size={15} /> 复制安装命令</button>
           <details className="advancedDetails">

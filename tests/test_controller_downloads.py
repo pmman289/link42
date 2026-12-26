@@ -73,6 +73,21 @@ def test_anonymous_agent_downloads_and_checksums(client, version, filename, kind
     assert api.content == b"binary-0.2.0"
 
 
+def test_incompatible_protocol_blocks_all_binary_and_checksum_routes(client, release):
+    manifest_path = release / "manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest["releases"]["0.2.0"]["protocol_version"] = 2
+    manifest_path.write_text(json.dumps(manifest))
+    for selector in ("", "latest/", "0.2.0/"):
+        for filename in ("link42-agent-linux-x64", "link42-agent-source.tar.gz"):
+            for suffix in ("", ".sha256"):
+                response = client.get(f"/res/link42/{selector}{filename}{suffix}")
+                assert response.status_code == 409
+    for endpoint in ("download", "sha256"):
+        assert client.get(f"/api/agent/releases/0.2.0/{endpoint}?platform=linux-x64").status_code == 409
+    assert client.get("/res/link42/0.1.0/link42-agent-linux-x64").content == b"binary-0.1.0"
+
+
 @pytest.mark.parametrize("name", ["link42-agent.sh", "udp2raw.sh"])
 def test_anonymous_install_scripts_are_real_shell(client, name):
     response = client.get(f"/sh/{name}")

@@ -37,7 +37,7 @@ class AgentReleaseInfo(BaseModel):
     """单个 Agent 版本的发布信息。"""
 
     released_at: str | None = None
-    protocol_version: int | None = None
+    protocol_version: int | None = Field(default=None, strict=True)
     notes: str | None = None
     assets: dict[str, AgentReleaseAsset] = Field(default_factory=dict)
 

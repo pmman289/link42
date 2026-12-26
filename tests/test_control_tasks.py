@@ -15,7 +15,7 @@ from link42_common.connection_types import WIREGUARD_TASKS
 from link42_common.time import utc_now
 from pydantic import ValidationError
 
-TARGET = "0.7.0"
+TARGET = "0.7.1"
 UPGRADE = {"upgrade_id": "ab" * 16, "target_version": TARGET}
 
 
@@ -28,6 +28,7 @@ def pending(db, kind="wireguard.status", **payload):
 
 @pytest.fixture
 def release(db, tmp_path, monkeypatch):
+    db.get(models.Node, 1).agent_version = "0.7.0"
     return prepare_upgrade_release(db, tmp_path, monkeypatch, TARGET)
 
 

@@ -1,4 +1,4 @@
-"""节点实际访问地址、升级快照与旧 OpenWrt 升级边界。所有资产均为不可执行的临时数据。"""
+"""节点实际访问地址、升级快照与旧版升级边界。所有资产均为不可执行的临时数据。"""
 
 import json
 from pathlib import Path
@@ -19,7 +19,7 @@ from link42_api.system_settings import SETTING_CONTROLLER_URL, set_setting
 
 EDGE = "https://[2001:db8::5]:8443"
 DEFAULT = "http://controller.test"
-TARGET = "0.7.0"
+TARGET = "0.7.1"
 NODE = "/api/nodes/1"
 VERSION_HEADER = "X-Link42-If-Revision"
 
@@ -52,7 +52,7 @@ def test_origin_survives_old_agent_registration_partial_edit_and_rotation(browse
         "agent_version": "0.6.28", "protocol_version": 1, "capabilities": ["agent.self_upgrade"],
     }).raise_for_status()
     with main.SessionLocal.begin() as session:
-        prepare_upgrade_release(session, tmp_path, monkeypatch)
+        prepare_upgrade_release(session, tmp_path, monkeypatch, TARGET)
     row = browser.patch(NODE, json={"region": "广州"}).raise_for_status().json()
     assert row["agent_controller_url"] == EDGE
     assert browser.get("/api/nodes").json()[0]["agent_controller_url"] == EDGE
@@ -64,9 +64,17 @@ def test_origin_survives_old_agent_registration_partial_edit_and_rotation(browse
     assert browser.post("/api/agent/tasks/poll", json=identity).status_code == 401
     identity["token"] = rotated["agent_token"]
     plan = browser.get(NODE + "/agent/upgrade-plan").raise_for_status().json()
-    assert plan["upgrade_mode"] == "self_upgrade"
+    assert plan["upgrade_mode"] == "manual" and "systemd" in plan["reason"]
     assert EDGE + "/sh/link42-agent.sh" in plan["manual_command"]
     assert DEFAULT not in plan["manual_command"] and identity["token"] not in plan["manual_command"]
+    for force in (False, True):
+        assert browser.post(NODE + "/agent/upgrade", json={"force": force}).status_code == 409
+    # 模拟节点完成本地安装后重新注册，再验证新版远端升级及旧令牌保护。
+    browser.post("/api/agent/register", json={
+        **identity, "hostname": "edge", "platform": UPGRADE_PLATFORM,
+        "agent_version": "0.7.0", "protocol_version": 1, "capabilities": ["agent.self_upgrade"],
+    }).raise_for_status()
+    assert browser.get(NODE + "/agent/upgrade-plan").json()["upgrade_mode"] == "self_upgrade"
     revision = rotated["node"]["revision"]
     changed = browser.patch(NODE, json={"agent_controller_url": None}, headers={
         VERSION_HEADER: revision,
@@ -119,8 +127,9 @@ def poll(db):
 
 @pytest.fixture
 def edge(db, tmp_path, monkeypatch):
-    prepare_upgrade_release(db, tmp_path, monkeypatch)
+    prepare_upgrade_release(db, tmp_path, monkeypatch, TARGET)
     node = db.get(models.Node, 1)
+    node.agent_version = "0.7.0"
     node.agent_controller_url = EDGE
     db.commit()
     return node
@@ -132,7 +141,7 @@ def test_node_override_allows_missing_system_address_and_ignores_global_edits(db
     assert agent_releases.controller_url_for_agent(db) == ""
     assert agent_releases.controller_url_for_agent(db, edge) == EDGE
     task = queue(db)
-    assert task.payload["download_url"] == EDGE + "/api/agent/releases/0.7.0/download?platform=linux-x64"
+    assert task.payload["download_url"] == EDGE + f"/api/agent/releases/{TARGET}/download?platform=linux-x64"
     set_setting(db, SETTING_CONTROLLER_URL, "https://other.test")
     db.commit()
     assert queue(db).id == task.id
@@ -211,3 +220,36 @@ def test_only_crossing_the_old_openwrt_upgrade_boundary_requires_local_install(d
         task = queue(db)
         claimed, = poll(db)
         assert claimed.id == task.id and claimed.payload["upgrade_mode"] == "source"
+
+
+@pytest.mark.parametrize("current", ["0.6.13", "0.6.28", "0.6.34+build.1", "0.6.35"])
+@pytest.mark.parametrize("capability_only", [True, False])
+def test_legacy_systemd_upgrade_requires_manual_install_even_for_queued_tasks(
+    db, tmp_path, monkeypatch, current, capability_only,
+):
+    release = prepare_upgrade_release(db, tmp_path, monkeypatch, "0.7.0")
+    node = db.get(models.Node, 1)
+    node.agent_version = current
+    node.agent_capabilities = ["agent.self_upgrade", "service:systemd"]
+    if capability_only:
+        node.agent_platform = {"arch": "x64", "glibc": "2.31"}
+    db.commit()
+    plan = upgrades.get_agent_upgrade_plan(1, db=db)
+    assert plan.upgrade_mode == "manual" and plan.matched_asset is None
+    assert "systemd" in plan.reason and "原服务名" in plan.reason
+    assert "sudo env" in plan.manual_command and "LINK42_AGENT_VERSION=0.7.0" in plan.manual_command
+    for force in (False, True):
+        with pytest.raises(HTTPException) as error:
+            upgrades.request_agent_upgrade(1, schemas.AgentUpgradeRequest(force=force), db)
+        assert error.value.status_code == 409
+    assert db.scalar(select(models.AgentTask.id)) is None
+    # 升级前已经排队、没有平台快照的旧任务也要核实实际升级能力。
+    previous = models.AgentTask(
+        node_id=1, type="agent.self_upgrade",
+        payload={**release, "install_path": "/usr/local/bin/link42-agent"},
+    )
+    db.add(previous)
+    db.commit()
+    assert not poll(db)
+    assert previous.status == "failed" and previous.started_at is None
+    assert "systemd" in previous.result["error"]

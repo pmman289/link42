@@ -54,7 +54,7 @@ export default function NodeEditor({ node, controllerUrl, close, removed }: Prop
     if (!plan?.manual_command) throw new Error("当前没有可用的手动升级命令");
     try {
       await navigator.clipboard.writeText(plan.manual_command);
-      notify("success", "Agent 升级命令已复制。");
+      notify("success", "已复制默认实例的升级命令。自定义实例请先填写原服务名和安装路径。");
     } catch {
       notify("info", "浏览器无法写入剪贴板，请手动复制升级命令。");
     }

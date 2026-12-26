@@ -12,11 +12,12 @@ from link42_api.config import settings
 from link42_api.routes import agent, upgrades
 from link42_api.system_settings import SETTING_CONTROLLER_URL, set_setting
 
-TARGET = "0.7.0"
+TARGET = "0.7.1"
 
 
 @pytest.fixture
 def release(db, tmp_path, monkeypatch):
+    db.get(models.Node, 1).agent_version = "0.7.0"
     prepare_upgrade_release(db, tmp_path, monkeypatch, TARGET)
     db.commit()
     return Path(settings.agent_release_dir) / "manifest.json"
@@ -40,6 +41,46 @@ def queue(db, force=False):
     result = upgrades.request_agent_upgrade(1, schemas.AgentUpgradeRequest(force=force), db)
     assert result.status == "pending"
     return db.get(models.AgentTask, result.task_id)
+
+
+@pytest.mark.parametrize("protocol", [0, 2])
+def test_incompatible_release_protocol_blocks_manual_and_remote_upgrades(db, release, protocol):
+    manifest = json.loads(release.read_text())
+    manifest["releases"][TARGET]["protocol_version"] = protocol
+    release.write_text(json.dumps(manifest))
+    for force in (False, True):
+        plan = upgrades.get_agent_upgrade_plan(1, db=db, force=force)
+        assert plan.upgrade_mode == "unavailable" and "协议" in plan.reason
+        assert plan.manual_command is None and plan.matched_asset is None
+        with pytest.raises(HTTPException) as error:
+            queue(db, force=force)
+        assert error.value.status_code == 409
+    db.get(models.Node, 1).agent_version = "0.6.28"
+    plan = agent_releases.build_agent_upgrade_plan(db.get(models.Node, 1), db)
+    assert plan.upgrade_mode == "unavailable" and plan.manual_command is None
+
+
+def test_poll_rechecks_explicit_protocol_after_release_is_replaced(db, release):
+    manifest = json.loads(release.read_text())
+    version = manifest["releases"][TARGET]
+    version["protocol_version"] = 1
+    release.write_text(json.dumps(manifest))
+    task = queue(db)
+    version["protocol_version"] = 2
+    release.write_text(json.dumps(manifest))
+    assert not poll(db)
+    assert task.status == "failed" and task.started_at is None
+    assert "协议" in task.result["error"]
+
+
+@pytest.mark.parametrize("protocol", [True, "1", 1.0])
+def test_protocol_version_must_be_an_integer_when_supplied(release, protocol):
+    manifest = json.loads(release.read_text())
+    manifest["releases"][TARGET]["protocol_version"] = protocol
+    release.write_text(json.dumps(manifest))
+    with pytest.raises(HTTPException) as error:
+        agent_releases.load_agent_release_manifest()
+    assert error.value.status_code == 500
 
 
 @pytest.mark.parametrize("reverse", [False, True])
@@ -96,7 +137,7 @@ def test_musl_uses_manual_source_installer_on_all_linux_architectures(db, releas
     plan = upgrades.get_agent_upgrade_plan(1, db=db)
     assert plan.upgrade_mode == "manual" and "源码" in plan.reason
     assert "sudo env" in plan.manual_command
-    assert "LINK42_AGENT_VERSION=0.7.0" in plan.manual_command
+    assert f"LINK42_AGENT_VERSION={TARGET}" in plan.manual_command
     with pytest.raises(HTTPException) as error:
         queue(db, force=True)
     assert error.value.status_code == 409
@@ -124,12 +165,20 @@ def test_manual_fallback_for_unknown_old_platform_and_missing_scheduler(db, rele
         assert "systemd-run" in plan.reason
 
 
-def test_old_agent_service_capability_and_explicit_glibc_version_remain_compatible(db, release):
+@pytest.mark.parametrize("current,target", [("0.6.13", "0.6.14"), ("0.7.0", TARGET)])
+def test_old_agent_service_capability_and_explicit_glibc_version_remain_compatible(
+    db, tmp_path, monkeypatch, current, target,
+):
+    prepare_upgrade_release(db, tmp_path, monkeypatch, target)
     node = db.get(models.Node, 1)
+    node.agent_version = current
     node.agent_capabilities = [*node.agent_capabilities, "service:systemd"]
     node.agent_platform = {"arch": "amd64", "glibc": "2.31"}
     plan = agent_releases.build_agent_upgrade_plan(node, db)
-    assert plan.upgrade_mode == "self_upgrade" and plan.matched_platform == "linux-x64"
+    if current == "0.6.13":
+        assert plan.upgrade_mode == "manual" and plan.manual_command and "旧版 systemd" in plan.reason
+    else:
+        assert plan.upgrade_mode == "self_upgrade" and plan.matched_platform == "linux-x64"
 
 
 def test_legacy_task_without_version_snapshot_cannot_force_downgrade(db, release):
@@ -192,7 +241,8 @@ def test_upgrade_snapshot_excludes_unrelated_runtime_fields(db, release):
     assert payload["platform"] == "linux-x64-glibc2.31"
     assert payload["agent_platform"]["arch"] == "x64"
     assert "network_interfaces" not in payload["agent_platform"]
-    assert payload["current_version"] == "0.6.34"
+    assert payload["current_version"] == "0.7.0"
+    assert "install_path" not in payload and "service_name" not in payload
     assert payload["force"] is False
     [claimed] = poll(db, platform={**UPGRADE_PLATFORM, "arch": "amd64", "kernel_version": "6.8"})
     assert claimed.id == task.id and claimed.payload == payload
@@ -240,7 +290,7 @@ def test_poll_never_dispatches_an_obsolete_upgrade_and_other_work_can_continue(d
     assert node.agent_update_status == "failed" and node.agent_last_error
 
 
-@pytest.mark.parametrize("version", ["0.7.0", "0.8.0"])
+@pytest.mark.parametrize("version", [TARGET, "0.8.0"])
 def test_explicit_force_remains_valid_only_for_the_approved_current_version(db, release, version):
     db.get(models.Node, 1).agent_version = version
     db.commit()

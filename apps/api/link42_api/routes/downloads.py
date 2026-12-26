@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session
 
 from .. import schemas
 from ..agent_releases import (
+    compatible_release_protocol,
     load_agent_release_manifest,
     resolve_agent_release_asset_path,
 )
@@ -56,6 +57,17 @@ def download_install_script(script_name: str) -> FileResponse:
     raise HTTPException(status_code=404, detail="install script not found")
 
 
+def _download_release(version: str | None) -> dict:
+    manifest = load_agent_release_manifest()
+    selected = manifest.get("latest") if version in {None, "latest"} else version
+    release = (manifest.get("releases") or {}).get(selected)
+    if not isinstance(release, dict):
+        raise HTTPException(status_code=404, detail="agent release not found")
+    if not compatible_release_protocol(release):
+        raise HTTPException(status_code=409, detail="incompatible agent release protocol")
+    return release
+
+
 @router.get("/res/link42/{filename}", include_in_schema=False)
 @router.get("/res/link42/{version}/{filename}", include_in_schema=False)
 def download_install_asset(filename: str, version: str | None = None) -> Response:
@@ -69,10 +81,8 @@ def download_install_asset(filename: str, version: str | None = None) -> Respons
     }.get(asset_name)
     if platform is None:
         raise HTTPException(status_code=404, detail="agent release asset not found")
-    manifest = load_agent_release_manifest()
-    selected_version = manifest.get("latest") if version in {None, "latest"} else version
-    release = (manifest.get("releases") or {}).get(selected_version)
-    asset = (release.get("assets") or {}).get(platform) if isinstance(release, dict) else None
+    release = _download_release(version)
+    asset = (release.get("assets") or {}).get(platform)
     if not isinstance(asset, dict):
         raise HTTPException(status_code=404, detail="agent release asset not found")
     path = resolve_agent_release_asset_path(asset)
@@ -107,10 +117,7 @@ def list_agent_releases() -> schemas.AgentReleaseManifest:
 def download_agent_release(version: str, platform: str) -> FileResponse:
     """Agent 下载匹配平台的版本化二进制。"""
 
-    manifest = load_agent_release_manifest()
-    release = (manifest.get("releases") or {}).get(version)
-    if not isinstance(release, dict):
-        raise HTTPException(status_code=404, detail="agent release not found")
+    release = _download_release(version)
     asset = (release.get("assets") or {}).get(platform)
     if not isinstance(asset, dict):
         raise HTTPException(status_code=404, detail="agent release asset not found")
@@ -122,10 +129,7 @@ def download_agent_release(version: str, platform: str) -> FileResponse:
 def agent_release_sha256(version: str, platform: str) -> dict[str, str]:
     """返回 Agent release asset 的 SHA256。"""
 
-    manifest = load_agent_release_manifest()
-    release = (manifest.get("releases") or {}).get(version)
-    if not isinstance(release, dict):
-        raise HTTPException(status_code=404, detail="agent release not found")
+    release = _download_release(version)
     asset = (release.get("assets") or {}).get(platform)
     if not isinstance(asset, dict) or not asset.get("sha256"):
         raise HTTPException(status_code=404, detail="agent release asset not found")
