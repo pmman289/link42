@@ -317,7 +317,10 @@ def test_normal_restart_never_redeploys_the_successful_side(db):
     left, _ = create(db, "mimic")
     for task in queue(db, 1).values():
         task.status = "succeeded"
-    db.get(models.WireGuardInterface, left).runtime_status = "running"
+        db.flush()
+        apply_task_outcome(db, task)
+    successful = db.get(models.WireGuardInterface, left)
+    assert successful.runtime_status == "running" and successful.extras["node_config_owned"] is True
     db.commit()
     main.stop_managed_link(left, db)
     finish_stop(db)

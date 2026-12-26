@@ -11,7 +11,7 @@ from typing import NamedTuple
 
 from link42_common.agent_protocol import AGENT_MUTATING_TASKS, AGENT_TASK_PAYLOAD_LIMIT
 from link42_common.connection_types import (
-    GRE_START_WITH_CONFIG, GRE_TASKS, WIREGUARD_FILE_GUARD, WIREGUARD_SAFE_RENAME, WIREGUARD_TASKS,
+    GRE_START_WITH_CONFIG, GRE_TASKS,
 )
 from link42_common.time import utc_now
 from sqlalchemy import case, func, literal, select, update
@@ -20,11 +20,12 @@ from sqlalchemy.orm import Bundle, Session
 
 from . import models
 from .agent_releases import agent_upgrade_snapshot_error
+from .connection_state import GUARDED_WRITES
 from .database import transaction_savepoint
 from .database_results import affected_rows
 from .looking_glass_permissions import cancel_unauthorized_queries
 from .node_runtime import node_supports_mimic_platform, node_uses_openwrt_uci, parse_version
-from .task_identity import config_identity, task_dependency_id, task_targets
+from .task_identity import ConfigTarget, candidate_target, config_identity, legacy_document, task_dependency_id, task_targets
 from .task_lifecycle import (
     fail_active_task,
     is_task_ready_for_poll,
@@ -32,12 +33,11 @@ from .task_lifecycle import (
     update_change_plan_task_status,
 )
 from .upgrade_progress import WAITING_FOR_RESTART
+from .wireguard_ownership import guard_error
 
 logger = logging.getLogger("link42.api.tasks")
 # 单任务最大体积与 Agent 的有界响应读取上限配合。
 MAX_AGENT_TASK_PAYLOAD_BYTES = AGENT_TASK_PAYLOAD_LIMIT
-# 任务调度共用配置实例类型，不以可重用的数字主键作为唯一身份。
-ConfigTarget = models.WireGuardInterface | models.ConnectionEndpoint
 
 
 def find_config_task(
@@ -48,14 +48,13 @@ def find_config_task(
 ) -> models.AgentTask | None:
     """同时核对节点、配置和实例标识，旧实例尚未执行的清理任务不能被新配置复用。"""
 
-    field = "interface_id" if isinstance(target, models.WireGuardInterface) else "connection_endpoint_id"
     query = (
         select(models.AgentTask)
         .where(
             models.AgentTask.node_id == target.node_id,
             models.AgentTask.type.in_(types),
             models.AgentTask.status.in_(statuses),
-            models.AgentTask.payload[field].as_integer() == target.id,
+            candidate_target(db, target),
         )
         .order_by(models.AgentTask.id.desc())
         .execution_options(populate_existing=True, yield_per=16)
@@ -68,13 +67,12 @@ def cancel_pending_config_tasks(
 ) -> int:
     """按配置实例和节点取消待执行任务，领取已成功的任务由后续停止等待。"""
 
-    field = "interface_id" if isinstance(target, models.WireGuardInterface) else "connection_endpoint_id"
     candidates = db.scalars(
         select(models.AgentTask).where(
             models.AgentTask.node_id == target.node_id,
             models.AgentTask.type.in_(types),
             models.AgentTask.status == "pending",
-            models.AgentTask.payload[field].as_integer() == target.id,
+            candidate_target(db, target),
         )
     )
     tasks = [task for task in candidates if task_targets(task, target)]
@@ -169,6 +167,7 @@ class _Candidate(NamedTuple):
     type: str
     priority: int
     queue: str
+    bound: bool
 
 
 def prefetch_task_candidates(db: Session, node_id: int, page_size: int) -> Iterator[list[_Candidate]]:
@@ -176,7 +175,16 @@ def prefetch_task_candidates(db: Session, node_id: int, page_size: int) -> Itera
 
     task = models.AgentTask
     order = (task.queue == "query", task.priority, task.id)
-    columns: Bundle[tuple[int, str, int, str]] = Bundle("candidate", task.id, task.type, task.priority, task.queue)
+    # 绑定配置实例的写入在节点撤回能力后必须结案，不能日后自动重放。
+    # 旧的无目标探测任务仍可等候能力协商，不读出这些任务的配置正文。
+    bound = (
+        task.dedup_key.is_not(None) | task.change_plan_id.is_not(None)
+        | task.payload["config_identity"].as_string().is_not(None)
+        | task.payload["ipam_owner"].as_string().is_not(None) | legacy_document(db, task)
+    )
+    columns: Bundle[tuple[int, str, int, str, bool]] = Bundle(
+        "candidate", task.id, task.type, task.priority, task.queue, bound,
+    )
     query = (
         select(columns)
         .where(task.node_id == node_id, task.status == "pending")
@@ -227,13 +235,10 @@ def _snapshot_error(db: Session, node: models.Node, task: models.AgentTask) -> s
         return agent_upgrade_snapshot_error(db, node, task)
     payload = task.payload
     capabilities = node.agent_capabilities or []
-    if "expected_config_sha256" in payload and (
-        WIREGUARD_FILE_GUARD not in capabilities or node_uses_openwrt_uci(node)
-    ):
-        return "agent no longer supports WireGuard file checks"
-    if task.type == WIREGUARD_TASKS.apply_config:
-        if payload.get("rename_with_rollback") is True and WIREGUARD_SAFE_RENAME not in capabilities:
-            return "agent no longer supports WireGuard rename rollback"
+    if task.type in GUARDED_WRITES:
+        return guard_error(node, payload)
+    if "requires_uci_backend" in payload and payload["requires_uci_backend"] != node_uses_openwrt_uci(node):
+        return "connection backend changed"
     if (
         task.type in (GRE_TASKS.stop, GRE_TASKS.status) and payload.get("previous_interface_name")
         and payload.get("previous_control_separate") is not True and parse_version(node.agent_version) < (0, 7, 0)
@@ -346,7 +351,11 @@ def claim_ready_tasks(
         # 升级、安装还会在节点上显示排队状态。基础能力消失时也要结束这些任务。
         eligible = {
             item.id: (item.type, item.queue, item.priority)
-            for item in page if supported_types[item.type] or item.type in {"agent.self_upgrade", "middleware.install"}
+            for item in page if (
+                supported_types[item.type] or item.type in {"agent.self_upgrade", "middleware.install"}
+                or (item.bound and item.type in AGENT_MUTATING_TASKS
+                    and item.type.startswith(("wireguard.", "gre.", "middleware.")))
+            )
         }
         if not eligible:
             continue

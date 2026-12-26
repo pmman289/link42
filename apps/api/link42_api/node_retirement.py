@@ -12,16 +12,20 @@ from sqlalchemy.orm import Session, joinedload, load_only, selectinload
 from . import models, schemas
 from .middleware_deployment import detach_middleware
 from .monitoring import delete_link_monitors_where
+from .task_identity import legacy_plan_ids
 
 
 def cancel_node_plans(db: Session, node_id: int, interface_ids: list[int]) -> None:
     """在移除节点及任务之前取消尚未完成的计划，避免复用 ID 后误部署。"""
 
     plan = models.ChangePlan
+    statuses = ["draft", "confirmed"]
+    legacy = legacy_plan_ids(db, statuses, set(interface_ids), node_id=node_id)
     db.execute(
         update(plan).where(
-            plan.status.in_(["draft", "confirmed"]),
+            plan.status.in_(statuses),
             or_(
+                plan.id.in_(legacy),
                 plan.payload["task_payload"]["interface_id"].as_integer().in_(interface_ids),
                 plan.payload["task_payload"]["node_id"].as_integer() == node_id,
                 plan.id.in_(select(models.AgentTask.change_plan_id).where(models.AgentTask.node_id == node_id)),
@@ -43,11 +47,18 @@ class NodeRetirement:
             select(wg.id, wg.name).where(wg.node_id == node.id).order_by(wg.id)
         ).all()
         self.interface_ids = [row.id for row in interfaces]
-        # 老库的对端可能只填了两个外键之一。
+        # 老库可能只在离线端记录对端接口。仅恢复没有其他归属的托管 Peer。
+        reverse = select(peer.peer_interface_id).where(
+            peer.interface_id.in_(self.interface_ids), peer.peer_interface_id.is_not(None),
+        ).correlate(None)
         self.remote_peers = db.scalars(
             select(peer).where(
                 peer.interface_id.not_in(self.interface_ids),
-                or_(peer.peer_node_id == node.id, peer.peer_interface_id.in_(self.interface_ids)),
+                or_(
+                    peer.peer_node_id == node.id, peer.peer_interface_id.in_(self.interface_ids),
+                    (peer.peer_interface_id.is_(None) & peer.peer_node_id.is_(None)
+                     & (peer.source == "managed-node") & peer.interface_id.in_(reverse)),
+                ),
             ).options(
                 load_only(peer.interface_id, peer.peer_interface_id, peer.peer_node_id, peer.source),
                 joinedload(peer.interface).load_only(wg.node_id, wg.source, wg.extras),

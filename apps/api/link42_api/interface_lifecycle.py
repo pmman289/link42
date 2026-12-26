@@ -107,6 +107,12 @@ def record_rename(db: Session, target: ConfigTarget, next_name: str) -> None:
         tasks = GRE_TASKS
         manual = undeployed = False
     if current == next_name:
+        if (
+            isinstance(target, models.WireGuardInterface) and _previous_name(target.extras)
+            and find_config_task(db, target, [tasks.apply_config], ["running"])
+        ):
+            # 后续编辑不能重放正在执行的改名，也不能假定改名一定会成功。
+            raise HTTPException(status_code=409, detail="a deployment is already active for this interface")
         return
     if isinstance(target, models.WireGuardInterface) and (target.extras or {}).get("replacing_import"):
         raise HTTPException(status_code=409, detail="complete the imported replacement before renaming")

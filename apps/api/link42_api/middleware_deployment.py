@@ -10,10 +10,12 @@ from . import models
 from .node_runtime import (
     json_object,
     node_supports_mimic_platform,
+    node_uses_openwrt_uci,
     parse_kernel_major_minor as parse_kernel_major_minor,
     require_online_node,
     require_task_supported,
 )
+from .task_identity import task_targets
 from .task_queue import cancel_pending_config_tasks, find_config_task
 from .wireguard_middleware import (
     managed_link_middleware,
@@ -120,16 +122,22 @@ def enqueue_middleware_tasks(
 
 
 def enqueue_middleware_stops(
-    db: Session, middleware: dict, local: models.WireGuardInterface, peer: models.WireGuardInterface,
-    *, keep_pending_apply: bool = False,
+    db: Session, middleware: dict | None, local: models.WireGuardInterface, peer: models.WireGuardInterface,
 ) -> dict[int, int]:
     """在旧部署任务结束后停止对应的实际实例。"""
 
     tails = {}
+    for item in (local, peer):
+        cleanup = resume_middleware_cleanup(db, item)
+        if cleanup is not None:
+            if middleware:
+                cancel_pending_config_tasks(
+                    db, item, middleware_deployment_types(middleware["type"]), "middleware transition stopped",
+                )
+            tails[item.node_id] = cleanup
     for interface, task_type, payload in middleware_task_payloads(middleware, local, peer, "stop"):
-        tails[interface.node_id] = _enqueue_middleware_stop(
-            db, interface, task_type, payload, keep_pending_apply=keep_pending_apply,
-        )
+        if interface.node_id not in tails:
+            tails[interface.node_id] = _enqueue_middleware_stop(db, interface, task_type, payload)
     return tails
 
 
@@ -164,6 +172,47 @@ def _instance_fields(value: object) -> dict[str, str]:
     raise HTTPException(status_code=409, detail="invalid middleware instance")
 
 
+def _queue_removal(
+    db: Session, interface: models.WireGuardInterface, binding: dict[str, str], *, keep_pending_apply: bool = False,
+) -> int:
+    """将旧实例的删除与具体配置绑定。只有确认删除成功，才能放行新服务。"""
+
+    plugin = binding["plugin"]
+    stop = _enqueue_middleware_stop(
+        db, interface, f"middleware.{plugin}.stop", binding, keep_pending_apply=keep_pending_apply,
+    )
+    _, cleanup = enqueue_interface_task_once_with_task(
+        db, interface, f"middleware.{plugin}.delete", {**binding, **_after(stop, cleanup=True)},
+    )
+    interface.extras = {**json_object(interface.extras), "middleware_cleanup_id": cleanup.id}
+    return cleanup.id
+
+
+def resume_middleware_cleanup(db: Session, interface: models.WireGuardInterface) -> int | None:
+    """配置已切到另一服务，重试仍须依据之前明确选择删除的实例。"""
+
+    task_id = json_object(interface.extras).get("middleware_cleanup_id")
+    if task_id is None:
+        return None
+    original = db.get(models.AgentTask, task_id) if type(task_id) is int and 0 < task_id < 2**63 else None
+    if (
+        original is None or not task_targets(original, interface)
+        or original.type not in {"middleware.udp2raw.delete", "middleware.mimic.delete"}
+        or original.payload.get("config_identity") is None
+    ):
+        raise HTTPException(status_code=409, detail="invalid middleware instance")
+    if original.status == "succeeded":
+        return None
+    if original.status in ("pending", "running"):
+        return original.id
+    binding = _instance_fields(original.payload)
+    if original.type != f"middleware.{binding['plugin']}.delete" or original.status not in ("failed", "cancelled"):
+        raise HTTPException(status_code=409, detail="invalid middleware instance")
+    if original.payload.get("requires_uci_backend") != node_uses_openwrt_uci(db.get(models.Node, interface.node_id)):
+        raise HTTPException(status_code=409, detail="connection backend changed")
+    return _queue_removal(db, interface, binding)
+
+
 def detach_middleware(
     db: Session, interface: models.WireGuardInterface, removed: models.WireGuardInterface | None,
 ) -> None:
@@ -195,6 +244,9 @@ def _retained_middleware(interface: models.WireGuardInterface) -> dict[str, str]
 def enqueue_retained_middleware_start(db: Session, interface: models.WireGuardInterface) -> int | None:
     """管理员显式重启保留端时，先恢复它原有的代理实例。"""
 
+    cleanup = resume_middleware_cleanup(db, interface)
+    if cleanup is not None:
+        return cleanup
     target = _retained_middleware(interface)
     if not target:
         return None
@@ -205,6 +257,9 @@ def enqueue_retained_middleware_start(db: Session, interface: models.WireGuardIn
 def enqueue_retained_middleware_stop(db: Session, interface: models.WireGuardInterface) -> int | None:
     """停止保留端时撤销尚未领取的代理部署，并等接口停止后再停代理。"""
 
+    cleanup = resume_middleware_cleanup(db, interface)
+    if cleanup is not None:
+        return cleanup
     target = _retained_middleware(interface)
     if not target:
         return None
@@ -219,6 +274,10 @@ def enqueue_retained_middleware_cleanup(
 ) -> int | None:
     """只删除记录时保留节点文件，明确要求同步清理时先停再删。"""
 
+    if delete_node_config:
+        cleanup_id = resume_middleware_cleanup(db, interface)
+        if cleanup_id is not None:
+            return cleanup_id
     target = _retained_middleware(interface)
     if not target:
         return None
@@ -226,11 +285,7 @@ def enqueue_retained_middleware_cleanup(
     if not delete_node_config:
         cancel_pending_config_tasks(db, interface, middleware_deployment_types(plugin), "interface deleted")
         return None
-    stop = _enqueue_middleware_stop(db, interface, f"middleware.{plugin}.stop", target)
-    _, cleanup = enqueue_interface_task_once_with_task(
-        db, interface, f"middleware.{plugin}.delete", {**target, **_after(stop, cleanup=True)},
-    )
-    return cleanup.id
+    return _queue_removal(db, interface, target)
 
 
 def enqueue_middleware_cleanup_tasks(
@@ -245,10 +300,21 @@ def enqueue_middleware_cleanup_tasks(
     interfaces = (local_interface, peer_interface)
     old = middleware_task_payloads(old_middleware, *interfaces, "delete")
     new = middleware_task_payloads(new_middleware, *interfaces, "delete")
+    tails: dict[int, int] = {}
+    for interface in interfaces:
+        waiting = resume_middleware_cleanup(db, interface)
+        if waiting is not None:
+            # 上次切换尚未完成，新服务还没有获得运行许可。
+            tails[interface.node_id] = waiting
+            if old_middleware and (not new_middleware or old_middleware["type"] != new_middleware["type"]):
+                cancel_pending_config_tasks(
+                    db, interface, middleware_deployment_types(old_middleware["type"]), "middleware transition replaced",
+                )
     if not old_middleware or old == new:
-        # 多次编辑可能比 Agent 领取更快，后续部署仍需等待已排队的清理。
-        tails = {}
         for interface in interfaces:
+            if interface.node_id in tails:
+                continue
+            # 兼容未记录旧实例 ID 时已经排队的清理。
             cleanup = find_config_task(
                 db, interface, ["middleware.udp2raw.delete", "middleware.mimic.delete"], ["pending", "running"],
             )
@@ -257,10 +323,7 @@ def enqueue_middleware_cleanup_tasks(
         return tails
 
     same_type = bool(new_middleware and old_middleware.get("type") == new_middleware.get("type"))
-    tails = enqueue_middleware_stops(db, old_middleware, *interfaces, keep_pending_apply=same_type)
-    for interface, task_type, payload in old:
-        _, delete_task = enqueue_interface_task_once_with_task(
-            db, interface, task_type, {**payload, **_after(tails[interface.node_id], cleanup=True)},
-        )
-        tails[interface.node_id] = delete_task.id
+    for interface, _, payload in old:
+        if interface.node_id not in tails:
+            tails[interface.node_id] = _queue_removal(db, interface, _instance_fields(payload), keep_pending_apply=same_type)
     return tails

@@ -31,12 +31,14 @@ from ..managed_deployment import (
 from ..middleware_deployment import (
     enqueue_middleware_cleanup_tasks,
     enqueue_middleware_stops,
+    resume_middleware_cleanup,
 )
 from ..monitoring import delete_link_monitors_where
 from ..node_runtime import require_online_node
 from ..revisions import HttpResponse, RevisionHeader, check_revision, set_revision, wireguard_revision
 from ..schemas.validation import PathId
 from ..task_queue import cancel_pending_config_tasks, find_config_task
+from ..wireguard_ownership import legacy_rename_supported
 from ..wireguard_configs import (
     get_managed_link_bundle,
     get_unique_peer,
@@ -169,12 +171,15 @@ def create_managed_link(
         capabilities = set(nodes[target.node_id].agent_capabilities or [])
         guarded = WIREGUARD_FILE_GUARD in capabilities
         rename = replaced.name != target.name
+        legacy = rename and legacy_rename_supported(nodes[target.node_id])
         if guarded and not replaced.deployed_config:
             raise HTTPException(status_code=409, detail="import source has changed or is missing")
-        if not rename or (guarded and WIREGUARD_SAFE_RENAME in capabilities):
+        if not rename or legacy or (guarded and WIREGUARD_SAFE_RENAME in capabilities):
             target.deployed_config = replaced.deployed_config
-            if guarded:
+            if guarded or legacy:
                 set_extra_value(target, "replacing_import", True)
+            if legacy:
+                set_extra_value(target, "legacy_replacement", True)
             if rename:
                 set_extra_value(target, "previous_interface_name", replaced.name)
             release_observation(db, replaced)
@@ -386,17 +391,25 @@ def start_managed_link(
         latest = find_config_task(
             db, interface, [WIREGUARD_TASKS.apply_config], ["pending", "running", "succeeded", "failed", "cancelled"],
         )
-        if latest is not None and latest.status in {"cancelled", "failed"}:
+        if (latest is not None and latest.status in {"cancelled", "failed"}) or (
+            (latest is None or latest.status == "succeeded") and (interface.extras or {}).get("node_config_owned") is False
+        ):
             # 上次部署中断时，节点可能没有文件，或仍保留旧端口和代理配置。
             redeploy.add(interface.node_id)
         elif latest is None or latest.status == "succeeded":
             restart.add(interface.node_id)
     if redeploy:
+        cleanup = {}
+        for interface in (local_interface, peer_interface):
+            if interface.node_id in redeploy:
+                tail = resume_middleware_cleanup(db, interface)
+                if tail is not None:
+                    cleanup[interface.node_id] = tail
         local_host, local_port = managed_endpoint(local_interface, peer_peer, middleware, "local")
         peer_host, peer_port = managed_endpoint(peer_interface, local_peer, middleware, "peer")
         enqueue_managed_deployment(
             db, middleware, local_interface, peer_interface, local_host, peer_host,
-            local_port, peer_port, {}, only_nodes=redeploy,
+            local_port, peer_port, cleanup, only_nodes=redeploy,
         )
 
     before_start = {}
@@ -426,8 +439,7 @@ def stop_managed_link(
     middleware = oriented_middleware(db, local_interface, peer_interface)
     for interface in (local_interface, peer_interface):
         queue_interface_stop(db, interface)
-    if middleware:
-        enqueue_middleware_stops(db, middleware, local_interface, peer_interface)
+    enqueue_middleware_stops(db, middleware, local_interface, peer_interface)
     db.commit()
     return managed_link_view(db, local_interface, peer_interface, local_peer, peer_peer)
 
@@ -450,7 +462,7 @@ def delete_managed_link(
         require_stopped_for_delete(db, interface)
     middleware = oriented_middleware(db, local_interface, peer_interface)
     prerequisites = {}
-    if middleware and delete_node_config:
+    if delete_node_config:
         prerequisites = enqueue_middleware_cleanup_tasks(db, middleware, None, local_interface, peer_interface)
     for interface in (local_interface, peer_interface):
         cancel_pending_interface_deployment_tasks(db, interface)

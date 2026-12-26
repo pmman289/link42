@@ -16,10 +16,10 @@ from sqlalchemy import and_, delete, func, or_, select, update
 from sqlalchemy.orm import Session
 
 from . import models
-from .connection_state import apply_connection_result, wireguard_rename_confirmed
+from .connection_state import GUARDED_WRITES, apply_connection_result, owns_wireguard_config, wireguard_rename_confirmed
 from .database_results import affected_rows
 from .looking_glass_queries import refresh_looking_glass_query_from_task
-from .task_identity import task_dependency_id
+from .task_identity import task_dependency_id, task_targets
 
 logger = logging.getLogger("link42.api.tasks")
 # 保留长耗时安装、升级等任务的执行窗口。
@@ -401,12 +401,24 @@ def is_task_ready_for_poll(
                 select(models.AgentTask.payload).where(models.AgentTask.id == dependency_id)
             )
             source = original if isinstance(original, dict) else {}
-            if (
-                source.get("rename_with_rollback") is True
-                and source.get("config_identity") and source["config_identity"] == task_payload.get("config_identity")
-                and source.get("previous_interface_name")
-            ):
-                task.payload = {**task_payload, "interface_name": source["previous_interface_name"]}
+            interface_id = task_payload.get("interface_id")
+            if type(interface_id) is int and 0 < interface_id < 2**63:
+                target = db.get(models.WireGuardInterface, interface_id)
+                if target is not None and (not task_targets(task, target) or not owns_wireguard_config(target)):
+                    return fail_dependency({"error": "failed deployment does not own this WireGuard interface"})
+            if source.get("expected_config_sha256") == "absent" or source.get("uci_ownership") == "absent":
+                return fail_dependency({"error": "failed deployment does not own this WireGuard interface"})
+            if source.get("config_identity") and source["config_identity"] == task_payload.get("config_identity"):
+                fallback = dict(task_payload)
+                if (
+                    (source.get("rename_with_rollback") is True or source.get("legacy_rename_after_apply") is True)
+                    and source.get("previous_interface_name")
+                ):
+                    fallback["interface_name"] = source["previous_interface_name"]
+                for key in ("expected_config_sha256", "uci_ownership"):
+                    if key in source:
+                        fallback[key] = source[key]
+                task.payload = fallback
         return True
     if dependency.status in {"failed", "cancelled"}:
         result = {
@@ -451,7 +463,12 @@ def normalize_agent_task_report(
 
     if status != "succeeded":
         return status, result
-    if task.type in AGENT_MUTATING_TASKS and result.get("dry_run") is True:
+    # 0.6.28 的 GRE 删除任务只在子命令上标出演练，外层仍会回报 succeeded。
+    nested_dry_run = task.type == GRE_TASKS.delete_config and any(
+        isinstance(part, dict) and part.get("dry_run") is True
+        for part in (result.get(name) for name in ("stop", "previous_stop", "previous_config"))
+    )
+    if task.type in AGENT_MUTATING_TASKS and (result.get("dry_run") is True or nested_dry_run):
         return "failed", {**result, "error_code": "dry_run", "error": "dry run did not apply changes"}
     if task.type == "agent.self_upgrade" and result.get("status") in ("failed", "rolled_back"):
         return "failed", result
@@ -459,18 +476,19 @@ def normalize_agent_task_report(
         # 旧 Agent 在校验或重载失败并回滚后仍可能上报 succeeded，保留完整的命令诊断。
         return "failed", {**result, "error": result.get("error") or "BIRD configuration was not applied"}
     payload = task.payload if isinstance(task.payload, dict) else {}
-    if (
-        task.type in (WIREGUARD_TASKS.apply_config, WIREGUARD_TASKS.delete_config)
-        and "expected_config_sha256" in payload and result.get("file_guard_verified") is not True
-    ):
-        return "failed", {**result, "error": "WireGuard file check was not confirmed"}
+    if task.type in GUARDED_WRITES:
+        if "expected_config_sha256" in payload and result.get("file_guard_verified") is not True:
+            return "failed", {**result, "error": "WireGuard file check was not confirmed"}
+        if "uci_ownership" in payload and result.get("uci_guard_verified") is not True:
+            return "failed", {**result, "error": "WireGuard UCI check was not confirmed"}
     if (
         task.type == GRE_TASKS.start and payload.get("start_with_config") is True
         and result.get("config_applied") is not True
     ):
         return "failed", {**result, "error": "GRE startup did not confirm configuration was applied"}
     if (
-        task.type == WIREGUARD_TASKS.apply_config and payload.get("rename_with_rollback") is True
+        task.type == WIREGUARD_TASKS.apply_config
+        and (payload.get("rename_with_rollback") is True or payload.get("legacy_rename_after_apply") is True)
         and not wireguard_rename_confirmed(payload, result)
     ):
         return "failed", {**result, "error": "WireGuard rename was not confirmed"}

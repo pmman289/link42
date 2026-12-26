@@ -8,18 +8,20 @@ from typing import Literal
 from uuid import uuid4
 
 from fastapi import HTTPException
-from link42_common.connection_types import GRE_TASKS, WIREGUARD_FILE_GUARD, WIREGUARD_TASKS
+from link42_common.connection_types import GRE_TASKS, WIREGUARD_TASKS
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from . import models
+from .connection_state import GUARDED_WRITES
 from .database import ensure_sqlite_transaction
 from .gre_service import split_previous_gre_control
 from .interface_lifecycle import ensure_unique_interface_name
 from .node_runtime import json_object, node_uses_openwrt_uci, require_online_node, require_task_supported
 from .task_identity import config_identity, task_dependency_id
 from .task_queue import ConfigTarget
+from .wireguard_ownership import guard_error
 
 logger = logging.getLogger("link42.api.cleanups")
 
@@ -32,7 +34,7 @@ _STEPS = {
 _CLEANUP_FIELDS = (
     "node_id", "config_identity", "interface_id", "connection_id", "connection_endpoint_id",
     "interface_name", "previous_interface_name", "expected_config_sha256", "plugin", "mode", "instance",
-    "bind_interface", "previous_control_separate",
+    "bind_interface", "previous_control_separate", "requires_uci_backend", "uci_ownership",
 )
 
 
@@ -144,12 +146,13 @@ def _retry(db: Session, item: models.ConnectionCleanup, task: models.AgentTask) 
     steps = _retry_steps(db, item, task)
     for source in steps:
         require_task_supported(node, source.type)
-        if "expected_config_sha256" in source.payload and WIREGUARD_FILE_GUARD not in (node.agent_capabilities or []):
-            raise HTTPException(status_code=409, detail="agent no longer supports WireGuard file checks")
+        if source.type in GUARDED_WRITES and (issue := guard_error(node, source.payload)):
+            raise HTTPException(status_code=409, detail=issue)
 
     previous_id = None
     for source in steps:
         payload = {key: source.payload[key] for key in _CLEANUP_FIELDS if key in source.payload}
+        payload["requires_uci_backend"] = item.uci
         if previous_id is not None:
             payload["depends_on_task_id"] = previous_id
             if source.payload.get("continue_after_dependency_failure") is True:

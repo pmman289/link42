@@ -2,22 +2,21 @@
 
 from __future__ import annotations
 
-from hashlib import sha256
 import logging
 
 from fastapi import HTTPException
-from link42_common.connection_types import WIREGUARD_FILE_GUARD, WIREGUARD_SAFE_RENAME, WIREGUARD_TASKS
-from sqlalchemy import update
+from link42_common.connection_types import WIREGUARD_SAFE_RENAME, WIREGUARD_TASKS
+from sqlalchemy import or_, update
 from sqlalchemy.orm import Session
 
 from . import models
 from .connection_drivers import connection_driver_for_interface
-from .connection_state import set_extra_value
+from .connection_state import GUARDED_WRITES, set_extra_value
 from .import_candidates import mark_import_candidate_available_for_interface
 from .interface_lifecycle import active_interface_name, owns_wireguard_config
 from .monitoring import delete_link_monitors_where
-from .node_runtime import require_task_supported
-from .task_identity import config_identity
+from .node_runtime import node_uses_openwrt_uci, require_task_supported
+from .task_identity import config_identity, legacy_plan_ids
 from .task_lifecycle import expire_stale_running_agent_tasks
 from .task_queue import (
     cancel_pending_config_tasks,
@@ -25,6 +24,7 @@ from .task_queue import (
     find_config_task,
 )
 from .task_summary import summarize_agent_task
+from .wireguard_ownership import attach_guard, legacy_rename_supported
 
 logger = logging.getLogger(__name__)
 
@@ -127,8 +127,13 @@ def enqueue_interface_task_once_with_task(
     if node is not None:
         require_task_supported(node, task_type)
     candidate = create_interface_task(interface, task_type, payload_extra=payload_extra)
-    if node is not None and task_type in (WIREGUARD_TASKS.apply_config, WIREGUARD_TASKS.delete_config):
-        _attach_file_guard(db, node, interface, candidate.payload, deleting=task_type == WIREGUARD_TASKS.delete_config)
+    if node is not None and task_type.startswith("middleware."):
+        candidate.payload["requires_uci_backend"] = node_uses_openwrt_uci(node)
+    if node is not None and task_type in GUARDED_WRITES:
+        running = None
+        if task_type in (WIREGUARD_TASKS.apply_config, WIREGUARD_TASKS.stop):
+            running = get_interface_task(db, interface.id, WIREGUARD_TASKS.apply_config, ["running"])
+        attach_guard(node, interface, candidate.payload, after_apply=running)
     changed, task = enqueue_config_task(
         db, interface, candidate, pending_task,
         update_pending_payload=update_pending_payload,
@@ -139,27 +144,6 @@ def enqueue_interface_task_once_with_task(
     return changed, task
 
 
-def _attach_file_guard(
-    db: Session, node: models.Node, interface: models.WireGuardInterface, payload: dict, *, deleting: bool = False,
-) -> None:
-    """只允许替换核对过的文件。首次部署须确认目标名尚未在节点上被占用。"""
-
-    if WIREGUARD_FILE_GUARD not in (node.agent_capabilities or []):
-        if (interface.extras or {}).get("replacing_import"):
-            raise HTTPException(status_code=409, detail="agent no longer supports WireGuard file checks")
-        return
-    expected = interface.deployed_config
-    if not deleting:
-        running = get_interface_task(db, interface.id, WIREGUARD_TASKS.apply_config, ["running"])
-        if running is not None:
-            # 同名编辑排在执行中的部署之后。前序未成功时依赖处理会阻止该任务。
-            expected = running.payload.get("config")
-    if expected:
-        payload["expected_config_sha256"] = sha256(expected.encode("utf-8")).hexdigest()
-    elif not deleting:
-        payload["expected_config_sha256"] = "absent"
-
-
 def cancel_pending_interface_deployment_tasks(db: Session, interface: models.WireGuardInterface) -> int:
     """撤销同一配置实例的部署，包括旧 Agent 改名时尚未领取的前置清理。"""
 
@@ -168,6 +152,10 @@ def cancel_pending_interface_deployment_tasks(db: Session, interface: models.Wir
     previous = active_interface_name(interface)
     if previous != interface.name:
         cleanup = find_config_task(db, interface, [tasks.delete_config], ["pending"])
+        if cleanup is None:
+            stop = find_config_task(db, interface, [tasks.stop], ["pending"])
+            if stop is not None and stop.payload.get("legacy_rename_after_apply") is True:
+                types.append(tasks.stop)
         if cleanup is not None and cleanup.payload.get("interface_name") == previous:
             # 原 stop 可能依赖也将被撤销的中间层部署。后续按实际运行名独立排队停止。
             types.extend([tasks.stop, tasks.delete_config])
@@ -218,7 +206,8 @@ def queue_interface_stop(db: Session, interface: models.WireGuardInterface) -> N
         name = running.payload.get("interface_name") or name
     running_id = running.id if running else None
     enqueue_interface_task_once_with_task(
-        db, interface, WIREGUARD_TASKS.stop, {"interface_name": name, **_after(running_id, cleanup=True)},
+        db, interface, WIREGUARD_TASKS.stop,
+        {"interface_name": name, **_after(running_id, cleanup=owns_wireguard_config(interface))},
         update_pending_payload=running_id is not None,
     )
     interface.runtime_status = "stopping"
@@ -241,7 +230,10 @@ def cancel_draft_interface_change_plans(db: Session, interface_id: int) -> None:
         update(models.ChangePlan)
         .where(
             models.ChangePlan.status == "draft",
-            models.ChangePlan.payload["task_payload"]["interface_id"].as_integer() == interface_id,
+            or_(
+                models.ChangePlan.payload["task_payload"]["interface_id"].as_integer() == interface_id,
+                models.ChangePlan.id.in_(legacy_plan_ids(db, ["draft"], {interface_id})),
+            ),
         )
         .values(status="cancelled")
         .execution_options(synchronize_session="fetch")
@@ -280,10 +272,11 @@ def enqueue_apply_config(
                 payload_extra={**payload, "rename_with_rollback": True, **_after(after)},
                 update_pending_payload=True, queue_after_running=True,
             )
-        if (interface.extras or {}).get("replacing_import"):
+        legacy = legacy_rename_supported(node)
+        if (interface.extras or {}).get("replacing_import") and not legacy:
             raise HTTPException(status_code=409, detail="agent no longer supports WireGuard file checks")
         logger.info(
-            "接口改名部署将先清理旧接口 node_id=%s interface_id=%s previous=%s current=%s",
+            "接口改名部署将先停止旧接口 node_id=%s interface_id=%s previous=%s current=%s",
             interface.node_id,
             interface.id,
             previous_interface_name,
@@ -296,6 +289,8 @@ def enqueue_apply_config(
             "interface rename cleanup must run before apply_config",
         )
         previous_payload = {"interface_name": previous_interface_name, **_after(after)}
+        if legacy:
+            previous_payload["legacy_rename_after_apply"] = True
         _, stop_task = enqueue_interface_task_once_with_task(
             db,
             interface,
@@ -303,18 +298,15 @@ def enqueue_apply_config(
             payload_extra=previous_payload,
             update_pending_payload=True,
         )
-        delete_payload = dict(previous_payload)
-        if stop_task is not None:
-            delete_payload["depends_on_task_id"] = stop_task.id
-        _, delete_task = enqueue_interface_task_once_with_task(
-            db,
-            interface,
-            driver.tasks.delete_config,
-            payload_extra=delete_payload,
-            update_pending_payload=True,
-        )
         apply_payload = driver.build_apply_payload(interface, enable_on_boot=enable_on_boot)
-        if delete_task is not None:
+        if legacy:
+            apply_payload.update(legacy_rename_after_apply=True, depends_on_task_id=stop_task.id)
+        else:
+            _, delete_task = enqueue_interface_task_once_with_task(
+                db, interface, driver.tasks.delete_config,
+                payload_extra={**previous_payload, "depends_on_task_id": stop_task.id},
+                update_pending_payload=True,
+            )
             apply_payload["depends_on_task_id"] = delete_task.id
         changed, _ = enqueue_interface_task_once_with_task(
             db,
@@ -389,8 +381,8 @@ def create_change_plan_agent_tasks(
     if interface is not None:
         task_payload = {**task_payload, "config_identity": config_identity(interface)}
         node = db.get(models.Node, task_payload["node_id"])
-        if node is not None and task_type == WIREGUARD_TASKS.apply_config:
-            _attach_file_guard(db, node, interface, task_payload)
+        if node is not None and task_type in GUARDED_WRITES:
+            attach_guard(node, interface, task_payload)
         if task_payload.get("previous_interface_name") and not _owned_previous_name(interface):
             task_payload.pop("previous_interface_name")
     else:
@@ -407,15 +399,21 @@ def create_change_plan_agent_tasks(
                 )
                 db.add(task)
                 return [task]
+            legacy = legacy_rename_supported(node)
             if node is not None:
                 require_task_supported(node, driver.tasks.stop)
-                require_task_supported(node, driver.tasks.delete_config)
+                if not legacy:
+                    require_task_supported(node, driver.tasks.delete_config)
             previous_payload = {
                 "node_id": task_payload["node_id"],
                 "interface_id": interface.id,
                 "interface_name": previous_interface_name,
                 "config_identity": config_identity(interface),
             }
+            if node is not None:
+                attach_guard(node, interface, previous_payload)
+            if legacy:
+                previous_payload["legacy_rename_after_apply"] = True
             stop_task = models.AgentTask(
                 node_id=task_payload["node_id"],
                 change_plan_id=plan.id,
@@ -424,6 +422,13 @@ def create_change_plan_agent_tasks(
             )
             db.add(stop_task)
             db.flush()
+            if legacy:
+                apply_task = models.AgentTask(
+                    node_id=task_payload["node_id"], change_plan_id=plan.id, type=task_type,
+                    payload={**task_payload, "depends_on_task_id": stop_task.id, "legacy_rename_after_apply": True},
+                )
+                db.add(apply_task)
+                return [stop_task, apply_task]
             delete_task = models.AgentTask(
                 node_id=task_payload["node_id"],
                 change_plan_id=plan.id,

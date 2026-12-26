@@ -12,7 +12,9 @@ from sqlalchemy.orm import Session
 
 from . import models
 from .import_candidates import mark_import_candidate_available_for_interface
-from .task_identity import task_dependency_id, task_targets
+from .task_identity import candidate_target, payload_targets, task_dependency_id, task_targets
+
+GUARDED_WRITES = {WIREGUARD_TASKS.apply_config, WIREGUARD_TASKS.start, WIREGUARD_TASKS.stop, WIREGUARD_TASKS.delete_config}
 
 
 def _previous_name(extras: object) -> str | None:
@@ -131,13 +133,19 @@ def _gre_previous_status(
 
 def wireguard_rename_confirmed(payload: dict, result: dict) -> bool:
     cleanup = result.get("rename_cleanup")
-    return (
-        isinstance(cleanup, dict)
-        and bool(payload.get("previous_interface_name"))
-        and cleanup.get("previous_interface_name") == payload["previous_interface_name"]
-        and cleanup.get("confirmed") is True
-        and not cleanup.get("dry_run")
-    )
+    if (
+        not isinstance(cleanup, dict) or not payload.get("previous_interface_name")
+        or cleanup.get("previous_interface_name") != payload["previous_interface_name"]
+        or cleanup.get("dry_run") or cleanup.get("error")
+    ):
+        return False
+    if payload.get("legacy_rename_after_apply") is True:
+        deleted = cleanup.get("delete_config")
+        return (
+            isinstance(deleted, dict) and isinstance(deleted.get("changed"), bool)
+            and not deleted.get("dry_run") and not deleted.get("error")
+        )
+    return cleanup.get("confirmed") is True
 
 
 def should_clear_previous_interface_name(db: Session, task: models.AgentTask, result: dict) -> bool:
@@ -147,7 +155,7 @@ def should_clear_previous_interface_name(db: Session, task: models.AgentTask, re
     previous_interface_name = str(task_payload.get("previous_interface_name") or "").strip()
     if not previous_interface_name:
         return True
-    if task_payload.get("rename_with_rollback") is True:
+    if task_payload.get("rename_with_rollback") is True or task_payload.get("legacy_rename_after_apply") is True:
         return wireguard_rename_confirmed(task_payload, result)
     dependency_id = task_dependency_id(task)
     if dependency_id is not None:
@@ -169,8 +177,7 @@ def _superseded(
     """分开判断已部署快照与运行状态，后排的停止不能抹掉此前真实写入的配置。"""
 
     model = models.AgentTask
-    key = "interface_id" if isinstance(target, models.WireGuardInterface) else "connection_endpoint_id"
-    query = select(model.id).where(model.node_id == task.node_id)
+    query = select(model.payload).where(model.node_id == task.node_id)
     # 已有 pending start 可以在编辑后改为依赖更新的 apply，其 ID 可能反而更小。
     dependency = task_dependency_id(task)
     if dependency is not None:
@@ -203,9 +210,13 @@ def _superseded(
                 control, model.status.in_(statuses), model.finished_at >= start,
             ))
     # 先过滤索引列与时间窗口，避免为无关任务解析 JSON。
-    target_match = model.payload[key].as_integer() == target.id
-    exists = union_all(*(check.where(target_match) for check in checks)).exists()
-    return bool(db.scalar(select(exists)))
+    target_match = candidate_target(db, target)
+    newer = union_all(*(check.where(target_match) for check in checks))
+    if not db.scalar(select(newer.exists())):
+        return False
+    # 仅在确有候选项时按需解密。整列旧密文可能属于另一接口，ID 也可能已被复用。
+    with db.scalars(newer.execution_options(yield_per=1)) as payloads:
+        return any(payload_targets(payload, target) for payload in payloads)
 
 
 def _record_baseline(
@@ -238,6 +249,13 @@ def _record_baseline(
                 target.deployed_config = config
                 set_extra_value(target, "node_config_owned", True)
                 set_extra_value(target, "replacing_import", None)
+                set_extra_value(target, "legacy_replacement", None)
+                if "requires_uci_backend" in payload:
+                    set_extra_value(target, "deployed_on_uci", payload["requires_uci_backend"])
+                if "uci_ownership" in payload:
+                    set_extra_value(target, "uci_managed", True)
+                if "expected_config_sha256" in payload:
+                    set_extra_value(target, "file_guarded", True)
                 if target.source == "imported" and target.import_path:
                     mark_import_candidate_available_for_interface(db, target, remove=True)
                     target.import_path = None
@@ -254,7 +272,12 @@ def _record_baseline(
             and result.get("exists") is False and not result.get("config")
         ):
             config = result.get("config")
-            if isinstance(config, str):
+            if result.get("exists") is False and not config:
+                # 文件已消失，后来创建的同名文件不继承本记录的操作授权。
+                target.deployed_config = None
+                set_extra_value(target, "node_config_owned", False)
+                set_extra_value(target, "previous_interface_name", None)
+            elif isinstance(config, str):
                 target.deployed_config = config
     else:
         # 停止任务能取代运行状态，不能抹掉此前已完成的改名。排队中的写任务另有名称预留。
@@ -283,6 +306,13 @@ def apply_connection_result(db: Session, task: models.AgentTask) -> None:
 
     payload = task.payload if isinstance(task.payload, dict) else {}
     result = task.result if isinstance(task.result, dict) else {}
+    if task.type in ("middleware.udp2raw.delete", "middleware.mimic.delete") and task.status == "succeeded":
+        interface_id = payload.get("interface_id")
+        if type(interface_id) is int and 0 < interface_id < 2**63:
+            owner = db.get(models.WireGuardInterface, interface_id)
+            if owner is not None and task_targets(task, owner) and (owner.extras or {}).get("middleware_cleanup_id") == task.id:
+                set_extra_value(owner, "middleware_cleanup_id", None)
+        return
     if task.type.startswith("wireguard."):
         tasks = WIREGUARD_TASKS
         item_id = payload.get("interface_id")

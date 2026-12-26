@@ -14,7 +14,7 @@ from sqlalchemy.orm import Session, selectinload
 
 from . import models, schemas
 from .database import ensure_sqlite_transaction
-from .node_runtime import json_object, parse_version, require_task_supported
+from .node_runtime import json_object, node_uses_openwrt_uci, parse_version, require_task_supported
 from .task_identity import config_identity
 from .task_queue import (
     cancel_pending_config_tasks,
@@ -217,6 +217,8 @@ def create_connection_endpoint_task(
     payload = gre_task_payload(endpoint)
     if payload_extra:
         payload.update(payload_extra)
+    if node is not None and task_type in (GRE_TASKS.stop, GRE_TASKS.delete_config):
+        payload["requires_uci_backend"] = node_uses_openwrt_uci(node)
     pending = find_config_task(db, endpoint, [task_type], ["pending"])
     if node is not None and task_type in (GRE_TASKS.stop, GRE_TASKS.status) and payload.get("previous_interface_name"):
         # 调用方已锁定连接。重复 stop、delete 和查询都复用链尾，不得改写第一步的依赖。
