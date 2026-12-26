@@ -2,19 +2,21 @@
 
 from __future__ import annotations
 
+from hashlib import sha256
 import logging
 
 from fastapi import HTTPException
-from link42_common.connection_types import WIREGUARD_SAFE_RENAME, WIREGUARD_TASKS
+from link42_common.connection_types import WIREGUARD_FILE_GUARD, WIREGUARD_SAFE_RENAME, WIREGUARD_TASKS
 from sqlalchemy import update
 from sqlalchemy.orm import Session
 
 from . import models
 from .connection_drivers import connection_driver_for_interface
+from .connection_state import set_extra_value
 from .import_candidates import mark_import_candidate_available_for_interface
-from .interface_lifecycle import active_interface_name
+from .interface_lifecycle import active_interface_name, owns_wireguard_config
 from .monitoring import delete_link_monitors_where
-from .node_runtime import json_object, require_task_supported
+from .node_runtime import require_task_supported
 from .task_identity import config_identity
 from .task_lifecycle import expire_stale_running_agent_tasks
 from .task_queue import (
@@ -124,8 +126,11 @@ def enqueue_interface_task_once_with_task(
     node = db.get(models.Node, interface.node_id)
     if node is not None:
         require_task_supported(node, task_type)
+    candidate = create_interface_task(interface, task_type, payload_extra=payload_extra)
+    if node is not None and task_type in (WIREGUARD_TASKS.apply_config, WIREGUARD_TASKS.delete_config):
+        _attach_file_guard(db, node, interface, candidate.payload, deleting=task_type == WIREGUARD_TASKS.delete_config)
     changed, task = enqueue_config_task(
-        db, interface, create_interface_task(interface, task_type, payload_extra=payload_extra), pending_task,
+        db, interface, candidate, pending_task,
         update_pending_payload=update_pending_payload,
         queue_after_running=queue_after_running,
     )
@@ -134,12 +139,40 @@ def enqueue_interface_task_once_with_task(
     return changed, task
 
 
+def _attach_file_guard(
+    db: Session, node: models.Node, interface: models.WireGuardInterface, payload: dict, *, deleting: bool = False,
+) -> None:
+    """只允许替换核对过的文件。首次部署须确认目标名尚未在节点上被占用。"""
+
+    if WIREGUARD_FILE_GUARD not in (node.agent_capabilities or []):
+        if (interface.extras or {}).get("replacing_import"):
+            raise HTTPException(status_code=409, detail="agent no longer supports WireGuard file checks")
+        return
+    expected = interface.deployed_config
+    if not deleting:
+        running = get_interface_task(db, interface.id, WIREGUARD_TASKS.apply_config, ["running"])
+        if running is not None:
+            # 同名编辑排在执行中的部署之后。前序未成功时依赖处理会阻止该任务。
+            expected = running.payload.get("config")
+    if expected:
+        payload["expected_config_sha256"] = sha256(expected.encode("utf-8")).hexdigest()
+    elif not deleting:
+        payload["expected_config_sha256"] = "absent"
+
+
 def cancel_pending_interface_deployment_tasks(db: Session, interface: models.WireGuardInterface) -> int:
-    """停止或删除时取消接口尚未领取的 apply/start 任务。"""
+    """撤销同一配置实例的部署，包括旧 Agent 改名时尚未领取的前置清理。"""
 
     tasks = connection_driver_for_interface(interface).tasks
+    types = [tasks.apply_config, tasks.start]
+    previous = active_interface_name(interface)
+    if previous != interface.name:
+        cleanup = find_config_task(db, interface, [tasks.delete_config], ["pending"])
+        if cleanup is not None and cleanup.payload.get("interface_name") == previous:
+            # 原 stop 可能依赖也将被撤销的中间层部署。后续按实际运行名独立排队停止。
+            types.extend([tasks.stop, tasks.delete_config])
     return cancel_pending_config_tasks(
-        db, interface, [tasks.apply_config, tasks.start], "interface deployment superseded by stop or delete",
+        db, interface, types, "interface deployment superseded by stop or delete",
     )
 
 
@@ -169,22 +202,32 @@ def queue_interface_stop(db: Session, interface: models.WireGuardInterface) -> N
     """运行状态可能滞后，停止时也要取消未来的部署、等待已领取的部署。"""
 
     cancel_pending_interface_deployment_tasks(db, interface)
-    running_id = running_interface_deployment_task_id(db, interface)
-    if interface.runtime_status in {"stopped", "stopping"} and running_id is None:
-        return
-    name = interface.name if running_id is not None else active_interface_name(interface)
-    changed, _ = enqueue_interface_task_once_with_task(
+    running = find_config_task(db, interface, [WIREGUARD_TASKS.apply_config, WIREGUARD_TASKS.start], ["running"])
+    name = active_interface_name(interface)
+    if running is None:
+        if interface.runtime_status == "stopped":
+            return
+        if not owns_wireguard_config(interface) or find_config_task(
+            db, interface, [WIREGUARD_TASKS.delete_config], ["running"],
+        ):
+            # 从未写入，或改名已经完成旧名的停止并开始删除。不能再按同名操作其他文件。
+            interface.runtime_status = "stopped"
+            return
+    else:
+        # 编辑 B 后的启动仍可能实际启动 A。可回滚改名失败时，由领取逻辑切回旧名。
+        name = running.payload.get("interface_name") or name
+    running_id = running.id if running else None
+    enqueue_interface_task_once_with_task(
         db, interface, WIREGUARD_TASKS.stop, {"interface_name": name, **_after(running_id, cleanup=True)},
         update_pending_payload=running_id is not None,
     )
-    if changed:
-        interface.runtime_status = "stopping"
+    interface.runtime_status = "stopping"
 
 
 def require_stopped_for_delete(db: Session, interface: models.WireGuardInterface) -> None:
     """不能在执行中的写入之后遗留一个已无主控记录的服务。"""
 
-    tasks = [WIREGUARD_TASKS.apply_config, WIREGUARD_TASKS.start, WIREGUARD_TASKS.stop]
+    tasks = [WIREGUARD_TASKS.apply_config, WIREGUARD_TASKS.start, WIREGUARD_TASKS.stop, WIREGUARD_TASKS.delete_config]
     for plugin in ("udp2raw", "mimic"):
         tasks.extend(middleware_deployment_types(plugin))
     if interface.runtime_status != "stopped" or find_config_task(db, interface, tasks, ["running"]):
@@ -205,6 +248,18 @@ def cancel_draft_interface_change_plans(db: Session, interface_id: int) -> None:
     )
 
 
+def _owned_previous_name(interface: models.WireGuardInterface) -> str | None:
+    """升级前尚未部署的改名草稿可能残留旧名，不能将它当作文件归属凭证。"""
+
+    previous = active_interface_name(interface)
+    if previous == interface.name:
+        return None
+    if owns_wireguard_config(interface) or (interface.extras or {}).get("replacing_import"):
+        return previous
+    set_extra_value(interface, "previous_interface_name", None)
+    return None
+
+
 def enqueue_apply_config(
     db: Session,
     interface: models.WireGuardInterface,
@@ -215,8 +270,8 @@ def enqueue_apply_config(
     """幂等下发某个受管接口配置。"""
 
     driver = connection_driver_for_interface(interface)
-    previous_interface_name = str(json_object(interface.extras).get("previous_interface_name") or "").strip()
-    if previous_interface_name and previous_interface_name != interface.name:
+    previous_interface_name = _owned_previous_name(interface)
+    if previous_interface_name:
         node = db.get(models.Node, interface.node_id)
         if node is not None and WIREGUARD_SAFE_RENAME in (node.agent_capabilities or []):
             payload = driver.build_apply_payload(interface, enable_on_boot=enable_on_boot)
@@ -225,6 +280,8 @@ def enqueue_apply_config(
                 payload_extra={**payload, "rename_with_rollback": True, **_after(after)},
                 update_pending_payload=True, queue_after_running=True,
             )
+        if (interface.extras or {}).get("replacing_import"):
+            raise HTTPException(status_code=409, detail="agent no longer supports WireGuard file checks")
         logger.info(
             "接口改名部署将先清理旧接口 node_id=%s interface_id=%s previous=%s current=%s",
             interface.node_id,
@@ -278,8 +335,17 @@ def enqueue_apply_config(
     )
 
 
+def release_observation(db: Session, interface: models.WireGuardInterface) -> None:
+    """已明确授权替换观察记录。节点文件由对应版本的部署任务处理。"""
+
+    mark_import_candidate_available_for_interface(db, interface, remove=True)
+    delete_link_monitors_where(db, models.LinkMonitor.interface_id == interface.id)
+    cancel_draft_interface_change_plans(db, interface.id)
+    db.delete(interface)
+
+
 def queue_replace_interface(db: Session, interface: models.WireGuardInterface) -> models.AgentTask:
-    """替换旧配置时先请求 Agent 停止并删除节点文件，再删除数据库记录。"""
+    """兼容不支持可恢复改名的旧 Agent。"""
 
     driver = connection_driver_for_interface(interface)
     cancel_pending_interface_deployment_tasks(db, interface)
@@ -306,10 +372,7 @@ def queue_replace_interface(db: Session, interface: models.WireGuardInterface) -
         payload_extra=delete_payload,
         update_pending_payload=True,
     )
-    mark_import_candidate_available_for_interface(db, interface, remove=True)
-    delete_link_monitors_where(db, models.LinkMonitor.interface_id == interface.id)
-    cancel_draft_interface_change_plans(db, interface.id)
-    db.delete(interface)
+    release_observation(db, interface)
     return cleanup
 
 
@@ -325,6 +388,11 @@ def create_change_plan_agent_tasks(
     interface = db.get(models.WireGuardInterface, interface_id) if interface_id else None
     if interface is not None:
         task_payload = {**task_payload, "config_identity": config_identity(interface)}
+        node = db.get(models.Node, task_payload["node_id"])
+        if node is not None and task_type == WIREGUARD_TASKS.apply_config:
+            _attach_file_guard(db, node, interface, task_payload)
+        if task_payload.get("previous_interface_name") and not _owned_previous_name(interface):
+            task_payload.pop("previous_interface_name")
     else:
         task_payload = {key: value for key, value in task_payload.items() if key not in {"config_identity", "ipam_owner"}}
     previous_interface_name = str(task_payload.get("previous_interface_name") or "").strip()

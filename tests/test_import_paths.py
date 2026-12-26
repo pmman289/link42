@@ -97,6 +97,17 @@ def test_observation_undo_recovers_latest_scan_and_takeover_leaves_file_untouche
         assert caught.value.status_code == 400 and old.managed
     assert browser.post(path.replace("/configs/", "/interfaces/") + "/take-over").status_code == 409
     assert not poll(browser, agent)
+    assert browser.get(path).json()["runtime_status"] == "unknown"
+    assert browser.delete(path, params={"delete_node_config": True}).status_code == 409
+    browser.post(path + "/refresh-status").raise_for_status()
+    status, = poll(browser, agent)
+    assert status["type"] == WIREGUARD_TASKS.status
+    finish(browser, agent, status, runtime_status="running")
+    assert browser.delete(path, params={"delete_node_config": True}).status_code == 409
+    browser.post(path + "/stop").raise_for_status()
+    stop, = poll(browser, agent)
+    assert stop["type"] == WIREGUARD_TASKS.stop
+    finish(browser, agent, stop)
     browser.delete(path, params={"delete_node_config": True}).raise_for_status()
     assert not browser.get(url + "/import-candidates").json()
     cleanup, = poll(browser, agent)
@@ -104,6 +115,64 @@ def test_observation_undo_recovers_latest_scan_and_takeover_leaves_file_untouche
     assert scan(browser, agent, row) == []
     finish(browser, agent, cleanup)
     assert not browser.get(url + "/import-candidates").json()
+
+
+@pytest.mark.parametrize("change", ["second-peer", "single", "missing", "mismatched-name"])
+def test_rescan_invalidates_old_observation_for_takeover_and_managed_replacement(browser, change):
+    agent = register(browser, "east", "2001:db8::1", capabilities=["wg_quick_import"])
+    remote = register(browser, "west", "2001:db8::2")
+    original, = scan(browser, agent, candidate())
+    identifier = observe(browser, original).raise_for_status().json()["id"]
+    path = f"/api/wireguard/configs/{identifier}"
+    updated = candidate(port=51000)
+    if change == "second-peer":
+        updated["content"] += "[Peer]\nPublicKey = extra\n"
+        updated["parsed"] = parsed_interface_to_dict(parse_wg_quick(updated["content"]))
+    if change == "mismatched-name":
+        updated["parsed"]["name"] = "wg-another"
+    assert scan(browser, agent, *([] if change == "missing" else [updated])) == []
+    takeover = browser.post(path + "/take-over")
+    assert takeover.status_code == 409
+    payload = {
+        "peer_node_id": remote["node_id"], "local_interface_name": "wg0", "peer_interface_name": "wg-west",
+        "local_tunnel_ips": ["fd42::1/128"], "peer_tunnel_ips": ["fd42::2/128"],
+        "local_listen_port": 52222, "peer_listen_port": 51111,
+        "local_endpoint_host": "2001:db8::1", "peer_endpoint_host": "2001:db8::2",
+        "replace_local_interface_id": identifier,
+    }
+    denied = browser.post("/api/nodes/1/wireguard/managed-links", json=payload)
+    assert denied.status_code == 409
+    assert not poll(browser, agent) and not poll(browser, remote)
+    assert browser.get(path).json()["managed"] is False
+    browser.delete(path).raise_for_status()
+    latest = browser.get("/api/nodes/1/wireguard/import-candidates").json()
+    if change in {"missing", "mismatched-name"}:
+        assert not latest
+    else:
+        assert observe(browser, latest[0]).json()["listen_port"] == 51000
+
+
+def test_redeploying_import_does_not_release_the_old_file_as_a_fresh_candidate(browser):
+    from link42_common.connection_types import WIREGUARD_SAFE_RENAME
+
+    agent = register(browser, capabilities=["wg_quick_import", WIREGUARD_SAFE_RENAME])
+    item, = scan(browser, agent, candidate())
+    interface = observe(browser, item).raise_for_status().json()
+    path = f"/api/wireguard/configs/{interface['id']}"
+    browser.post(path + "/take-over").raise_for_status()
+    browser.patch(path, json={"name": "wg1"}).raise_for_status()
+    plan = browser.post(path + "/plan-apply").raise_for_status().json()
+    browser.post(f"/api/change-plans/{plan['id']}/confirm").raise_for_status()
+    apply, = poll(browser, agent)
+    finish(browser, agent, apply, rename_cleanup={"previous_interface_name": "wg0", "confirmed": True})
+    assert browser.get(path).json()["import_path"] is None
+    browser.post(path + "/stop").raise_for_status()
+    stop, = poll(browser, agent)
+    finish(browser, agent, stop)
+    browser.delete(path).raise_for_status()
+    assert not browser.get("/api/nodes/1/wireguard/import-candidates").json()
+    with database.SessionLocal() as db:
+        assert db.get(models.ImportCandidate, item["id"]) is None
 
 
 def test_late_reports_cannot_restore_cleaned_files_or_overwrite_a_newer_scan(browser):
@@ -360,3 +429,87 @@ def test_unreadable_scan_marks_partial_and_mismatched_legacy_name_cannot_be_impo
     with pytest.raises(HTTPException) as caught:
         imports.import_candidate(1, schemas.ImportRequest(candidate_id=item.id), db)
     assert caught.value.status_code == 409 and not item.imported
+
+
+@pytest.mark.parametrize("rename", [True, False])
+@pytest.mark.parametrize("outcome", ["succeeded", "failed", "no-confirmation", "downgrade"])
+def test_guarded_replacement_uses_one_recoverable_operation_and_retains_retry_context(browser, rename, outcome):
+    from hashlib import sha256
+    from link42_common.connection_types import WIREGUARD_FILE_GUARD, WIREGUARD_SAFE_RENAME
+
+    capabilities = ["wg_quick_import", WIREGUARD_FILE_GUARD, WIREGUARD_SAFE_RENAME]
+    agent = register(browser, "east", "2001:db8::1", capabilities=capabilities)
+    other = register(browser, "west", "2001:db8::2", capabilities=capabilities)
+    before = candidate()
+    item, = scan(browser, agent, before)
+    identifier = observe(browser, item).raise_for_status().json()["id"]
+    body = {
+        "peer_node_id": other["node_id"], "local_interface_name": "wg-east" if rename else "wg0",
+        "peer_interface_name": "wg-west", "local_tunnel_ips": ["fd42::1/128"], "peer_tunnel_ips": ["fd42::2/128"],
+        "local_listen_port": 52222, "peer_listen_port": 51111, "local_endpoint_host": "2001:db8::1",
+        "peer_endpoint_host": "2001:db8::2", "replace_local_interface_id": identifier,
+    }
+    response = browser.post("/api/nodes/1/wireguard/managed-links", json=body).raise_for_status()
+    local_id = response.json()["local_interface"]["id"]
+    path = f"/api/wireguard/configs/{local_id}"
+    expected = sha256(before["content"].encode()).hexdigest()
+    assert "private-wg0" not in response.text and expected not in response.text
+    peer, = poll(browser, other)
+    assert peer["payload"]["expected_config_sha256"] == "absent"
+    finish(browser, other, peer, file_guard_verified=True)
+    if outcome == "downgrade":
+        assert not poll(browser, {**agent, "capabilities": ["wireguard"]})
+        browser.post("/api/agent/heartbeat", json=agent).raise_for_status()
+    else:
+        task, = poll(browser, agent)
+        assert task["type"] == WIREGUARD_TASKS.apply_config
+        assert task["payload"]["expected_config_sha256"] == expected
+        assert task["payload"].get("rename_with_rollback", False) is rename
+        if rename:
+            assert task["payload"]["previous_interface_name"] == "wg0"
+        if outcome == "failed":
+            browser.post(f"/api/agent/tasks/{task['id']}/result", json={
+                "node_id": 1, "token": agent["token"], "status": "failed", "result": {"error": "restored"},
+            }).raise_for_status()
+        else:
+            finish(browser, agent, task, file_guard_verified=outcome == "succeeded",
+                   rename_cleanup={"previous_interface_name": "wg0", "confirmed": True})
+    with database.SessionLocal() as db:
+        deployed = db.get(models.WireGuardInterface, local_id)
+        assert db.scalar(select(func.count(models.AgentTask.id)).where(
+            models.AgentTask.type.in_([WIREGUARD_TASKS.stop, WIREGUARD_TASKS.delete_config])
+        )) == 0
+        if outcome == "succeeded":
+            assert deployed.runtime_status == "running" and deployed.extras["node_config_owned"]
+            assert deployed.deployed_config != before["content"]
+            assert "previous_interface_name" not in deployed.extras and "replacing_import" not in deployed.extras
+            return
+        assert deployed.runtime_status == "failed" and deployed.extras["replacing_import"]
+        assert deployed.deployed_config == before["content"] and not deployed.extras["node_config_owned"]
+    browser.post(path + "/managed-link/start").raise_for_status()
+    retry, = poll(browser, agent)
+    assert retry["type"] == WIREGUARD_TASKS.apply_config and retry["payload"]["expected_config_sha256"] == expected
+    assert not poll(browser, other)
+    finish(browser, agent, retry, file_guard_verified=True, rename_cleanup={"previous_interface_name": "wg0", "confirmed": True})
+    assert browser.get(path).json()["runtime_status"] == "running"
+
+
+@pytest.mark.parametrize("marker", [None, False])
+def test_legacy_pending_reads_cannot_grant_ownership_to_an_undeployed_draft(browser, marker):
+    agent = register(browser)
+    with database.SessionLocal.begin() as db:
+        db.add(models.WireGuardInterface(
+            node_id=1, name="wg0", managed=True, source="created",
+            extras={} if marker is None else {"node_config_owned": False},
+        ))
+        db.add_all(models.AgentTask(
+            id=index, node_id=1, type=kind, status="running", started_at=utc_now(),
+            payload={"interface_id": 1, "interface_name": "wg0"},
+        ) for index, kind in enumerate((WIREGUARD_TASKS.status, WIREGUARD_TASKS.read_config), start=1))
+    finish(browser, agent, {"id": 1}, runtime_status="running")
+    finish(browser, agent, {"id": 2}, config="unrelated")
+    with database.SessionLocal() as db:
+        target = db.get(models.WireGuardInterface, 1)
+        assert target.runtime_status == "stopped" and not target.deployed_config
+    browser.delete("/api/wireguard/configs/1", params={"delete_node_config": True}).raise_for_status()
+    assert not poll(browser, agent)

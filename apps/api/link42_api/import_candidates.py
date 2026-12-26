@@ -2,8 +2,11 @@
 from __future__ import annotations
 
 from datetime import datetime
+import hashlib
+import json
 from typing import Any, TypeGuard
 
+from fastapi import HTTPException
 from link42_common.connection_types import WIREGUARD_TASKS
 from sqlalchemy import ColumnElement, select
 from sqlalchemy.orm import Session, load_only
@@ -15,6 +18,39 @@ from .wireguard_service import split_endpoint
 
 MAX_CONFIG_BYTES = 512 * 1024
 MAX_SCAN_CANDIDATES = 1000
+
+
+def import_snapshot(parsed: dict[str, Any]) -> str:
+    """保留导入时的依据。老版本没有文件正文时使用规范化后的解析结果。"""
+
+    raw = parsed.get("raw_config") or json.dumps(parsed, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def require_current_import(db: Session, interface: models.WireGuardInterface) -> None:
+    """接管及替换必须匹配最近的已认领候选，不能按旧观察记录覆盖已变动的文件。"""
+
+    extras = interface.extras if isinstance(interface.extras, dict) else {}
+    if not interface.import_path and not extras.get("import_snapshot"):
+        return  # 早期手工迁入的记录没有可对应的扫描路径。
+    conflict = HTTPException(status_code=409, detail="import source has changed or is missing")
+    current = db.scalar(
+        select(models.ImportCandidate).where(
+            models.ImportCandidate.node_id == interface.node_id,
+            models.ImportCandidate.path == interface.import_path,
+            models.ImportCandidate.interface_name == interface.name,
+            models.ImportCandidate.imported.is_(True),
+        ).with_for_update().execution_options(populate_existing=True)
+    )
+    if current is None or not isinstance(current.parsed, dict) or current.parsed.get("unavailable"):
+        raise conflict
+    parsed = normalize_import_candidate_parsed(current.parsed)
+    if (
+        not parsed or parsed["name"] != interface.name or len(parsed["peers"]) > 1
+        or parsed["raw_config"] != interface.deployed_config
+        or ("import_snapshot" in extras and import_snapshot(parsed) != extras["import_snapshot"])
+    ):
+        raise conflict
 
 
 def mark_import_candidate_available_for_interface(
@@ -30,7 +66,6 @@ def mark_import_candidate_available_for_interface(
     ensure_sqlite_transaction(db, immediate=True)
     candidate = db.scalar(
         select(models.ImportCandidate)
-        .options(load_only(models.ImportCandidate.id, models.ImportCandidate.imported))
         .where(
             models.ImportCandidate.node_id == interface.node_id,
             models.ImportCandidate.path == interface.import_path,
@@ -41,7 +76,7 @@ def mark_import_candidate_available_for_interface(
     )
     if candidate is None:
         return False
-    if remove:
+    if remove or not isinstance(candidate.parsed, dict) or candidate.parsed.get("unavailable"):
         db.delete(candidate)
     else:
         candidate.imported = False
@@ -61,10 +96,14 @@ def existing_interface_names(
     if scan_started_at is not None:
         # 同轮领取的删除任务可能先上报成功。扫描结果只代表开始读取时的文件。
         active = active | ((task.status == "succeeded") & (task.finished_at >= scan_started_at))
-    cleanup = select(task.payload).where(task.node_id == node_id, task.type == WIREGUARD_TASKS.delete_config, active)
+    cleanup = select(task.payload).where(
+        task.node_id == node_id, task.type.in_((WIREGUARD_TASKS.delete_config, WIREGUARD_TASKS.apply_config)), active,
+    )
     for payload in db.scalars(cleanup):
-        if isinstance(payload, dict) and isinstance(payload.get("interface_name"), str):
-            reserved.add(payload["interface_name"])
+        if isinstance(payload, dict):
+            for field in ("interface_name", "previous_interface_name"):
+                if isinstance(payload.get(field), str):
+                    reserved.add(payload[field])
     return reserved
 
 
@@ -295,6 +334,9 @@ def merge_import_scan(
             if parsed is not None and parsed["name"] == existing.interface_name:
                 existing.parsed = parsed
                 existing.warnings = parsed["warnings"]
+            elif not partial or parsed is not None:
+                # 旧记录继续可读，撤销观察时不再发布已消失或名称不一致的候选。
+                existing.parsed = {"unavailable": True}
             continue
         if parsed is None:
             if not partial:

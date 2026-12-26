@@ -1757,6 +1757,7 @@ def test_delete_managed_config_removes_node_file_when_requested() -> None:
             source="created",
             managed=True,
             runtime_status="stopped",
+            deployed_config="[Interface]\nAddress = 10.42.0.1/32\n",
         )
         session.add_all([node, interface])
         session.commit()
@@ -2926,6 +2927,8 @@ def test_delete_managed_link_removes_node_configs_when_requested() -> None:
         node_b = models.Node(name="node-b", agent_token_hash="hash", status="online", last_seen_at=utc_now())
         local = models.WireGuardInterface(node=node_a, name="wg-a", source="managed-node", managed=True, runtime_status="stopped")
         peer = models.WireGuardInterface(node=node_b, name="wg-b", source="managed-node", managed=True, runtime_status="stopped")
+        local.deployed_config = "[Interface]\nAddress = 10.42.0.1/32\n"
+        peer.deployed_config = "[Interface]\nAddress = 10.42.0.2/32\n"
         session.add_all([node_a, node_b, local, peer])
         session.flush()
         session.add_all([
@@ -4623,7 +4626,11 @@ def test_agent_upgrade_plan_falls_back_to_manual_for_old_agent(monkeypatch, tmp_
     assert plan.reason == "当前 Agent 不支持自升级"
     assert plan.manual_command is not None
     assert "LINK42_AGENT_VERSION=0.2.0" in plan.manual_command
-    assert "curl -fsSL http://controller:8000/sh/link42-agent.sh" in plan.manual_command
+    assert "curl -qfsS --max-redirs 0 --globoff --proto '=http'" in plan.manual_command
+    assert "'http://controller:8000/sh/link42-agent.sh') &&" in plan.manual_command
+    assert '[ "$code" = 200 ] && [ -s "$installer" ] && sudo env ' in plan.manual_command
+    assert plan.manual_command.endswith('sh "$installer")')
+    assert "|" not in plan.manual_command
     assert "LINK42_SERVER_URL=http://controller:8000" in plan.manual_command
     assert "example.com" not in plan.manual_command
     assert "LINK42_RES_BASE_URL=" not in plan.manual_command
@@ -4738,7 +4745,8 @@ def test_openwrt_agent_upgrade_uses_source_asset(monkeypatch, tmp_path) -> None:
 
     assert plan.upgrade_mode == "self_upgrade"
     assert plan.matched_platform == "openwrt-source"
-    assert plan.manual_command is not None and "| env " in plan.manual_command
+    assert plan.manual_command is not None and '&& env ' in plan.manual_command
+    assert "|" not in plan.manual_command
     assert "sudo env" not in plan.manual_command
     assert task is not None
     assert task.payload["upgrade_mode"] == "source"
@@ -4949,6 +4957,22 @@ def test_update_udp2raw_direction_refreshes_pending_apply_tasks(monkeypatch) -> 
     assert peer_task.payload["listen_port"] == 23003
 
 
+def _complete_initial_wireguard_deployment(session: Session, monkeypatch) -> None:
+    """由两个模拟节点实际领取并回报，只有部署成功才允许停止和清理原接口。"""
+
+    monkeypatch.setattr("link42_api.node_runtime.verify_token", lambda token, _: token == "test")
+    for node_id in list(session.scalars(select(models.Node.id))):
+        task, = agent_poll(AgentPollRequest(node_id=node_id, token="test", capabilities=["wireguard"]), session).tasks
+        assert task.type == WIREGUARD_TASKS.apply_config
+        agent_task_result(
+            task.id,
+            AgentTaskResultRequest(node_id=node_id, token="test", status="succeeded", result={}),
+            session,
+        )
+        interface = session.get(models.WireGuardInterface, task.payload["interface_id"])
+        assert interface is not None and interface.runtime_status == "running" and interface.deployed_config
+
+
 def test_update_managed_link_rename_queues_previous_interface_cleanup(monkeypatch) -> None:
     """验证受管连接改名会先下发旧接口清理任务，再应用新接口配置。"""
 
@@ -4996,8 +5020,7 @@ def test_update_managed_link_rename_queues_previous_interface_cleanup(monkeypatc
             ),
             session,
         )
-        session.query(models.AgentTask).delete()
-        session.commit()
+        _complete_initial_wireguard_deployment(session, monkeypatch)
 
         update_managed_link(
             result.local_interface.id,
@@ -5013,7 +5036,9 @@ def test_update_managed_link_rename_queues_previous_interface_cleanup(monkeypatc
             ),
             session,
         )
-        tasks = list(session.scalars(select(models.AgentTask).order_by(models.AgentTask.id)))
+        tasks = list(session.scalars(
+            select(models.AgentTask).where(models.AgentTask.status != "succeeded").order_by(models.AgentTask.id)
+        ))
 
     local_tasks = [task for task in tasks if task.node_id == node_a_id]
     peer_tasks = [task for task in tasks if task.node_id == node_b_id]
@@ -5082,6 +5107,21 @@ def test_update_managed_link_rename_cancels_stale_pending_apply(monkeypatch) -> 
             session,
         )
 
+        _complete_initial_wireguard_deployment(session, monkeypatch)
+        update_managed_link(
+            result.local_interface.id,
+            ManagedLinkUpdate(
+                local_interface_name="wg-old-a",
+                peer_interface_name="wg-old-b",
+                local_tunnel_ips=["10.42.0.1/32"],
+                peer_tunnel_ips=["10.42.0.2/32"],
+                local_endpoint_host="198.51.100.10",
+                peer_endpoint_host="198.51.100.20",
+                local_listen_port=51822,
+                peer_listen_port=51823,
+            ),
+            session,
+        )
         update_managed_link(
             result.local_interface.id,
             ManagedLinkUpdate(
@@ -5096,7 +5136,9 @@ def test_update_managed_link_rename_cancels_stale_pending_apply(monkeypatch) -> 
             ),
             session,
         )
-        tasks = list(session.scalars(select(models.AgentTask).order_by(models.AgentTask.id)))
+        tasks = list(session.scalars(
+            select(models.AgentTask).where(models.AgentTask.status != "succeeded").order_by(models.AgentTask.id)
+        ))
         local_id = result.local_interface.node_id
         peer_id = result.peer_interface.node_id
 
@@ -5743,13 +5785,12 @@ def test_stop_managed_link_queues_both_sides(monkeypatch) -> None:
             ),
             session,
         )
-        session.query(models.AgentTask).delete()
-        result.local_interface.runtime_status = "running"
-        result.peer_interface.runtime_status = "running"
-        session.commit()
+        _complete_initial_wireguard_deployment(session, monkeypatch)
 
         stop_managed_link(result.local_interface.id, session)
-        tasks = list(session.scalars(select(models.AgentTask).order_by(models.AgentTask.node_id)))
+        tasks = list(session.scalars(
+            select(models.AgentTask).where(models.AgentTask.status != "succeeded").order_by(models.AgentTask.node_id)
+        ))
 
     assert len(tasks) == 2
     assert {task.node_id for task in tasks} == node_ids

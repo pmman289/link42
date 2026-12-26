@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session, selectinload
 from . import models, schemas
 from .connection_state import set_extra_value
 from .database import ensure_sqlite_transaction
+from .interface_lifecycle import owns_wireguard_config
 from .monitoring import MonitorSummaries, load_monitor_summaries
 from .node_runtime import require_online_node
 from .wireguard_plans import require_individual_config
@@ -120,7 +121,7 @@ def get_unique_peer(config_id: int, db: Session) -> models.WireGuardPeer | None:
 def should_delete_node_config_file(interface: models.WireGuardInterface) -> bool:
     """判断删除 Link42 配置时是否应同步删除节点上的 wg-quick 文件。"""
 
-    return interface.managed or interface.source != "imported"
+    return owns_wireguard_config(interface)
 
 
 def get_managed_link_bundle(

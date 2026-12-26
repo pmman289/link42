@@ -11,6 +11,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
 
 from . import models
+from .import_candidates import require_current_import
 from .interface_lifecycle import ensure_unique_interface_name
 from .schemas.validation import MAX_DATABASE_ID, _validate_linux_interface_name
 from .wireguard_service import count_enabled_peers, deployment_preview
@@ -120,6 +121,7 @@ def validate_deployment_snapshot(
         ):
             raise stale
         require_single_peer_import(interface)
+        require_current_import(db, interface)
     else:
         require_individual_config(interface)
 

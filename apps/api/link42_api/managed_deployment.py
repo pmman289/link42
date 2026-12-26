@@ -4,16 +4,23 @@ from __future__ import annotations
 
 from base64 import b64encode
 from ipaddress import IPv4Address, IPv6Address, ip_address
+from itertools import chain
 from secrets import token_bytes
+from typing import TypeVar
 
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 from fastapi import HTTPException
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from . import models
+from . import models, schemas
+from .import_candidates import require_current_import
 from .middleware_deployment import enqueue_middleware_tasks
+from .wireguard_middleware import effective_listen_port, has_custom_endpoint
 from .wireguard_plans import require_single_peer_import
 from .wireguard_tasks import enqueue_apply_config
+
+_ManagedLink = TypeVar("_ManagedLink", schemas.ManagedLinkCreate, schemas.ManagedLinkUpdate)
 
 
 def enqueue_managed_deployment(
@@ -57,6 +64,7 @@ def get_replace_interface(
     if interface.source != "imported" or interface.managed:
         raise HTTPException(status_code=400, detail="replace interface must be unmanaged imported config")
     require_single_peer_import(interface)
+    require_current_import(db, interface)
     return interface
 
 
@@ -144,6 +152,95 @@ def require_managed_link_endpoints(
     if not local_endpoint and not peer_endpoint and not proxy_host:
         raise HTTPException(status_code=400, detail="at least one endpoint address is required")
     return local_endpoint, peer_endpoint
+
+
+def _known_udp_ports(
+    db: Session, nodes: set[int], replaced: set[int],
+) -> dict[int, set[int]]:
+    """合并台账、接口及其本机中间层。只读端口和扩展列，不加载密钥、Peer 或配置快照。"""
+
+    used: dict[int, set[int]] = {node_id: set() for node_id in nodes}
+    entry = models.PortInventoryEntry
+    for node_id, port in db.execute(
+        select(entry.node_id, entry.port).where(entry.node_id.in_(nodes), entry.protocol == "UDP")
+    ):
+        used[node_id].add(port)
+    wg = models.WireGuardInterface
+    for node_id, listen_port, extras in db.execute(
+        select(wg.node_id, wg.listen_port, wg.extras).where(wg.node_id.in_(nodes), wg.id.not_in(replaced))
+    ):
+        settings = extras if isinstance(extras, dict) else {}
+        ports = [effective_listen_port(listen_port, settings.get("custom_config"))]
+        endpoint = settings.get("managed_endpoint")
+        if isinstance(endpoint, dict) and endpoint.get("host"):
+            ports.append(endpoint.get("port"))
+        middleware = settings.get("middleware")
+        if isinstance(middleware, dict) and middleware.get("type") == "udp2raw" and middleware.get("enabled"):
+            # 旧版双方共用同一份中间层参数，无法从单侧可靠判断方向时保留两个端口。
+            side = middleware.get("server_side") if isinstance(endpoint, dict) else None
+            if side != "local":
+                ports.append(middleware.get("client_listen_port"))
+            if side != "peer" and middleware.get("raw_mode") == "udp":
+                ports.append(middleware.get("server_listen_port"))
+        used[node_id].update(port for port in ports if isinstance(port, int))
+    return used
+
+
+def _available_port(
+    used: set[int], limits: models.PortInventorySetting | None, previous: models.WireGuardInterface | None,
+) -> int:
+    """编辑、接管时优先沿用本接口的端口，新增按台账范围从常用端口起循环查找。"""
+
+    if previous:
+        current = effective_listen_port(previous.listen_port, previous.interface_custom_config)
+        if current and current not in used:
+            return current
+    low = limits.range_start if limits and limits.range_start else 1024
+    high = limits.range_end if limits and limits.range_end else 65535
+    start = 51820 if low <= 51820 <= high else low
+    for port in chain(range(start, high + 1), range(low, start)):
+        if port not in used:
+            return port
+    raise HTTPException(status_code=409, detail="no available WireGuard listen port")
+
+
+def resolve_direct_ports(
+    db: Session,
+    payload: _ManagedLink,
+    local_node_id: int,
+    peer_node_id: int,
+    previous_local: models.WireGuardInterface | None = None,
+    previous_peer: models.WireGuardInterface | None = None,
+) -> _ManagedLink:
+    """在两节点写锁内补全直连端口。已有任一侧可拨入时，允许另一侧使用动态源端口。"""
+
+    if (payload.udp2raw and payload.udp2raw.enabled) or (payload.mimic and payload.mimic.enabled):
+        return payload
+    if (
+        (payload.local_endpoint_host and (payload.local_endpoint_port or effective_listen_port(
+            payload.local_listen_port, payload.local_interface_custom_config,
+        )))
+        or (payload.peer_endpoint_host and (payload.peer_endpoint_port or effective_listen_port(
+            payload.peer_listen_port, payload.peer_interface_custom_config,
+        )))
+        or has_custom_endpoint(payload.local_peer_custom_config)
+        or has_custom_endpoint(payload.peer_peer_custom_config)
+    ):
+        return payload
+
+    destinations = [
+        ("local_listen_port", local_node_id, previous_local, payload.local_endpoint_host),
+        ("peer_listen_port", peer_node_id, previous_peer, payload.peer_endpoint_host),
+    ]
+    nodes = {node_id for _, node_id, _, host in destinations if host}
+    replaced = {interface.id for interface in (previous_local, previous_peer) if interface}
+    used = _known_udp_ports(db, nodes, replaced)
+    setting = models.PortInventorySetting
+    limits = {item.node_id: item for item in db.scalars(select(setting).where(setting.node_id.in_(nodes)))}
+    return payload.model_copy(update={
+        field: _available_port(used[node_id], limits.get(node_id), previous)
+        for field, node_id, previous, host in destinations if host
+    })
 
 
 def generate_wireguard_keypair() -> tuple[str, str]:

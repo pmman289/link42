@@ -143,3 +143,93 @@ def test_invalid_url_ids_are_rejected_before_database_binding(browser):
         assert browser.get(f"/api/nodes/{raw}").status_code == 422
         assert browser.get(f"/api/connections/gre:{raw}").status_code == 404
     assert browser.get(f"/api/nodes/{2**63 - 1}").status_code == 404
+
+
+def test_recycling_empty_node_cannot_reactivate_legacy_change_plans(db):
+    plan = legacy_plan()
+    db.add(plan)
+    db.commit()
+    plan_id = plan.id
+    nodes.delete_node(1, db)
+    db.add(models.Node(
+        name="local", agent_token_hash="different", status="online", agent_capabilities=["wireguard"],
+        last_seen_at=utc_now(),
+    ))
+    db.commit()
+    assert db.get(models.Node, 1).name == "local"
+    assert db.get(models.ChangePlan, plan_id).status == "cancelled"
+    with pytest.raises(HTTPException) as conflict:
+        plans.confirm_change_plan(plan_id, db)
+    assert conflict.value.status_code == 409
+    assert not db.scalar(select(models.AgentTask.id))
+
+
+@pytest.mark.parametrize("change", ["recreate", "rotate"])
+def test_delete_detects_node_identity_changes_even_without_connections(tmp_path, monkeypatch, change):
+    engine = create_engine(f"sqlite:///{tmp_path / 'race.db'}")
+    Base.metadata.create_all(engine)
+    try:
+        with Session(engine) as seed:
+            seed.add(models.Node(name="edge", agent_token_hash="old"))
+            seed.commit()
+        cleanup = nodes.delete_link_monitors_where
+
+        def replace_node(session, where):
+            with Session(engine) as other:
+                current = other.get(models.Node, 1)
+                if change == "recreate":
+                    other.delete(current)
+                    other.flush()
+                    current = models.Node(name="edge")
+                    other.add(current)
+                current.agent_token_hash = "new"
+                other.flush()
+                assert current.id == 1
+                other.add(models.PortInventoryEntry(node_id=1, protocol="TCP", port=1443, purpose="new"))
+                other.commit()
+            return cleanup(session, where)
+
+        monkeypatch.setattr(nodes, "delete_link_monitors_where", replace_node)
+        with Session(engine) as writer, pytest.raises(HTTPException) as conflict:
+            nodes.delete_node(1, writer)
+        assert conflict.value.status_code == 409
+        with Session(engine) as check:
+            assert check.get(models.Node, 1).agent_token_hash == "new"
+            assert check.scalar(select(models.PortInventoryEntry.purpose)) == "new"
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("action", ["create", "rotate", "edit"])
+def test_node_response_remains_bound_to_the_write_even_after_id_reuse(tmp_path, monkeypatch, action):
+    engine = create_engine(f"sqlite:///{tmp_path / 'profiles.db'}")
+    Base.metadata.create_all(engine)
+    try:
+        if action != "create":
+            with Session(engine) as seed:
+                seed.add(models.Node(name="edge", agent_token_hash="old"))
+                seed.commit()
+        with Session(engine, autoflush=False) as db:
+            commit = db.commit
+
+            def reuse_after_commit():
+                commit()
+                with Session(engine) as other:
+                    other.delete(other.get(models.Node, 1))
+                    other.flush()
+                    other.add(models.Node(name="replacement", agent_token_hash="new"))
+                    other.commit()
+
+            monkeypatch.setattr(db, "commit", reuse_after_commit)
+            if action == "create":
+                response = nodes.create_node(schemas.NodeCreate(name="edge", endpoint_ips=["192.0.2.1"]), db).node
+            elif action == "rotate":
+                response = nodes.rotate_agent_token(1, db).node
+            else:
+                response = nodes.update_node(1, schemas.NodeUpdate(region="east"), db)
+                assert response.region == "east"
+            assert response.name == "edge"
+            with Session(engine) as check:
+                assert check.get(models.Node, 1).name == "replacement"
+    finally:
+        engine.dispose()

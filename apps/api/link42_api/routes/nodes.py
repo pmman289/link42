@@ -16,10 +16,11 @@ from ..database import ensure_sqlite_transaction, get_db
 from ..database_results import affected_rows
 from ..interface_lifecycle import require_node_cleanup_finished
 from ..monitoring import delete_link_monitors_where
-from ..node_retirement import NodeRetirement
+from ..node_retirement import NodeRetirement, cancel_node_plans
 from ..node_runtime import node_read_with_runtime_status, node_runtime_status
+from ..node_tasks import lock_node
 from ..schemas.validation import PathId
-from ..write_conflicts import commit_unique_or_conflict
+from ..write_conflicts import flush_unique_or_conflict
 
 router = APIRouter(tags=["节点"])
 logger = logging.getLogger(__name__)
@@ -47,10 +48,11 @@ def create_node(payload: schemas.NodeCreate, db: Session = Depends(get_db)) -> s
     )
     node.internal_ipv4s = payload.internal_ipv4s
     db.add(node)
-    commit_unique_or_conflict(db, "node name already exists")
-    db.refresh(node)
-    logger.info("创建节点 node_id=%s name=%s region=%s", node.id, node.name, node.region)
-    return schemas.NodeCreateResult(node=node_read_with_runtime_status(node), agent_token=token)
+    flush_unique_or_conflict(db, "node name already exists")
+    result = schemas.NodeCreateResult(node=node_read_with_runtime_status(node), agent_token=token)
+    db.commit()
+    logger.info("创建节点 node_id=%s name=%s region=%s", result.node.id, result.node.name, result.node.region)
+    return result
 
 
 @router.patch("/api/nodes/{node_id}", response_model=schemas.NodeRead)
@@ -61,9 +63,7 @@ def update_node(
 ) -> schemas.NodeRead:
     """修改节点基础信息和入口地址。"""
 
-    node = db.get(models.Node, node_id)
-    if node is None:
-        raise HTTPException(status_code=404, detail="node not found")
+    node = lock_node(db, node_id)
     values = payload.model_dump(exclude_unset=True)
     if "region" in values:
         values["region"] = values["region"] or None
@@ -72,10 +72,12 @@ def update_node(
         values["topology_endpoint"] = endpoints[0] if endpoints else None
     for key, value in values.items():
         setattr(node, key, value)
-    commit_unique_or_conflict(db, "node name already exists")
-    db.refresh(node)
-    logger.info("更新节点 node_id=%s name=%s region=%s endpoint_count=%d", node.id, node.name, node.region, len(node.endpoint_ips or []))
-    return node_read_with_runtime_status(node)
+    flush_unique_or_conflict(db, "node name already exists")
+    result = node_read_with_runtime_status(node)
+    db.commit()
+    logger.info("更新节点 node_id=%s name=%s region=%s endpoint_count=%d",
+                result.id, result.name, result.region, len(result.endpoint_ips))
+    return result
 
 
 @router.get("/api/nodes", response_model=list[schemas.NodeRead])
@@ -164,6 +166,7 @@ def delete_node(node_id: PathId, db: Session = Depends(get_db)) -> dict[str, str
 def _remove_node_records(node: models.Node, db: Session, *, retiring: bool = False) -> dict[str, str]:
     node_id = node.id
     node_name = node.name
+    token_hash = node.agent_token_hash
 
     delete_link_monitors_where(db, models.LinkMonitor.node_id == node_id)
     db.execute(
@@ -177,6 +180,7 @@ def _remove_node_records(node: models.Node, db: Session, *, retiring: bool = Fal
         except HTTPException:
             db.rollback()
             raise
+        cancel_node_plans(db, node_id, [])
     for model, owner in (
         (models.NodeIPv4Address, models.NodeIPv4Address.node_id),
         (models.ImportCandidate, models.ImportCandidate.node_id),
@@ -196,6 +200,7 @@ def _remove_node_records(node: models.Node, db: Session, *, retiring: bool = Fal
         deleted = db.execute(
             delete(models.Node).where(
                 models.Node.id == node_id,
+                models.Node.agent_token_hash == token_hash,
                 ~select(models.WireGuardInterface.id)
                 .where(models.WireGuardInterface.node_id == node_id)
                 .exists(),
@@ -208,7 +213,10 @@ def _remove_node_records(node: models.Node, db: Session, *, retiring: bool = Fal
             )
         )
         if affected_rows(deleted) != 1:
+            current_hash = db.scalar(select(models.Node.agent_token_hash).where(models.Node.id == node_id))
             db.rollback()
+            if current_hash != token_hash:
+                raise HTTPException(status_code=409, detail="node identity changed")
             raise HTTPException(status_code=409, detail="node has connections")
         db.commit()
     except IntegrityError as exc:
@@ -223,12 +231,11 @@ def _remove_node_records(node: models.Node, db: Session, *, retiring: bool = Fal
 @router.post("/api/nodes/{node_id}/rotate-agent-token", response_model=schemas.NodeCreateResult)
 def rotate_agent_token(node_id: PathId, db: Session = Depends(get_db)) -> schemas.NodeCreateResult:
     """轮换节点 Agent token，旧 token 会立即失效。"""
-    node = db.get(models.Node, node_id)
-    if node is None:
-        raise HTTPException(status_code=404, detail="node not found")
+    node = lock_node(db, node_id)
     token = generate_token("l42agent")
     node.agent_token_hash = hash_token(token)
+    db.flush()
+    result = schemas.NodeCreateResult(node=node_read_with_runtime_status(node), agent_token=token)
     db.commit()
-    db.refresh(node)
-    logger.warning("轮换节点 Agent token node_id=%s name=%s", node.id, node.name)
-    return schemas.NodeCreateResult(node=node_read_with_runtime_status(node), agent_token=token)
+    logger.warning("轮换节点 Agent token node_id=%s name=%s", result.node.id, result.node.name)
+    return result

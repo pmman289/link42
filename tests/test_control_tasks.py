@@ -3,7 +3,7 @@
 from datetime import timedelta
 
 import pytest
-from control_fixtures import IDENTITY
+from control_fixtures import IDENTITY, UPGRADE_PLATFORM, prepare_upgrade_release
 from control_fixtures import db as db
 from fastapi import HTTPException
 from link42_api import models, schemas
@@ -26,10 +26,15 @@ def pending(db, kind="wireguard.status", **payload):
     return task
 
 
-def upgrade(db, **changes):
+@pytest.fixture
+def release(db, tmp_path, monkeypatch):
+    return prepare_upgrade_release(db, tmp_path, monkeypatch, TARGET)
+
+
+def upgrade(db, release, **changes):
     node = db.get(models.Node, 1)
     node.agent_update_status = "queued"
-    return pending(db, "agent.self_upgrade", **{**UPGRADE, **changes})
+    return pending(db, "agent.self_upgrade", **{**UPGRADE, **release, **changes})
 
 
 def poll(db, **metadata):
@@ -43,12 +48,14 @@ def report(db, task, **result):
 
 def heartbeat(db, version, status, **changes):
     receipt = {**UPGRADE, "status": status, **changes}
-    payload = schemas.AgentHeartbeatRequest(**IDENTITY, agent_version=version, platform={"agent_upgrade": receipt})
+    payload = schemas.AgentHeartbeatRequest(
+        **IDENTITY, agent_version=version, platform={**UPGRADE_PLATFORM, "agent_upgrade": receipt},
+    )
     assert agent.agent_heartbeat(payload, db) == {"status": "ok"}
 
 
-def test_upgrade_drains_the_queue_and_waits_for_confirmed_restart(db):
-    before, install, after = pending(db), upgrade(db), pending(db)
+def test_upgrade_drains_the_queue_and_waits_for_confirmed_restart(db, release):
+    before, install, after = pending(db), upgrade(db, release), pending(db)
     db.commit()
     assert poll(db) == [before.id]
     assert not poll(db)
@@ -68,10 +75,10 @@ def test_upgrade_drains_the_queue_and_waits_for_confirmed_restart(db):
     assert poll(db) == [after.id]
 
 
-def test_reinstall_requires_matching_receipt_and_does_not_trust_an_old_attempt(db):
+def test_reinstall_requires_matching_receipt_and_does_not_trust_an_old_attempt(db, release):
     node = db.get(models.Node, 1)
     node.agent_version = TARGET
-    task = upgrade(db)
+    task = upgrade(db, release, force=True, current_version=TARGET)
     db.commit()
     heartbeat(db, TARGET, "healthy")
     assert task.status == "pending" and node.agent_update_status == "queued"
@@ -91,8 +98,8 @@ def test_reinstall_requires_matching_receipt_and_does_not_trust_an_old_attempt(d
 
 
 @pytest.mark.parametrize("status,expected", [("healthy", "succeeded"), ("failed", "failed"), ("rolled_back", "failed")])
-def test_final_receipt_recovers_a_missing_result_once(db, status, expected):
-    task, following = upgrade(db), pending(db)
+def test_final_receipt_recovers_a_missing_result_once(db, release, status, expected):
+    task, following = upgrade(db, release), pending(db)
     db.commit()
     assert poll(db) == [task.id]
     heartbeat(db, TARGET, status)
@@ -104,8 +111,8 @@ def test_final_receipt_recovers_a_missing_result_once(db, status, expected):
     assert poll(db) == [following.id]
 
 
-def test_unconfirmed_restart_times_out_and_releases_queue(db):
-    task, following = upgrade(db), pending(db)
+def test_unconfirmed_restart_times_out_and_releases_queue(db, release):
+    task, following = upgrade(db, release), pending(db)
     db.commit()
     assert poll(db) == [task.id]
     report(db, task, status="staged")
@@ -115,8 +122,8 @@ def test_unconfirmed_restart_times_out_and_releases_queue(db):
     assert db.get(models.Node, 1).agent_update_status == "failed"
 
 
-def test_legacy_version_transition_requires_the_right_target(db):
-    task, following = upgrade(db), pending(db)
+def test_legacy_version_transition_requires_the_right_target(db, release):
+    task, following = upgrade(db, release), pending(db)
     db.commit()
     assert poll(db) == [task.id]
     report(db, task, status="staged")
@@ -140,8 +147,8 @@ def test_agent_identity_rejects_invalid_database_ids(bad_id):
         schemas.AgentPollRequest(node_id=bad_id, token="token")
 
 
-def test_duplicate_active_upgrade_reuses_only_the_same_target(db):
-    existing = upgrade(db)
+def test_duplicate_active_upgrade_reuses_only_the_same_target(db, release):
+    existing = upgrade(db, release)
     db.commit()
     lock_node(db, 1)
     duplicate = models.AgentTask(node_id=1, type=existing.type, payload={**UPGRADE, "upgrade_id": "cd" * 16})

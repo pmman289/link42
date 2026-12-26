@@ -8,7 +8,12 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from . import models
-from .connection_state import _previous_name, active_interface_name as active_interface_name, set_extra_value
+from .connection_state import (
+    _previous_name,
+    active_interface_name as active_interface_name,
+    owns_wireguard_config as owns_wireguard_config,
+    set_extra_value,
+)
 from .database import ensure_sqlite_transaction
 from .task_queue import ConfigTarget, find_config_task
 
@@ -80,19 +85,21 @@ def require_not_stopping(db: Session, target: ConfigTarget) -> None:
 
 
 def record_rename(db: Session, target: ConfigTarget, next_name: str) -> None:
-    """连续编辑保留最初的设备名。尚未部署的手动草稿无需删除节点文件。"""
+    """连续编辑保留最初的设备名。尚未部署的草稿无需删除节点文件。"""
 
     if isinstance(target, models.WireGuardInterface):
         current = target.name
         tasks = WIREGUARD_TASKS
         manual = target.source != "managed-node"
-        undeployed = target.source == "created" and not target.deployed_config and target.runtime_status == "stopped"
+        undeployed = not owns_wireguard_config(target)
     else:
         current = target.interface_name
         tasks = GRE_TASKS
         manual = undeployed = False
     if current == next_name:
         return
+    if isinstance(target, models.WireGuardInterface) and (target.extras or {}).get("replacing_import"):
+        raise HTTPException(status_code=409, detail="complete the imported replacement before renaming")
     require_not_stopping(db, target)
     statuses = ["pending", "running"] if manual else ["running"]
     previous_name = _previous_name(target.extras)
@@ -101,9 +108,7 @@ def record_rename(db: Session, target: ConfigTarget, next_name: str) -> None:
         db, target, [tasks.apply_config, tasks.start], statuses,
     ):
         raise HTTPException(status_code=409, detail="a deployment is already active for this interface")
-    if previous_name == next_name:
+    if undeployed or previous_name == next_name:
         set_extra_value(target, "previous_interface_name", None)
     elif not previous_name:
-        if undeployed:
-            return
         set_extra_value(target, "previous_interface_name", current)

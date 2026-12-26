@@ -6,10 +6,12 @@ import ipaddress
 
 from fastapi import HTTPException
 from link42_common.security import generate_token
+from link42_wireguard import parse_wg_quick
 from sqlalchemy.orm import Session
 
 from . import models, schemas
 from .task_queue import find_config_task
+from .wireguard_service import split_endpoint
 
 
 def normalize_udp2raw_config(payload: schemas.Udp2RawMiddlewareConfig | None) -> dict | None:
@@ -153,6 +155,28 @@ def validate_udp2raw_port_conflicts(
         )
 
 
+def effective_listen_port(listen_port: int | None, custom_config: str | None) -> int | None:
+    """遵循渲染顺序，结构化的监听端口优先，兼容只在高级选项中写 ListenPort 的配置。"""
+
+    if listen_port:
+        return listen_port
+    if isinstance(custom_config, str) and custom_config:
+        port = parse_wg_quick(f"[Interface]\n{custom_config}").listen_port
+        if port and 1 <= port <= 65535:
+            return port
+    return None
+
+
+def has_custom_endpoint(custom_config: str | None) -> bool:
+    """自动选端口不能遮盖用户已在 Peer 高级选项中写明的 Endpoint。"""
+
+    if not custom_config:
+        return False
+    peer = parse_wg_quick(f"[Peer]\n{custom_config}").peers[0]
+    host, port = split_endpoint(peer.endpoint)
+    return bool(host and port and 1 <= port <= 65535)
+
+
 def apply_middleware_to_peers(
     middleware: dict | None,
     local_interface: models.WireGuardInterface,
@@ -179,10 +203,14 @@ def apply_middleware_to_peers(
             peer_endpoint_port,
         )
         return
-    local_peer.endpoint_host = peer_endpoint
-    local_peer.endpoint_port = (peer_endpoint_port or peer_interface.listen_port) if peer_endpoint else None
-    peer_peer.endpoint_host = local_endpoint
-    peer_peer.endpoint_port = (local_endpoint_port or local_interface.listen_port) if local_endpoint else None
+    for peer, interface, host, mapped in (
+        (local_peer, peer_interface, peer_endpoint, peer_endpoint_port),
+        (peer_peer, local_interface, local_endpoint, local_endpoint_port),
+    ):
+        # 未配端口的主动端仍在 managed_endpoint 中保存原始入口，但 Peer 只记录真正会渲染的地址。
+        port = mapped or effective_listen_port(interface.listen_port, interface.interface_custom_config)
+        peer.endpoint_port = port if host else None
+        peer.endpoint_host = host if peer.endpoint_port else None
 
 
 def apply_udp2raw_to_peers(
@@ -199,10 +227,10 @@ def apply_udp2raw_to_peers(
     """根据单向 udp2raw 配置覆盖 WireGuard Peer Endpoint。"""
 
     if not middleware:
-        local_peer.endpoint_host = peer_endpoint
-        local_peer.endpoint_port = (peer_endpoint_port or peer_interface.listen_port) if peer_endpoint else None
-        peer_peer.endpoint_host = local_endpoint
-        peer_peer.endpoint_port = (local_endpoint_port or local_interface.listen_port) if local_endpoint else None
+        apply_middleware_to_peers(
+            None, local_interface, peer_interface, local_peer, peer_peer,
+            local_endpoint, peer_endpoint, local_endpoint_port, peer_endpoint_port,
+        )
         return
 
     server_side = middleware["server_side"]

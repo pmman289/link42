@@ -16,11 +16,17 @@ from ..import_candidates import mark_import_candidate_available_for_interface
 from ..interface_lifecycle import (
     active_interface_name,
     ensure_unique_interface_name,
+    owns_wireguard_config,
     record_rename,
     require_not_stopping,
 )
+from ..middleware_deployment import (
+    enqueue_retained_middleware_cleanup,
+    enqueue_retained_middleware_start,
+    enqueue_retained_middleware_stop,
+)
 from ..monitoring import delete_link_monitors_where, load_monitor_summaries
-from ..node_runtime import node_uses_openwrt_uci, require_online_node
+from ..node_runtime import json_object, node_uses_openwrt_uci, require_online_node
 from ..schemas.validation import PathId
 from ..wireguard_configs import (
     apply_peer_fields,
@@ -34,6 +40,7 @@ from ..wireguard_configs import (
 from ..wireguard_plans import require_individual_config
 from ..wireguard_service import CLEARED_SECRET_REF
 from ..wireguard_tasks import (
+    _after,
     cancel_draft_interface_change_plans,
     cancel_pending_interface_deployment_tasks,
     enqueue_interface_task_once,
@@ -45,6 +52,10 @@ from ..write_conflicts import commit_unique_or_conflict
 
 router = APIRouter(tags=["WireGuard 单端"])
 logger = logging.getLogger(__name__)
+
+
+def _can_observe_config(interface: models.WireGuardInterface) -> bool:
+    return (interface.source == "imported" and not interface.managed) or owns_wireguard_config(interface)
 
 
 @router.post("/api/nodes/{node_id}/wireguard/interfaces", response_model=schemas.InterfaceRead)
@@ -73,6 +84,7 @@ def create_interface(
         dns=payload.dns,
         source="created",
         managed=True,
+        extras={"node_config_owned": False},
     )
     set_extra_value(interface, "custom_config", payload.interface_custom_config)
     if payload.peer is not None:
@@ -209,6 +221,8 @@ def refresh_deployed_config(interface_id: PathId, db: Session = Depends(get_db))
 
     interface = get_wireguard_config_or_404(interface_id, db, writing=True)
     require_online_node(db, interface.node_id)
+    if not _can_observe_config(interface):
+        raise HTTPException(status_code=409, detail="wireguard config must be deployed before refresh")
     driver = connection_driver_for_interface(interface)
     enqueue_interface_task_once(db, interface, driver.tasks.read_config, {"interface_name": active_interface_name(interface)})
     db.commit()
@@ -222,6 +236,9 @@ def refresh_interface_status(interface_id: PathId, db: Session = Depends(get_db)
 
     interface = get_wireguard_config_or_404(interface_id, db, writing=True)
     require_online_node(db, interface.node_id)
+    if not _can_observe_config(interface):
+        # 详情页自动刷新草稿时只显示本地状态，防止把节点上的同名设备误认成该草稿。
+        return interface
     driver = connection_driver_for_interface(interface)
     enqueue_interface_task_once(db, interface, driver.tasks.status, {"interface_name": active_interface_name(interface)})
     db.commit()
@@ -241,11 +258,16 @@ def start_interface(interface_id: PathId, db: Session = Depends(get_db)) -> mode
     if has_active_interface_task(db, interface_id, driver.tasks.apply_config):
         # 部署负责启动。此时按旧部署名排队会在改名完成后重新拉起已删除的设备。
         raise HTTPException(status_code=409, detail="a deployment is already active for this interface")
-    if not interface.deployed_config and not node_uses_openwrt_uci(node):
+    if json_object(interface.extras).get("node_config_owned") is False or (
+        not interface.deployed_config and not node_uses_openwrt_uci(node)
+    ):
         raise HTTPException(status_code=400, detail="wireguard config must be deployed before start")
     if interface.runtime_status in ["running", "starting"]:
         return interface
-    if enqueue_interface_task_once(db, interface, driver.tasks.start, {"interface_name": active_interface_name(interface)}):
+    before_start = enqueue_retained_middleware_start(db, interface)
+    if enqueue_interface_task_once(
+        db, interface, driver.tasks.start, {"interface_name": active_interface_name(interface), **_after(before_start)},
+    ):
         interface.runtime_status = "starting"
     db.commit()
     db.refresh(interface)
@@ -260,6 +282,7 @@ def stop_interface(interface_id: PathId, db: Session = Depends(get_db)) -> model
     require_online_node(db, interface.node_id)
     require_individual_config(interface)
     queue_interface_stop(db, interface)
+    enqueue_retained_middleware_stop(db, interface)
     db.commit()
     db.refresh(interface)
     return interface
@@ -286,11 +309,13 @@ def delete_interface(
     require_online_node(db, interface.node_id)
     require_stopped_for_delete(db, interface)
     cancel_pending_interface_deployment_tasks(db, interface)
+    prerequisite = enqueue_retained_middleware_cleanup(db, interface, delete_node_config=delete_node_config)
     mark_import_candidate_available_for_interface(db, interface, remove=delete_node_config)
     if delete_node_config and should_delete_node_config_file(interface):
         driver = connection_driver_for_interface(interface)
         enqueue_interface_task_once(
-            db, interface, driver.tasks.delete_config, {"interface_name": active_interface_name(interface)},
+            db, interface, driver.tasks.delete_config,
+            {"interface_name": active_interface_name(interface), **_after(prerequisite)},
         )
     delete_link_monitors_where(db, models.LinkMonitor.interface_id == interface.id)
     cancel_draft_interface_change_plans(db, interface.id)

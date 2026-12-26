@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 
 from fastapi import APIRouter, Depends, HTTPException
-from link42_common.connection_types import WIREGUARD_TASKS
+from link42_common.connection_types import WIREGUARD_FILE_GUARD, WIREGUARD_SAFE_RENAME, WIREGUARD_TASKS
 from sqlalchemy.orm import Session
 
 from .. import models, schemas
@@ -25,6 +25,7 @@ from ..managed_deployment import (
     generate_wireguard_keypair,
     get_replace_interface,
     require_managed_link_endpoints,
+    resolve_direct_ports,
 )
 from ..middleware_deployment import (
     enqueue_middleware_cleanup_tasks,
@@ -60,6 +61,7 @@ from ..wireguard_tasks import (
     middleware_deployment_types,
     queue_interface_stop,
     queue_replace_interface,
+    release_observation,
     require_stopped_for_delete,
 )
 from ..write_conflicts import commit_unique_or_conflict, flush_unique_or_conflict
@@ -104,6 +106,7 @@ def create_managed_link(
         middleware,
     )
 
+    payload = resolve_direct_ports(db, payload, local_node.id, peer_node.id, replace_local, replace_peer)
     peer_interface_name = payload.peer_interface_name or payload.local_interface_name
     ensure_unique_interface_name(
         db,
@@ -122,16 +125,6 @@ def create_managed_link(
     peer_private_key, peer_public_key = generate_wireguard_keypair()
     preshared_key = generate_preshared_key()
 
-    # Remove old records before inserting same-name replacements; deployment
-    # waits for their cleanup tasks below.
-    cleanup_by_node: dict[int, int] = {}
-    for replaced in [replace_local, replace_peer]:
-        if replaced is not None:
-            cleanup_task = queue_replace_interface(db, replaced)
-            cleanup_by_node[replaced.node_id] = cleanup_task.id
-    if replace_local or replace_peer:
-        db.flush()
-
     local_interface = models.WireGuardInterface(
         node_id=node_id,
         name=payload.local_interface_name,
@@ -145,6 +138,7 @@ def create_managed_link(
         source="managed-node",
         managed=True,
         runtime_status="starting",
+        extras={"node_config_owned": False},
     )
     peer_interface = models.WireGuardInterface(
         node_id=payload.peer_node_id,
@@ -159,7 +153,31 @@ def create_managed_link(
         source="managed-node",
         managed=True,
         runtime_status="starting",
+        extras={"node_config_owned": False},
     )
+    # 仅旧版异名替换需要独立清理任务。同名替换交给 apply 的文件备份及恢复机制。
+    cleanup_by_node: dict[int, int] = {}
+    for replaced, target in ((replace_local, local_interface), (replace_peer, peer_interface)):
+        if replaced is None:
+            continue
+        capabilities = set(nodes[target.node_id].agent_capabilities or [])
+        guarded = WIREGUARD_FILE_GUARD in capabilities
+        rename = replaced.name != target.name
+        if guarded and not replaced.deployed_config:
+            raise HTTPException(status_code=409, detail="import source has changed or is missing")
+        if not rename or (guarded and WIREGUARD_SAFE_RENAME in capabilities):
+            target.deployed_config = replaced.deployed_config
+            if guarded:
+                set_extra_value(target, "replacing_import", True)
+            if rename:
+                set_extra_value(target, "previous_interface_name", replaced.name)
+            release_observation(db, replaced)
+        elif guarded:
+            raise HTTPException(status_code=409, detail="agent no longer supports WireGuard file checks")
+        else:
+            cleanup_by_node[replaced.node_id] = queue_replace_interface(db, replaced).id
+    if replace_local or replace_peer:
+        db.flush()
     db.add_all([local_interface, peer_interface])
     flush_unique_or_conflict(db, "interface name already exists on node")
     # 双端共用一个与自增主键无关的实例名，避免复用已删连接的中间层服务。
@@ -252,8 +270,11 @@ def update_managed_link(
         if interface.runtime_status == "stopping":
             require_not_stopping(db, interface)
     old_middleware = oriented_middleware(db, local_interface, peer_interface)
-    local_node = require_online_node(db, local_interface.node_id)
-    peer_node = require_online_node(db, peer_interface.node_id)
+    nodes = {
+        identifier: require_online_node(db, identifier, writing=True)
+        for identifier in sorted((local_interface.node_id, peer_interface.node_id))
+    }
+    local_node, peer_node = nodes[local_interface.node_id], nodes[peer_interface.node_id]
     middleware = normalize_middleware_config(payload.udp2raw, payload.mimic, old_middleware)
     validate_udp2raw_port_conflicts(middleware, payload.local_listen_port, payload.peer_listen_port)
     local_endpoint, peer_endpoint = require_managed_link_endpoints(
@@ -263,6 +284,7 @@ def update_managed_link(
         payload.peer_endpoint_host,
         middleware,
     )
+    payload = resolve_direct_ports(db, payload, local_node.id, peer_node.id, local_interface, peer_interface)
     ensure_unique_interface_name(db, local_interface.node_id, payload.local_interface_name, local_interface.id)
     ensure_unique_interface_name(db, peer_interface.node_id, payload.peer_interface_name, peer_interface.id)
 

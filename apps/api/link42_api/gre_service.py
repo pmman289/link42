@@ -194,9 +194,11 @@ def enqueue_gre_apply_and_start(db: Session, endpoint: models.ConnectionEndpoint
             cancel_pending_config_tasks(
                 db, endpoint, [GRE_TASKS.apply_config, GRE_TASKS.start], "replaced by combined GRE startup",
             )
+        combined: dict[str, Any] = {"start_with_config": True}
+        if running is not None:
+            combined["depends_on_task_id"] = running.id
         create_connection_endpoint_task(
-            db, endpoint, GRE_TASKS.start,
-            {"depends_on_task_id": running.id} if running is not None else None,
+            db, endpoint, GRE_TASKS.start, combined,
             update_pending_payload=True, queue_after_running=True,
         )
         endpoint.runtime_status = "starting"

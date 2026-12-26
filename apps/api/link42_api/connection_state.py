@@ -10,6 +10,7 @@ from sqlalchemy import ColumnElement, or_, select, union_all
 from sqlalchemy.orm import Session
 
 from . import models
+from .import_candidates import mark_import_candidate_available_for_interface
 from .task_identity import task_dependency_id, task_targets
 
 
@@ -25,16 +26,28 @@ def active_interface_name(interface: models.WireGuardInterface) -> str:
     return _previous_name(interface.extras) or interface.name
 
 
+def owns_wireguard_config(interface: models.WireGuardInterface) -> bool:
+    """只有部署回执或明确接管才能取得节点文件的控制权。"""
+
+    if not interface.managed:
+        return False
+    extras = interface.extras if isinstance(interface.extras, dict) else {}
+    if "node_config_owned" in extras:
+        return extras["node_config_owned"] is True
+    # 旧库只有接管标志和部署快照。starting 也可能只是尚未领取的首次部署。
+    return interface.source == "imported" or bool(interface.deployed_config)
+
+
 def set_extra_value(
     model: models.WireGuardInterface | models.WireGuardPeer | models.ConnectionEndpoint,
     key: str,
-    value: str | None,
+    value: str | bool | None,
 ) -> None:
     """在 JSON extras 中保存可选扩展字段，空值会清理旧值。"""
 
     extras = dict(model.extras) if isinstance(model.extras, dict) else {}
-    cleaned = value.strip() if value else None
-    if cleaned:
+    cleaned = value.strip() if isinstance(value, str) else value
+    if cleaned is not None and cleaned != "":
         extras[key] = cleaned
     else:
         extras.pop(key, None)
@@ -177,6 +190,14 @@ def _record_baseline(
 ) -> None:
     """只从实际执行的任务或同一实例的读取结果恢复部署基线。"""
 
+    if isinstance(target, models.WireGuardInterface) and task.type == tasks.delete_config:
+        # 旧版改名需要单独删除旧文件。即使下一步失败，也不能再把旧名称视为可启动的部署。
+        previous = _previous_name(target.extras)
+        if previous and previous == task.payload.get("interface_name"):
+            target.deployed_config = None
+            set_extra_value(target, "previous_interface_name", None)
+            set_extra_value(target, "node_config_owned", False)
+        return
     combined_start = tasks is GRE_TASKS and task.type == tasks.start and result.get("config_applied") is True
     if not combined_start and task.type not in (tasks.apply_config, tasks.read_config):
         return
@@ -188,6 +209,12 @@ def _record_baseline(
             config = payload.get("config")
             if isinstance(config, str):
                 target.deployed_config = config
+                set_extra_value(target, "node_config_owned", True)
+                set_extra_value(target, "replacing_import", None)
+                if target.source == "imported" and target.import_path:
+                    mark_import_candidate_available_for_interface(db, target, remove=True)
+                    target.import_path = None
+                    set_extra_value(target, "import_snapshot", None)
             extras = target.extras if isinstance(target.extras, dict) else {}
             if (
                 payload.get("interface_name") == target.name
@@ -204,7 +231,7 @@ def _record_baseline(
                 target.deployed_config = config
     else:
         deployed = (
-            {key: value for key, value in payload.items() if key != "depends_on_task_id"}
+            {key: value for key, value in payload.items() if key not in {"depends_on_task_id", "start_with_config"}}
             if combined_start or task.type == tasks.apply_config else result.get("config")
         )
         if isinstance(deployed, dict):
@@ -236,6 +263,13 @@ def apply_connection_result(db: Session, task: models.AgentTask) -> None:
     if isinstance(target, models.ConnectionEndpoint) and (
         target.connection is None or target.connection.protocol_type != CONNECTION_TYPE_GRE
     ):
+        return
+    if (
+        isinstance(target, models.WireGuardInterface)
+        and task.type in (tasks.read_config, tasks.status)
+        and target.source != "imported" and not owns_wireguard_config(target)
+    ):
+        # 已下发的旧版读取任务不能把同名的外部文件标记成草稿的成功部署。
         return
     if task.type in (tasks.read_config, tasks.status) and "interface_name" in payload:
         expected = active_interface_name(target) if isinstance(target, models.WireGuardInterface) else target.interface_name

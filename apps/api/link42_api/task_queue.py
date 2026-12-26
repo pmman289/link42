@@ -7,20 +7,30 @@ import logging
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import datetime
+from typing import NamedTuple
 
 from link42_common.agent_protocol import AGENT_MUTATING_TASKS, AGENT_TASK_PAYLOAD_LIMIT
-from link42_common.connection_types import WIREGUARD_SAFE_RENAME, WIREGUARD_TASKS
+from link42_common.connection_types import (
+    GRE_START_WITH_CONFIG, GRE_TASKS, WIREGUARD_FILE_GUARD, WIREGUARD_SAFE_RENAME, WIREGUARD_TASKS,
+)
 from link42_common.time import utc_now
-from sqlalchemy import select, tuple_, update
+from sqlalchemy import case, func, literal, select, update
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session, load_only
+from sqlalchemy.orm import Bundle, Session
 
 from . import models
+from .agent_releases import agent_upgrade_snapshot_error
 from .database import transaction_savepoint
 from .database_results import affected_rows
 from .looking_glass_permissions import cancel_unauthorized_queries
+from .node_runtime import node_supports_mimic_platform, node_uses_openwrt_uci
 from .task_identity import config_identity, task_dependency_id, task_targets
-from .task_lifecycle import fail_active_task, is_task_ready_for_poll, update_change_plan_task_status
+from .task_lifecycle import (
+    fail_active_task,
+    is_task_ready_for_poll,
+    prefetch_task_dependencies,
+    update_change_plan_task_status,
+)
 from .upgrade_progress import WAITING_FOR_RESTART
 
 logger = logging.getLogger("link42.api.tasks")
@@ -154,29 +164,42 @@ def enqueue_config_task(
     return True, task
 
 
-def prefetch_task_candidates(db: Session, node_id: int, page_size: int) -> Iterator[list[models.AgentTask]]:
-    """在心跳写锁前预读首页索引字段，其余页按队列、优先级、ID 游标延迟读取。"""
+class _Candidate(NamedTuple):
+    id: int
+    type: str
+    priority: int
+    queue: str
+
+
+def prefetch_task_candidates(db: Session, node_id: int, page_size: int) -> Iterator[list[_Candidate]]:
+    """在心跳写锁前预读首页，取得写锁后按队列、优先级、ID 分批读取其余任务。"""
 
     task = models.AgentTask
     order = (task.queue == "query", task.priority, task.id)
+    columns: Bundle[tuple[int, str, int, str]] = Bundle("candidate", task.id, task.type, task.priority, task.queue)
     query = (
-        select(task)
-        .options(load_only(task.id, task.type, task.priority, task.queue))
+        select(columns)
         .where(task.node_id == node_id, task.status == "pending")
         .order_by(*order)
-        .limit(page_size)
     )
 
-    def pages(page: list[models.AgentTask]) -> Iterator[list[models.AgentTask]]:
-        while page:
-            last = page[-1]
-            cursor = (last.queue == "query", last.priority, last.id)
-            yield page
-            if len(page) < page_size:
-                break
-            page = list(db.scalars(query.where(tuple_(*order) > tuple_(*cursor))))
+    def pages(page: list[_Candidate]) -> Iterator[list[_Candidate]]:
+        if not page:
+            return
+        yield page
+        if len(page) < page_size:
+            return
+        # 其余任务只排序一次。排除首页 ID 而非用可空旧优先级比较游标，
+        # 也避免因首页部分任务已被领取或回收而跳过后面的工作。
+        remaining = query.where(task.id.not_in([item.id for item in page])).execution_options(yield_per=page_size)
+        rows = db.scalars(remaining)
+        try:
+            for group in rows.partitions(page_size):
+                yield [_Candidate(*row) for row in group]
+        finally:
+            rows.close()
 
-    return pages(list(db.scalars(query)))
+    return pages([_Candidate(*row) for row in db.scalars(query.limit(page_size))])
 
 
 def _valid_payload(db: Session, task: models.AgentTask, now: datetime) -> bool:
@@ -197,19 +220,65 @@ def _valid_payload(db: Session, task: models.AgentTask, now: datetime) -> bool:
     return False
 
 
-def _write_target(task_type: str, interface_id: object, endpoint_id: object) -> tuple[str, int] | None:
-    """同一端的服务与设备写入共享顺序，查询、其他协议和无关连接互不阻塞。"""
+def _snapshot_error(db: Session, node: models.Node, task: models.AgentTask) -> str | None:
+    """领取前复查部署参数要求的能力，已失效的动作必须明确失败，仍允许清理旧配置。"""
+
+    if task.type == "agent.self_upgrade":
+        return agent_upgrade_snapshot_error(db, node, task)
+    payload = task.payload
+    capabilities = node.agent_capabilities or []
+    if "expected_config_sha256" in payload and (
+        WIREGUARD_FILE_GUARD not in capabilities or node_uses_openwrt_uci(node)
+    ):
+        return "agent no longer supports WireGuard file checks"
+    if task.type == WIREGUARD_TASKS.apply_config:
+        if payload.get("rename_with_rollback") is True and WIREGUARD_SAFE_RENAME not in capabilities:
+            return "agent no longer supports WireGuard rename rollback"
+    if task.type in (GRE_TASKS.apply_config, GRE_TASKS.start):
+        if (
+            task.type == GRE_TASKS.start and payload.get("start_with_config") is True
+            and GRE_START_WITH_CONFIG not in capabilities
+        ):
+            return "agent no longer supports GRE startup with configuration"
+        outer = (payload.get("outer_local_ip"), payload.get("outer_remote_ip"))
+        ipv6 = payload.get("outer_ip_version") == 6 or any(isinstance(ip, str) and ":" in ip for ip in outer)
+        if (ipv6 or payload.get("encaplimit") is not None) and "gre.ipv6.encaplimit" not in capabilities:
+            return "agent no longer supports GRE over IPv6 encaplimit control"
+    if task.type in {"middleware.udp2raw.apply", "middleware.udp2raw.start"}:
+        if payload.get("raw_mode") == "icmp" and "middleware.udp2raw.icmp" not in capabilities:
+            return "agent no longer supports udp2raw ICMP mode"
+    if task.type == "middleware.install" and payload.get("plugin") == "udp2raw":
+        if "middleware.udp2raw" not in capabilities:
+            return "agent no longer supports udp2raw"
+    install_mimic = task.type == "middleware.install" and payload.get("plugin") == "mimic"
+    if install_mimic or task.type in {"middleware.mimic.apply", "middleware.mimic.start"}:
+        if install_mimic and "middleware.install.mimic" not in capabilities:
+            return "agent no longer supports installing mimic"
+        _, reason = node_supports_mimic_platform(node)
+        return reason
+    return None
+
+
+def _write_targets(
+    task_type: str, interface_id: object, endpoint_id: object, *, uci: bool,
+) -> Iterator[tuple[str, int]]:
+    """一个任务可同时占用设备和节点共享资源。读取任务不占写锁。"""
 
     if task_type not in AGENT_MUTATING_TASKS:
-        return None
+        return
     if task_type.startswith("node_plugin.bird."):
         # BIRD 校验与应用共用配置目录，不能同时替换文件。
-        return ("bird", 0)
+        yield ("bird", 0)
+    if task_type.startswith("middleware."):
+        # 安装、重写实例清单和服务重载会影响同节点的其他接口。
+        yield ("middleware", 0)
+    if uci and task_type.startswith(("wireguard.", "gre.")):
+        # 两种协议共同修改并提交 /etc/config/network，失败时还会恢复旧文件。
+        yield ("uci-network", 0)
     if task_type.startswith(("wireguard.", "middleware.")) and type(interface_id) is int:
-        return ("wg", interface_id)
+        yield ("wg", interface_id)
     if task_type.startswith("gre.") and type(endpoint_id) is int:
-        return ("gre", endpoint_id)
-    return None
+        yield ("gre", endpoint_id)
 
 
 @dataclass
@@ -221,21 +290,30 @@ class _RunningWork:
     targets: set[tuple[str, int]] = field(default_factory=set)
 
 
-def _running_work(db: Session, node_id: int) -> _RunningWork:
-    """只读取类型和目标 ID，避免为领取任务解密运行中的配置。"""
+def _running_work(db: Session, node_id: int, *, uci: bool) -> _RunningWork:
+    """通常只读类型和目标 ID。早期整列密文无法直接提取 ID，单独读取。"""
 
     task = models.AgentTask
+    legacy = (
+        case((func.json_type(task.payload) == "text", task.payload))
+        if db.get_bind().dialect.name == "sqlite" else literal(None)
+    )
     rows = db.execute(
-        select(task.type, task.payload["interface_id"].as_integer(), task.payload["connection_endpoint_id"].as_integer())
+        select(
+            task.type, task.payload["interface_id"].as_integer(),
+            task.payload["connection_endpoint_id"].as_integer(), legacy,
+        )
         .where(task.node_id == node_id, task.status == "running")
     )
     work = _RunningWork()
-    for row in rows:
+    for kind, interface_id, endpoint_id, payload in rows:
         work.busy = True
-        if row.type == "agent.self_upgrade":
+        if kind == "agent.self_upgrade":
             work.upgrading = True
-        if key := _write_target(*row):
-            work.targets.add(key)
+        if isinstance(payload, dict):
+            interface_id = payload.get("interface_id")
+            endpoint_id = payload.get("connection_endpoint_id")
+        work.targets.update(_write_targets(kind, interface_id, endpoint_id, uci=uci))
     return work
 
 
@@ -245,7 +323,7 @@ def claim_ready_tasks(
     now: datetime,
     supported: Callable[[models.Node, str], bool],
     *,
-    candidates: Iterator[list[models.AgentTask]],
+    candidates: Iterator[list[_Candidate]],
     has_running: bool,
     batch_size: int,
 ) -> list[models.AgentTask]:
@@ -253,17 +331,25 @@ def claim_ready_tasks(
 
     if node.agent_update_status in WAITING_FOR_RESTART:
         return []
+    uci = node_uses_openwrt_uci(node) or "gre.openwrt-uci" in (node.agent_capabilities or [])
     tasks: list[models.AgentTask] = []
     running = None if has_running else _RunningWork()
+    supported_types: dict[str, bool] = {}
     for page in candidates:
-        eligible = {task.id: (task.type, task.queue) for task in page if supported(node, task.type)}
+        for kind in {item.type for item in page}.difference(supported_types):
+            supported_types[kind] = supported(node, kind)
+        # 升级、安装还会在节点上显示排队状态。基础能力消失时也要结束这些任务。
+        eligible = {
+            item.id: (item.type, item.queue, item.priority)
+            for item in page if supported_types[item.type] or item.type in {"agent.self_upgrade", "middleware.install"}
+        }
         if not eligible:
             continue
         # SQLite 在心跳写入后持有写锁。其他数据库通过 FOR UPDATE 保护依赖与领取。
         db.flush()
         cancel_unauthorized_queries(db, {task.id for task in page if task.queue == "query"}, now)
         if running is None:
-            running = _running_work(db, node.id)
+            running = _running_work(db, node.id, uci=uci)
             if running.upgrading:
                 return []
         current = db.scalars(
@@ -277,28 +363,34 @@ def claim_ready_tasks(
             .execution_options(populate_existing=True)
         )
         by_id = {task.id: task for task in current}
+        dependencies = prefetch_task_dependencies(db, node.id, by_id.values())
         for task_id, expected in eligible.items():
             task = by_id.get(task_id)
             # 不能沿用预读时另一类任务的能力或查询授权。
-            if task is None or (task.type, task.queue) != expected:
+            if task is None or (task.type, task.queue, task.priority) != expected:
                 continue
-            if not _valid_payload(db, task, now) or not is_task_ready_for_poll(db, task, now):
+            if not _valid_payload(db, task, now):
                 continue
-            if (
-                task.type == WIREGUARD_TASKS.apply_config and task.payload.get("rename_with_rollback") is True
-                and WIREGUARD_SAFE_RENAME not in (node.agent_capabilities or [])
-            ):
-                fail_active_task(
-                    db, task, now, {"error": "agent no longer supports WireGuard rename rollback"},
-                    expected_status="pending",
-                )
+            if not is_task_ready_for_poll(db, task, now, dependencies=dependencies):
+                continue
+            error = (
+                _snapshot_error(db, node, task) if supported_types[task.type]
+                else f"agent no longer supports task: {task.type}"
+            )
+            if error:
+                fail_active_task(db, task, now, {"error": error}, expected_status="pending")
                 continue
             upgrade = task.type == "agent.self_upgrade"
             if upgrade and (tasks or running.busy):
                 # 遇到可升级的任务后停止本轮后续派发，让已领取的工作先排空。
                 return tasks
-            key = _write_target(task.type, task.payload.get("interface_id"), task.payload.get("connection_endpoint_id"))
-            if key is not None and key in running.targets:
+            targets = set(_write_targets(
+                task.type, task.payload.get("interface_id"), task.payload.get("connection_endpoint_id"), uci=uci,
+            ))
+            if not running.targets.isdisjoint(targets):
+                # 共享服务正忙时，后续设备操作不能越过本接口已经就绪的写入。
+                # 只保留接口顺序，不把尚未开始的工作算作另一个共享服务的占用者。
+                running.targets.update(key for key in targets if key[0] in {"wg", "gre"})
                 continue
             claimed = db.execute(
                 update(models.AgentTask)
@@ -312,8 +404,7 @@ def claim_ready_tasks(
             )
             if affected_rows(claimed) == 1:
                 tasks.append(task)
-                if key is not None:
-                    running.targets.add(key)
+                running.targets.update(targets)
                 if upgrade or len(tasks) == batch_size:
                     return tasks
     return tasks

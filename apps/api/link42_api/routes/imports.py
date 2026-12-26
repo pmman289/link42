@@ -17,8 +17,10 @@ from ..database import ensure_sqlite_transaction, get_db
 from ..database_results import affected_rows
 from ..import_candidates import (
     existing_interface_names,
+    import_snapshot,
     imported_extras,
     normalize_import_candidate_parsed,
+    require_current_import,
     valid_import_config,
     valid_import_path,
 )
@@ -138,7 +140,8 @@ def import_candidate(
         managed=False,
         deployed_config=raw,
         import_path=candidate.path,
-        extras=imported_extras(parsed),
+        runtime_status="unknown",
+        extras={**imported_extras(parsed), "import_snapshot": import_snapshot(parsed)},
         warnings=import_warnings,
     )
 
@@ -210,6 +213,7 @@ def take_over_imported_interface(interface_id: PathId, db: Session = Depends(get
     if interface.deployed_config is not None and not valid_import_config(interface.deployed_config):
         raise HTTPException(status_code=409, detail="imported config is invalid")
     require_single_peer_import(interface)
+    require_current_import(db, interface)
     enabled_peer_count = count_enabled_peers(interface)
     if enabled_peer_count != 1:
         raise HTTPException(

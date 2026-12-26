@@ -2,22 +2,24 @@
 
 from __future__ import annotations
 
-import re
-
 from fastapi import HTTPException
+from link42_common.connection_types import WIREGUARD_TASKS
 from sqlalchemy.orm import Session
 
 from . import models
 from .node_runtime import (
     json_object,
-    node_uses_openwrt_uci,
+    node_supports_mimic_platform,
+    parse_kernel_major_minor as parse_kernel_major_minor,
     require_online_node,
     require_task_supported,
 )
 from .task_queue import cancel_pending_config_tasks, find_config_task
 from .wireguard_middleware import (
+    managed_link_middleware,
     middleware_task_payloads,
     mimic_endpoint_payloads,
+    oriented_middleware,
     udp2raw_endpoint_payloads,
 )
 from .wireguard_tasks import (
@@ -40,31 +42,6 @@ def require_udp2raw_mode_supported(node: models.Node, raw_mode: str) -> None:
     require_udp2raw_supported(node)
     if raw_mode == "icmp" and "middleware.udp2raw.icmp" not in set(node.agent_capabilities or []):
         raise HTTPException(status_code=409, detail="agent does not support udp2raw ICMP mode")
-
-
-def parse_kernel_major_minor(value: object) -> tuple[int, int]:
-    """从平台上报的内核版本字符串中解析 major/minor。"""
-
-    match = re.match(r"(\d+)\.(\d+)", str(value or ""))
-    if not match:
-        return (0, 0)
-    return (int(match.group(1)), int(match.group(2)))
-
-
-def node_supports_mimic_platform(node: models.Node) -> tuple[bool, str | None]:
-    """判断节点平台是否满足 mimic 的系统、init 和内核要求。"""
-
-    platform = json_object(node.agent_platform)
-    if platform.get("is_openwrt") or node_uses_openwrt_uci(node):
-        return False, "mimic is not supported on OpenWrt nodes"
-    if str(platform.get("os") or "linux").lower() != "linux":
-        return False, "mimic requires Linux nodes"
-    if str(platform.get("service_manager") or "").lower() != "systemd":
-        return False, "mimic requires systemd managed Linux nodes"
-    kernel = platform.get("kernel_version") or platform.get("kernel")
-    if parse_kernel_major_minor(kernel) <= (6, 1):
-        return False, "mimic requires Linux kernel newer than 6.1"
-    return True, None
 
 
 def require_mimic_supported(node: models.Node) -> None:
@@ -150,15 +127,110 @@ def enqueue_middleware_stops(
 
     tails = {}
     for interface, task_type, payload in middleware_task_payloads(middleware, local, peer, "stop"):
-        deployment_types = middleware_deployment_types(payload["plugin"])
-        superseded = [key for key in deployment_types if not keep_pending_apply or key.endswith(".start")]
-        cancel_pending_config_tasks(db, interface, superseded, "middleware configuration replaced or stopped")
-        running = find_config_task(db, interface, deployment_types, ["running"])
-        _, stop = enqueue_interface_task_once_with_task(
-            db, interface, task_type, {**payload, **_after(running.id if running else None, cleanup=True)},
+        tails[interface.node_id] = _enqueue_middleware_stop(
+            db, interface, task_type, payload, keep_pending_apply=keep_pending_apply,
         )
-        tails[interface.node_id] = stop.id
     return tails
+
+
+def _enqueue_middleware_stop(
+    db: Session, interface: models.WireGuardInterface, task_type: str, payload: dict,
+    *, keep_pending_apply: bool = False, after: int | None = None,
+) -> int:
+    deployment_types = middleware_deployment_types(payload["plugin"])
+    superseded = [key for key in deployment_types if not keep_pending_apply or key.endswith(".start")]
+    cancel_pending_config_tasks(db, interface, superseded, "middleware configuration replaced or stopped")
+    if after is None:
+        running = find_config_task(db, interface, deployment_types, ["running"])
+        after = running.id if running else None
+    _, stop = enqueue_interface_task_once_with_task(
+        db, interface, task_type, {**payload, **_after(after, cleanup=True)},
+    )
+    return stop.id
+
+
+def _instance_fields(value: object) -> dict[str, str]:
+    """仅允许清理实例所需的字段，绝不复制部署口令或转发配置。"""
+
+    target = json_object(value)
+    plugin = target.get("plugin")
+    instance = target.get("instance")
+    if isinstance(instance, str) and instance:
+        if plugin == "udp2raw" and target.get("mode") in ("client", "server"):
+            return {"plugin": plugin, "instance": instance, "mode": target["mode"]}
+        bind = target.get("bind_interface")
+        if plugin == "mimic" and isinstance(bind, str) and bind:
+            return {"plugin": plugin, "instance": instance, "bind_interface": bind}
+    raise HTTPException(status_code=409, detail="invalid middleware instance")
+
+
+def detach_middleware(
+    db: Session, interface: models.WireGuardInterface, removed: models.WireGuardInterface | None,
+) -> None:
+    """退役只保留另一端的实例定位信息，不派发停止或删除任务。"""
+
+    extras = {k: v for k, v in json_object(interface.extras).items()
+              if k not in {"managed_endpoint", "middleware", "middleware_instance"}}
+    middleware = managed_link_middleware(interface)
+    if middleware:
+        if removed is not None:
+            oriented = oriented_middleware(db, interface, removed)
+            _, _, binding = middleware_task_payloads(oriented, interface, removed, "stop")[0]
+        else:
+            # 旧记录缺失双向接口引用时，只能采用这个配置实例自己的部署快照。
+            apply = find_config_task(
+                db, interface, [f"middleware.{middleware.get('type')}.apply"],
+                ["pending", "running", "succeeded", "failed", "cancelled"],
+            )
+            binding = apply.payload if apply else {}
+        extras["retained_middleware"] = _instance_fields(binding)
+    interface.extras = extras
+
+
+def _retained_middleware(interface: models.WireGuardInterface) -> dict[str, str] | None:
+    target = json_object(interface.extras).get("retained_middleware")
+    return _instance_fields(target) if target is not None else None
+
+
+def enqueue_retained_middleware_start(db: Session, interface: models.WireGuardInterface) -> int | None:
+    """管理员显式重启保留端时，先恢复它原有的代理实例。"""
+
+    target = _retained_middleware(interface)
+    if not target:
+        return None
+    _, start = enqueue_interface_task_once_with_task(db, interface, f"middleware.{target['plugin']}.start", target)
+    return start.id
+
+
+def enqueue_retained_middleware_stop(db: Session, interface: models.WireGuardInterface) -> int | None:
+    """停止保留端时撤销尚未领取的代理部署，并等接口停止后再停代理。"""
+
+    target = _retained_middleware(interface)
+    if not target:
+        return None
+    stop = find_config_task(db, interface, [WIREGUARD_TASKS.stop], ["pending", "running"])
+    return _enqueue_middleware_stop(
+        db, interface, f"middleware.{target['plugin']}.stop", target, after=stop.id if stop else None,
+    )
+
+
+def enqueue_retained_middleware_cleanup(
+    db: Session, interface: models.WireGuardInterface, *, delete_node_config: bool,
+) -> int | None:
+    """只删除记录时保留节点文件，明确要求同步清理时先停再删。"""
+
+    target = _retained_middleware(interface)
+    if not target:
+        return None
+    plugin = target["plugin"]
+    if not delete_node_config:
+        cancel_pending_config_tasks(db, interface, middleware_deployment_types(plugin), "interface deleted")
+        return None
+    stop = _enqueue_middleware_stop(db, interface, f"middleware.{plugin}.stop", target)
+    _, cleanup = enqueue_interface_task_once_with_task(
+        db, interface, f"middleware.{plugin}.delete", {**target, **_after(stop, cleanup=True)},
+    )
+    return cleanup.id
 
 
 def enqueue_middleware_cleanup_tasks(

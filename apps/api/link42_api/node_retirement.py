@@ -10,7 +10,24 @@ from sqlalchemy import delete, or_, select, update
 from sqlalchemy.orm import Session, joinedload, load_only, selectinload
 
 from . import models, schemas
+from .middleware_deployment import detach_middleware
 from .monitoring import delete_link_monitors_where
+
+
+def cancel_node_plans(db: Session, node_id: int, interface_ids: list[int]) -> None:
+    """在移除节点及任务之前取消尚未完成的计划，避免复用 ID 后误部署。"""
+
+    plan = models.ChangePlan
+    db.execute(
+        update(plan).where(
+            plan.status.in_(["draft", "confirmed"]),
+            or_(
+                plan.payload["task_payload"]["interface_id"].as_integer().in_(interface_ids),
+                plan.payload["task_payload"]["node_id"].as_integer() == node_id,
+                plan.id.in_(select(models.AgentTask.change_plan_id).where(models.AgentTask.node_id == node_id)),
+            ),
+        ).values(status="cancelled").execution_options(synchronize_session="fetch")
+    )
 
 
 class NodeRetirement:
@@ -70,27 +87,30 @@ class NodeRetirement:
         """先解除跨节点外键，再移除本端记录。不向任何 Agent 派发任务。"""
 
         node_id = self.node_id
-        plan = models.ChangePlan
-        db.execute(
-            update(plan).where(
-                plan.status.in_(["draft", "confirmed"]),
-                or_(
-                    plan.payload["task_payload"]["interface_id"].as_integer().in_(self.interface_ids),
-                    plan.payload["task_payload"]["node_id"].as_integer() == node_id,
-                    plan.id.in_(select(models.AgentTask.change_plan_id).where(models.AgentTask.node_id == node_id)),
-                ),
-            ).values(status="cancelled").execution_options(synchronize_session="fetch")
-        )
+        cancel_node_plans(db, node_id, self.interface_ids)
+        wg = models.WireGuardInterface
+        # 旧库有时只留了反向外键。按实际关联找回实例名与方向，不能用节点名猜测。
+        removed_by_id = {
+            item.id: item for item in db.scalars(
+                select(wg).where(wg.id.in_(self.interface_ids)).options(
+                    load_only(wg.extras),
+                    selectinload(wg.peers).load_only(models.WireGuardPeer.peer_interface_id),
+                )
+            )
+        }
+        removed_by_remote_id = {
+            link.peer_interface_id: item for item in removed_by_id.values() for link in item.peers
+            if link.peer_interface_id is not None
+        }
         for peer in self.remote_peers:
+            interface = peer.interface
+            if interface.source == "managed-node":
+                removed_interface = removed_by_id.get(peer.peer_interface_id) if peer.peer_interface_id else None
+                detach_middleware(db, interface, removed_interface or removed_by_remote_id.get(interface.id))
+                interface.source = "created"
             peer.peer_node_id = peer.peer_interface_id = None
             if peer.source == "managed-node":
                 peer.source = "created"
-            interface = peer.interface
-            if interface.source == "managed-node":
-                interface.source = "created"
-                # 保留实际 Endpoint、密钥和配置实例标识，只解除双端管理。
-                extras = interface.extras if isinstance(interface.extras, dict) else {}
-                interface.extras = {k: v for k, v in extras.items() if k not in {"managed_endpoint", "middleware"}}
 
         empty_connections = []
         local_endpoints: list[int] = []

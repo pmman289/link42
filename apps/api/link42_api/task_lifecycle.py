@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
-import logging
+from collections.abc import Iterable, Iterator
+from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Any
+import logging
+from typing import Any, NamedTuple
 
 from link42_common.agent_protocol import AGENT_MUTATING_TASKS
 from link42_common.connection_types import GRE_TASKS, WIREGUARD_TASKS
 from link42_common.diagnostics import scrub_text_for_log, summarize_task_result
 from link42_common.time import utc_now
-from sqlalchemy import and_, or_, select, update
+from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.orm import Session
 
 from . import models
@@ -177,7 +179,11 @@ def _running_overdue(now: datetime):
     cutoff = now - AGENT_TASK_RUNNING_TIMEOUT
     return or_(
         models.AgentTask.started_at <= cutoff,
-        and_(models.AgentTask.started_at.is_(None), models.AgentTask.created_at <= cutoff),
+        # 部分旧库既没有领取时间也没有创建时间，不能让这些任务永久占用节点。
+        and_(
+            models.AgentTask.started_at.is_(None),
+            or_(models.AgentTask.created_at.is_(None), models.AgentTask.created_at <= cutoff),
+        ),
         query_expired,
     )
 
@@ -187,7 +193,7 @@ def expire_task_if_overdue(db: Session, task: models.AgentTask, now: datetime) -
 
     if task.status == "running":
         start = task.started_at or task.created_at
-        if task.queue != "query" and (not start or start > now - AGENT_TASK_RUNNING_TIMEOUT):
+        if task.queue != "query" and start is not None and start > now - AGENT_TASK_RUNNING_TIMEOUT:
             return False
         condition = _running_overdue(now)
     elif task.status == "pending" and task.deadline_at and task.deadline_at <= now:
@@ -220,7 +226,79 @@ def expire_overdue_pending_agent_tasks(
     return _expire_agent_tasks(db, node_id, now, status="pending", condition=models.AgentTask.deadline_at <= now)
 
 
-def is_task_ready_for_poll(db: Session, task: models.AgentTask, now: datetime) -> bool:
+class _DependencyState(NamedTuple):
+    id: int
+    node_id: int
+    type: str
+    status: str
+
+
+@dataclass
+class _Dependency:
+    task: models.AgentTask | _DependencyState
+    parent_id: int | None
+    diagnostics: dict[str, object] | None = None
+
+    def failure_summary(self, db: Session) -> dict[str, object]:
+        if self.diagnostics is None:
+            result = self.task.result if isinstance(self.task, models.AgentTask) else db.scalar(
+                select(models.AgentTask.result).where(models.AgentTask.id == self.task.id)
+            )
+            self.diagnostics = summarize_task_result(result)
+        return self.diagnostics
+
+
+def _read_dependencies(db: Session, ids: set[int]) -> Iterator[_Dependency]:
+    """按层读取依赖。仅回退改名和失败诊断需要原任务的正文或结果。"""
+
+    model = models.AgentTask
+    # SQLite 只抽取未加密的数字 ID。整列密文、字符串 ID 和非规范 JSON
+    # 仍走原始解码与类型检查，避免把 true 当作任务 1。
+    if db.get_bind().dialect.name == "sqlite":
+        rows = db.execute(select(
+            model.id, model.node_id, model.type, model.status,
+            func.json_type(model.payload),
+            func.json_type(model.payload, "$.depends_on_task_id"),
+            model.payload["depends_on_task_id"].as_integer(),
+        ).where(model.id.in_(ids)))
+        legacy = set()
+        for task_id, node_id, kind, status, root_type, value_type, parent in rows:
+            if root_type != "object" or value_type not in (None, "null", "integer"):
+                legacy.add(task_id)
+                continue
+            if type(parent) is not int or not 0 < parent < 2**63:
+                parent = None
+            yield _Dependency(_DependencyState(task_id, node_id, kind, status), parent)
+        ids = legacy
+    if ids:
+        query = select(model).where(model.id.in_(ids)).execution_options(populate_existing=True)
+        for task in db.scalars(query):
+            yield _Dependency(task, task_dependency_id(task))
+
+
+def prefetch_task_dependencies(
+    db: Session, node_id: int, tasks: Iterable[models.AgentTask],
+) -> dict[int, _Dependency]:
+    """同页复用依赖，不跨节点追踪。保留会话对象以观察本轮先前任务的状态变化。"""
+
+    links = {task.id: _Dependency(task, task_dependency_id(task)) for task in tasks}
+    parents = {link.parent_id for link in links.values() if link.parent_id is not None}
+    for _ in range(MAX_AGENT_TASK_DEPENDENCY_DEPTH + 1):
+        parents.difference_update(links)
+        if not parents:
+            break
+        current = _read_dependencies(db, parents)
+        parents = set()
+        for link in current:
+            links[link.task.id] = link
+            if link.task.node_id == node_id and link.parent_id is not None:
+                parents.add(link.parent_id)
+    return links
+
+
+def is_task_ready_for_poll(
+    db: Session, task: models.AgentTask, now: datetime, *, dependencies: dict[int, _Dependency] | None = None,
+) -> bool:
     """判断 pending 任务的依赖是否已满足；依赖失败时同步标记失败。"""
 
     def fail_dependency(result: dict[str, Any]) -> bool:
@@ -234,14 +312,17 @@ def is_task_ready_for_poll(db: Session, task: models.AgentTask, now: datetime) -
         if isinstance(task.payload, dict) and task.payload.get("depends_on_task_id") not in (None, ""):
             return fail_dependency({"error": "invalid dependency task id"})
         return True
-    dependency = db.get(models.AgentTask, dependency_id)
-    if dependency is None:
+    if dependencies is None:
+        dependencies = prefetch_task_dependencies(db, task.node_id, [task])
+    cursor = dependencies.get(dependency_id)
+    if cursor is None:
         result = {
             "error": f"dependency task {dependency_id} was not found",
             "dependency_task_id": dependency_id,
         }
         logger.warning("Agent 任务依赖不存在 task_id=%s dependency_task_id=%s", task.id, dependency_id)
         return fail_dependency(result)
+    dependency = cursor.task
     if dependency.node_id != task.node_id:
         result = {
             "error": f"dependency task {dependency_id} belongs to another node",
@@ -252,29 +333,27 @@ def is_task_ready_for_poll(db: Session, task: models.AgentTask, now: datetime) -
     # 依赖来自内部任务编排，但旧库或手工修复可能留下环。沿链检查有限深度，
     # 发现环或异常深链立即失败，避免 Agent 永久看不到这些任务。
     seen = {task.id}
-    cursor = dependency
     for _ in range(MAX_AGENT_TASK_DEPENDENCY_DEPTH):
-        if cursor.id in seen:
+        if cursor.task.id in seen:
             result = {
                 "error": "agent task dependency cycle detected",
                 "dependency_task_id": dependency_id,
             }
             logger.warning("Agent 任务依赖形成环 task_id=%s dependency_task_id=%s", task.id, dependency_id)
             return fail_dependency(result)
-        seen.add(cursor.id)
-        next_id = task_dependency_id(cursor)
+        seen.add(cursor.task.id)
+        next_id = cursor.parent_id
         if next_id is None:
             break
-        next_task = db.get(models.AgentTask, next_id)
-        if next_task is None:
+        cursor = dependencies.get(next_id)
+        if cursor is None:
             result = {
                 "error": f"dependency task {next_id} was not found",
                 "dependency_task_id": dependency_id,
             }
             logger.warning("Agent 任务依赖链断裂 task_id=%s dependency_task_id=%s", task.id, dependency_id)
             return fail_dependency(result)
-        cursor = next_task
-        if cursor.node_id != task.node_id:
+        if cursor.task.node_id != task.node_id:
             result = {
                 "error": f"dependency task {next_id} belongs to another node",
                 "dependency_task_id": dependency_id,
@@ -306,21 +385,27 @@ def is_task_ready_for_poll(db: Session, task: models.AgentTask, now: datetime) -
         continue_after_failure and dependency.status in {"failed", "cancelled"}
     ):
         # 改名进行中排入的停止操作需要等待改名结果，回退后应停止原来的接口。
-        source = dependency.payload if isinstance(dependency.payload, dict) else {}
         if (
             task.type == WIREGUARD_TASKS.stop and dependency.type == WIREGUARD_TASKS.apply_config
-            and dependency.status != "succeeded" and source.get("rename_with_rollback") is True
-            and source.get("config_identity") and source["config_identity"] == task_payload.get("config_identity")
-            and source.get("previous_interface_name")
+            and dependency.status != "succeeded"
         ):
-            task.payload = {**task_payload, "interface_name": source["previous_interface_name"]}
+            original = dependency.payload if isinstance(dependency, models.AgentTask) else db.scalar(
+                select(models.AgentTask.payload).where(models.AgentTask.id == dependency_id)
+            )
+            source = original if isinstance(original, dict) else {}
+            if (
+                source.get("rename_with_rollback") is True
+                and source.get("config_identity") and source["config_identity"] == task_payload.get("config_identity")
+                and source.get("previous_interface_name")
+            ):
+                task.payload = {**task_payload, "interface_name": source["previous_interface_name"]}
         return True
     if dependency.status in {"failed", "cancelled"}:
         result = {
             "error": f"dependency task {dependency_id} ended with status {dependency.status}",
             "dependency_task_id": dependency_id,
             "dependency_status": dependency.status,
-            "dependency_result": summarize_task_result(dependency.result),
+            "dependency_result": dependencies[dependency_id].failure_summary(db),
         }
         logger.warning(
             "Agent 任务依赖失败 task_id=%s dependency_task_id=%s dependency_status=%s",
@@ -362,7 +447,20 @@ def normalize_agent_task_report(
         return "failed", {**result, "error_code": "dry_run", "error": "dry run did not apply changes"}
     if task.type == "agent.self_upgrade" and result.get("status") in ("failed", "rolled_back"):
         return "failed", result
+    if task.type in {"node_plugin.bird.apply", "node_plugin.bird.apply_many"} and result.get("applied") is False:
+        # 旧 Agent 在校验或重载失败并回滚后仍可能上报 succeeded，保留完整的命令诊断。
+        return "failed", {**result, "error": result.get("error") or "BIRD configuration was not applied"}
     payload = task.payload if isinstance(task.payload, dict) else {}
+    if (
+        task.type in (WIREGUARD_TASKS.apply_config, WIREGUARD_TASKS.delete_config)
+        and "expected_config_sha256" in payload and result.get("file_guard_verified") is not True
+    ):
+        return "failed", {**result, "error": "WireGuard file check was not confirmed"}
+    if (
+        task.type == GRE_TASKS.start and payload.get("start_with_config") is True
+        and result.get("config_applied") is not True
+    ):
+        return "failed", {**result, "error": "GRE startup did not confirm configuration was applied"}
     if (
         task.type == WIREGUARD_TASKS.apply_config and payload.get("rename_with_rollback") is True
         and not wireguard_rename_confirmed(payload, result)

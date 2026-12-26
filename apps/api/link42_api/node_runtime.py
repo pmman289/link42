@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from datetime import datetime, timedelta
 from typing import Any, NamedTuple
 
@@ -10,6 +11,7 @@ from fastapi import HTTPException
 from link42_common.connection_types import TASK_REQUIREMENTS
 from link42_common.security import verify_token
 from link42_common.time import utc_now
+from link42_common.version import AGENT_PROTOCOL_VERSION
 from sqlalchemy import Integer, bindparam, select, update
 from sqlalchemy.orm import Session
 
@@ -191,6 +193,10 @@ def update_agent_metadata(
     # Agent 每次注册/心跳都会完整上报能力列表；空列表也必须覆盖旧值，
     # 否则 Agent 降级或插件卸载后主控仍会把任务派给已不存在的能力。
     if capabilities is not None:
+        # 旧表中没有快照和空快照都表示为 []。未填任何版本但已提交能力的
+        # 请求使用当前 v1 协议，记住这一点，避免下次省略字段时重新补齐能力。
+        if node.agent_version is None and node.agent_protocol_version is None:
+            node.agent_protocol_version = AGENT_PROTOCOL_VERSION
         node.agent_capabilities = sorted(set(capabilities))
         if "middleware.mimic" in set(capabilities):
             node.middleware_install_status = "mimic_ready"
@@ -237,7 +243,7 @@ def agent_satisfies_task(node: models.Node, task_type: str) -> bool:
     capabilities = set(node.agent_capabilities or [])
     # 尚未注册过的旧节点没有能力快照，保留第一版 WireGuard 兼容默认值；
     # 已注册 Agent 即使上报空列表也必须按空列表处理。
-    if node.agent_version is None:
+    if node.agent_version is None and node.agent_protocol_version is None and not capabilities:
         capabilities.update({"wireguard", "wg_quick_import"})
     return all(capability in capabilities for capability in requirement.get("capabilities", []))
 
@@ -250,6 +256,31 @@ def node_uses_openwrt_uci(node: models.Node | None) -> bool:
     platform = json_object(node.agent_platform)
     capabilities = set(node.agent_capabilities or [])
     return platform.get("service_manager") == "openwrt-uci" or "service:openwrt-uci" in capabilities
+
+
+def parse_kernel_major_minor(value: object) -> tuple[int, int]:
+    """读取内核的主次版本，拒绝异常长度的版本号。"""
+
+    match = re.match(r"([0-9]{1,5})\.([0-9]{1,5})(?![0-9])", str(value or ""))
+    if not match:
+        return (0, 0)
+    return int(match.group(1)), int(match.group(2))
+
+
+def node_supports_mimic_platform(node: models.Node) -> tuple[bool, str | None]:
+    """入队和领取使用相同的平台、服务管理器与内核检查。"""
+
+    platform = json_object(node.agent_platform)
+    if platform.get("is_openwrt") or node_uses_openwrt_uci(node):
+        return False, "mimic is not supported on OpenWrt nodes"
+    if str(platform.get("os") or "linux").lower() != "linux":
+        return False, "mimic requires Linux nodes"
+    if str(platform.get("service_manager") or "").lower() != "systemd":
+        return False, "mimic requires systemd managed Linux nodes"
+    kernel = platform.get("kernel_version") or platform.get("kernel")
+    if parse_kernel_major_minor(kernel) <= (6, 1):
+        return False, "mimic requires Linux kernel newer than 6.1"
+    return True, None
 
 
 def require_task_supported(node: models.Node, task_type: str) -> None:

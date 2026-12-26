@@ -6,7 +6,7 @@ from datetime import timedelta
 from threading import Barrier
 
 import pytest
-from control_fixtures import IDENTITY
+from control_fixtures import IDENTITY, prepare_upgrade_release
 from control_fixtures import db as db
 from fastapi import HTTPException
 from link42_api import database, models, node_runtime, schemas
@@ -187,10 +187,14 @@ def test_dispatch_rechecks_upgrade_capabilities_and_queue_after_prefetch(session
 
 
 @pytest.mark.parametrize("first", ["agent.self_upgrade", "wireguard.start_interface"])
-def test_two_polls_preserve_upgrade_and_device_exclusivity(sessions, monkeypatch, first):
+def test_two_polls_preserve_upgrade_and_device_exclusivity(sessions, monkeypatch, tmp_path, first):
     with sessions.begin() as db:
+        payload = (
+            prepare_upgrade_release(db, tmp_path, monkeypatch)
+            if first == "agent.self_upgrade" else {"interface_id": 4}
+        )
         db.add_all([
-            models.AgentTask(node_id=1, type=first, payload={"interface_id": 4}),
+            models.AgentTask(node_id=1, type=first, payload=payload),
             models.AgentTask(node_id=1, type="wireguard.stop_interface", payload={"interface_id": 4}),
         ])
     barrier = Barrier(2, timeout=10)

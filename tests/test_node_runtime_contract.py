@@ -11,7 +11,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from control_fixtures import IDENTITY, db as db
+from control_fixtures import IDENTITY, UPGRADE_PLATFORM, prepare_upgrade_release, db as db
 from link42_agent import main, system
 from link42_agent.client import AgentClient
 from link42_agent.config import AgentConfig
@@ -22,7 +22,7 @@ from link42_api.routes import agent
 from link42_common.version import AGENT_PROTOCOL_VERSION, AGENT_VERSION
 
 
-PLATFORM = main.AgentSnapshot(["wireguard", "agent.self_upgrade"], {"service_manager": "systemd"})
+PLATFORM = main.AgentSnapshot(["wireguard", "agent.self_upgrade"], UPGRADE_PLATFORM.copy())
 
 
 @pytest.fixture
@@ -118,13 +118,17 @@ def test_controller_records_dry_run_as_failed_and_never_deploys(node, db, monkey
     runner.assert_not_called()
 
 
-def test_same_version_restart_receipt_unblocks_queue_without_an_extra_claim(node, db, monkeypatch):
+def test_same_version_restart_receipt_unblocks_queue_without_an_extra_claim(node, db, monkeypatch, tmp_path):
     client, reports = node
     controller_node = db.get(models.Node, 1)
     assert controller_node.agent_protocol_version == AGENT_PROTOCOL_VERSION == 1
     controller_node.agent_update_status = "queued"
     identity = {"target_version": AGENT_VERSION, "upgrade_id": "ba" * 16}
-    upgrade = models.AgentTask(node_id=1, type="agent.self_upgrade", payload=identity)
+    release = prepare_upgrade_release(db, tmp_path, monkeypatch, AGENT_VERSION)
+    upgrade = models.AgentTask(
+        node_id=1, type="agent.self_upgrade",
+        payload={**release, **identity, "force": True, "current_version": AGENT_VERSION},
+    )
     following = models.AgentTask(node_id=1, type="wireguard.status", payload={"interface_name": "wg0"})
     db.add_all([upgrade, following])
     db.commit()

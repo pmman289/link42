@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
 from link42_api import main, models, schemas
 from link42_api.database import Base
 from link42_api.task_identity import config_identity
-from link42_api.task_lifecycle import is_task_ready_for_poll
+from link42_api.task_lifecycle import apply_task_outcome, is_task_ready_for_poll
 from link42_common.version import AGENT_VERSION
 
 
@@ -77,10 +77,10 @@ def queue(db, node_id=1):
 
 
 def complete(db):
-    for task in db.scalars(select(models.AgentTask)):
+    for task in db.scalars(select(models.AgentTask).where(models.AgentTask.status == "pending").order_by(models.AgentTask.id)):
         task.status = "succeeded"
-    for item in db.scalars(select(models.WireGuardInterface)):
-        item.runtime_status = "running"
+        db.flush()
+        apply_task_outcome(db, task)
     db.commit()
 
 
@@ -330,6 +330,9 @@ def test_normal_restart_never_redeploys_the_successful_side(db):
 
 def test_edit_cannot_overtake_requested_stop(db):
     left, _ = create(db)
+    complete(db)
+    main.update_managed_link(left, schemas.ManagedLinkUpdate(**options()), db)
+    assert queue(db)["wireguard.apply_config"].status == "pending"
     main.stop_managed_link(left, db)
     with pytest.raises(HTTPException) as busy:
         main.update_managed_link(left, schemas.ManagedLinkUpdate(**options()), db)
