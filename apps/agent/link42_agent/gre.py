@@ -899,13 +899,12 @@ def gre_systemd_stop_commands(interface_name: str) -> list[list[str]]:
     ]
 
 
-def stop_gre_interface(
-    payload: dict[str, Any], dry_run: bool = False, use_service: bool = True, *, config_dir: str | None = None,
+def _stop_one_gre(
+    interface_name: str, *, dry_run: bool, use_service: bool, config_dir: str | None, openwrt: bool,
 ) -> dict[str, Any]:
-    """幂等停止 GRE 接口，接口不存在也视为成功。"""
+    """停止单个已校验的接口，保留配置文件以便恢复。"""
 
-    interface_name = validate_interface_name(payload["interface_name"])
-    if use_service and openwrt_gre_available():
+    if openwrt:
         return stop_openwrt_gre_interface(interface_name, dry_run=dry_run)
     if use_service and gre_systemd_available():
         service_commands = gre_systemd_stop_commands(interface_name)
@@ -932,6 +931,36 @@ def stop_gre_interface(
     return {"changed": result["returncode"] == 0, "delete": result, "runtime_status": "stopped"}
 
 
+def stop_gre_interface(
+    payload: dict[str, Any], dry_run: bool = False, use_service: bool = True, *, config_dir: str | None = None,
+) -> dict[str, Any]:
+    """改名部署可能被中途取消，确认新旧名称的归属后停止两处运行态。"""
+
+    current = validate_interface_name(payload["interface_name"])
+    old_name = payload.get("previous_interface_name")
+    previous = validate_interface_name(old_name, "previous interface name") if old_name else None
+    openwrt = use_service and openwrt_gre_available()
+    if previous and previous != current and not dry_run:
+        if openwrt:
+            snapshot = read_network(run_command, uci_command())
+            for name in (current, previous):
+                openwrt_gre_managed_sections(snapshot, name)
+        else:
+            require_managed_gre_device(previous, config_dir)
+
+    def stop(name: str) -> dict[str, Any]:
+        return _stop_one_gre(
+            name, dry_run=dry_run, use_service=use_service, config_dir=config_dir, openwrt=openwrt,
+        )
+
+    result = stop(current)
+    if previous and previous != current:
+        previous_stop = stop(previous)
+        result["previous_stop"] = previous_stop
+        result["changed"] = bool(result["changed"] or previous_stop["changed"])
+    return result
+
+
 def delete_gre_config(payload: dict[str, Any], config_dir: str | None = None, dry_run: bool = False) -> dict[str, Any]:
     """停止 GRE 接口并删除 Link42 管理的配置文件。"""
 
@@ -940,12 +969,10 @@ def delete_gre_config(payload: dict[str, Any], config_dir: str | None = None, dr
     previous = validate_interface_name(previous_value, "previous interface name") if previous_value else None
     openwrt = openwrt_gre_available()
     delete_config = delete_openwrt_gre_config_file if openwrt else delete_gre_config_file
-    if not openwrt and not dry_run and previous and previous != interface_name:
-        require_managed_gre_device(previous, config_dir)
     stop_result = stop_gre_interface(payload, dry_run=dry_run, config_dir=config_dir)
-    previous_stop = previous_config = None
+    previous_stop = stop_result.pop("previous_stop", None)
+    previous_config = None
     if previous and previous != interface_name:
-        previous_stop = stop_gre_interface({"interface_name": previous}, dry_run=dry_run, config_dir=config_dir)
         previous_config = delete_config(previous, config_dir, dry_run=dry_run)
     current_config = delete_config(interface_name, config_dir, dry_run=dry_run)
     return {

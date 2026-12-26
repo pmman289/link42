@@ -308,3 +308,55 @@ def test_middleware_directories_are_selected_locally(key, tmp_path, monkeypatch)
         monkeypatch.setenv(key, invalid)
         with pytest.raises(ValueError, match=key):
             _configured_directory(key, "/fallback")
+
+
+@pytest.mark.parametrize("systemd", [False, True])
+def test_interrupted_gre_rename_stops_both_names_and_keeps_configs(devices, tmp_path, monkeypatch, systemd):
+    monkeypatch.setattr(gre, "gre_systemd_available", lambda: systemd)
+    monkeypatch.setattr(gre, "systemctl_command", lambda: "systemctl")
+    for name in ("tunnel0", "old"):
+        (devices / name).mkdir()
+        (devices / name / "type").write_text("778")
+        (tmp_path / f"{name}.json").write_text(json.dumps({**GRE, "interface_name": name}))
+    request = {**GRE, "previous_interface_name": "old"}
+    preview = gre.stop_gre_interface(request, config_dir=str(tmp_path), dry_run=True)
+    gre.run_command.assert_not_called()
+    assert preview["previous_stop"]["commands"][-1] == ["ip", "link", "del", "old"]
+    result = gre.stop_gre_interface(request, config_dir=str(tmp_path))
+    assert result["runtime_status"] == result["previous_stop"]["runtime_status"] == "stopped"
+    assert result["changed"] and result["previous_stop"]["changed"]
+    assert [call.args[0] for call in gre.run_command.call_args_list] == [
+        *preview["commands"], *preview["previous_stop"]["commands"],
+    ]
+    assert (tmp_path / "old.json").exists() and (tmp_path / "tunnel0.json").exists()
+
+
+def test_gre_stop_checks_previous_owner_before_stopping_new_interface(devices, tmp_path):
+    (devices / "old").mkdir()
+    (devices / "old/type").write_text("778")
+    with pytest.raises(RuntimeError, match="ownership"):
+        gre.stop_gre_interface({**GRE, "previous_interface_name": "old"}, config_dir=str(tmp_path))
+    gre.run_command.assert_not_called()
+
+
+def test_gre_stop_current_and_previous_are_identical(devices, tmp_path):
+    result = gre.stop_gre_interface({**GRE, "previous_interface_name": "tunnel0"}, config_dir=str(tmp_path))
+    assert "previous_stop" not in result
+    gre.run_command.assert_called_once_with(["ip", "link", "del", "tunnel0"], allow_failure=True)
+
+
+def test_gre_stop_validates_openwrt_owners_before_any_changes(devices, tmp_path, monkeypatch):
+    monkeypatch.setattr(gre, "openwrt_gre_available", lambda: True)
+    monkeypatch.setattr(gre, "uci_command", lambda: "uci")
+    monkeypatch.setattr(gre, "OPENWRT_NETWORK_CONFIG", tmp_path / "network")
+    stop = Mock(side_effect=lambda name, **kw: {"changed": name == "old", "runtime_status": "stopped"})
+    monkeypatch.setattr(gre, "stop_openwrt_gre_interface", stop)
+    request = {**GRE, "previous_interface_name": "old"}
+    gre.run_command.return_value = {**OK, "stdout": "network.old=interface\nnetwork.old.proto='static'"}
+    with pytest.raises(RuntimeError, match="already in use"):
+        gre.stop_gre_interface(request, config_dir=str(tmp_path))
+    stop.assert_not_called()
+    gre.run_command.return_value = {**OK, "stdout": "network.old=interface\nnetwork.old.link42_gre_name='old'"}
+    result = gre.stop_gre_interface(request, config_dir=str(tmp_path))
+    assert result["changed"] and result["previous_stop"]["changed"]
+    assert [call.args[0] for call in stop.call_args_list] == ["tunnel0", "old"]
