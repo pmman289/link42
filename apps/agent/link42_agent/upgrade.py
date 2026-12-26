@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import ast
+from dataclasses import dataclass
 import gzip
 import hashlib
 import json
 import logging
 import os
 import re
+import secrets
 import shutil
 import sys
 import subprocess
@@ -23,7 +25,13 @@ from .config import AgentConfig, controller_origin
 from .commands import run_bounded_command, subprocess_env
 from .controller_http import open_controller_asset
 from .system import get_service_manager_name
-from .validation import atomic_write_text, ensure_managed_directory, managed_child_path, read_existing_bytes
+from .validation import (
+    atomic_write_text,
+    ensure_managed_directory,
+    managed_child_path,
+    read_existing_bytes,
+    reject_symlink_components,
+)
 
 
 def _default_source_dir() -> Path:
@@ -35,6 +43,30 @@ def _default_source_dir() -> Path:
     return Path("/opt/link42-agent/src")
 
 
+DEFAULT_SERVICE_NAME = "link42-agent"
+AGENT_SERVICE_NAME = os.getenv("LINK42_AGENT_SERVICE_NAME") or DEFAULT_SERVICE_NAME
+
+
+def _service_name(name: str) -> str:
+    """与安装器保持一致。点和后缀是实例名的一部分。"""
+
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", name):
+        raise ValueError("unsupported agent service name in LINK42_AGENT_SERVICE_NAME")
+    return name
+
+
+def _instance_directory(root: Path, name: str) -> Path:
+    if _service_name(name) == DEFAULT_SERVICE_NAME:
+        return root
+    return root / "instances" / name
+
+
+def _source_paths(source: Path, name: str) -> tuple[Path, Path]:
+    suffix = "" if _service_name(name) == DEFAULT_SERVICE_NAME else f".{name}"
+    base = f".link42-agent-src{suffix}"
+    return source.parent / f"{base}.new", source.parent / f"{base}.bak"
+
+
 OPENWRT_SOURCE_DIR = Path(os.getenv("LINK42_AGENT_SOURCE_DIR", str(_default_source_dir())))
 # 部分 OpenWrt 设备的 /var 是指向 tmpfs 的符号链接。升级文件存到安装目录下，
 # 避免放宽受管目录的防链接保护，也能在重启后保留回执。
@@ -42,13 +74,14 @@ _DEFAULT_UPGRADE_DIR = (
     OPENWRT_SOURCE_DIR.parent / ".link42-agent-upgrade"
     if Path("/etc/openwrt_release").is_file() else Path("/var/lib/link42/agent")
 )
-UPGRADE_DIR = Path(os.getenv("LINK42_AGENT_UPGRADE_DIR", str(_DEFAULT_UPGRADE_DIR)))
+UPGRADE_ROOT = Path(os.getenv("LINK42_AGENT_UPGRADE_DIR") or _DEFAULT_UPGRADE_DIR)
+UPGRADE_DIR = _instance_directory(UPGRADE_ROOT, AGENT_SERVICE_NAME)
 NEW_BINARY = UPGRADE_DIR / "link42-agent.new"
 NEW_SOURCE_ARCHIVE = UPGRADE_DIR / "link42-agent-source.new.tar.gz"
 UPGRADE_SCRIPT = UPGRADE_DIR / "upgrade.sh"
 STATE_FILE = UPGRADE_DIR / "upgrade-state.json"
 DEFAULT_BINARY_PATH = Path("/usr/local/bin/link42-agent")
-AGENT_SERVICE_NAME = os.getenv("LINK42_AGENT_SERVICE_NAME", "link42-agent")
+OPENWRT_INIT_DIR = Path("/etc/init.d")
 # Prevent a malformed controller response (or a corrupted release manifest)
 # from filling the agent's filesystem even when the manifest omits ``size``.
 MAX_DOWNLOAD_SIZE = 512 * 1024 * 1024
@@ -70,10 +103,25 @@ def _validated_identity(payload: dict[str, Any]) -> tuple[str, str | None]:
     return version, upgrade_id
 
 
+def _check_upgrade_owner(*, register: bool = False) -> None:
+    """两个显式配置可能碰巧指向同一最终目录，不能互读回执或覆盖备份。"""
+
+    marker = UPGRADE_DIR / ".link42-upgrade-owner"
+    try:
+        owner = read_existing_bytes(marker, max_bytes=128)
+    except FileNotFoundError:
+        if register:
+            atomic_write_text(marker, f"{AGENT_SERVICE_NAME}\n")
+        return
+    if owner != f"{AGENT_SERVICE_NAME}\n".encode():
+        raise ValueError("LINK42_AGENT_UPGRADE_DIR 已登记给其他 Agent 服务，请使用独立升级目录")
+
+
 def read_upgrade_receipt() -> dict[str, str] | None:
     """读取重启脚本留下的最小回执。历史状态没有任务标识，仍由主控通过版本判断。"""
 
     try:
+        _check_upgrade_owner()
         data = json.loads(read_existing_bytes(STATE_FILE, max_bytes=4096).decode("utf-8"))
         if not isinstance(data, dict) or "upgrade_id" not in data:
             return None
@@ -95,25 +143,36 @@ def read_upgrade_receipt() -> dict[str, str] | None:
         return None
 
 
+def _check_directory(path: Path, label: str) -> None:
+    if (not path.is_absolute() or path.parent == path or ".." in path.parts
+            or any(ord(char) < 32 or ord(char) == 127 for char in str(path))):
+        raise ValueError(f"invalid agent {label} directory")
+    reject_symlink_components(path)
+
+
 def _validate_upgrade_paths(source_dir: Path | None) -> None:
     """升级文件目录必须独立，源码回滚只操作能够确认的安装目录。"""
 
-    if not UPGRADE_DIR.is_absolute() or UPGRADE_DIR.parent == UPGRADE_DIR or ".." in UPGRADE_DIR.parts:
-        raise ValueError("invalid agent upgrade directory")
+    _check_directory(UPGRADE_ROOT, "upgrade")
+    _check_directory(UPGRADE_DIR, "upgrade")
     if source_dir is None:
         return
-    if (
-        not source_dir.is_absolute() or ".." in source_dir.parts or source_dir.parent == source_dir
-        or source_dir.name in {".link42-agent-src.new", ".link42-agent-src.bak"}
-        or source_dir.is_symlink()
-        or not (source_dir / "apps/agent/link42_agent/main.py").is_file()
-        or not (source_dir / "packages/link42_common/version.py").is_file()
-    ):
+    _check_directory(source_dir, "source")
+    if source_dir.name.startswith(".link42-agent-src.") or not source_dir.is_dir():
         raise RuntimeError("current agent source directory is missing or invalid")
-    for directory in (source_dir, source_dir.parent / ".link42-agent-src.new", source_dir.parent / ".link42-agent-src.bak"):
+    if source_dir.stat().st_dev != source_dir.parent.stat().st_dev or source_dir.is_mount():
+        raise ValueError("agent source must support atomic renames in its parent directory")
+    for directory in (source_dir, *_source_paths(source_dir, AGENT_SERVICE_NAME)):
         if UPGRADE_DIR.is_relative_to(directory) or directory.is_relative_to(UPGRADE_DIR):
             raise ValueError("agent upgrade directory overlaps source directory")
-    ensure_managed_directory(source_dir.parent)
+        if directory.is_symlink() or directory.is_mount():
+            raise ValueError("agent source staging or backup cannot be a symbolic link or mount point")
+        if directory.exists():
+            for file in ("apps/agent/link42_agent/main.py", "packages/link42_common/version.py"):
+                entry = directory / file
+                reject_symlink_components(entry)
+                if not entry.is_file():
+                    raise RuntimeError("invalid Agent source, staging or backup directory; check before replacing")
 
 
 def _local_binary_path(payload: dict[str, Any], *, dry_run: bool) -> Path:
@@ -126,11 +185,79 @@ def _local_binary_path(payload: dict[str, Any], *, dry_run: bool) -> Path:
             or any(ord(char) < 32 for char in str(path)) or path.is_relative_to(UPGRADE_DIR)):
         raise ValueError("invalid local agent binary path")
     managed_child_path(path.parent, path.name)
-    if not dry_run and not path.is_file():
+    if not dry_run and (not path.is_file() or path.stat().st_nlink != 1):
         raise RuntimeError("current agent binary is missing or invalid")
     if getattr(sys, "frozen", False) and not dry_run and not os.path.samefile(sys.executable, path):
         raise RuntimeError("configured agent binary does not match the running executable")
     return path
+
+
+@dataclass(frozen=True)
+class _UpgradeLocks:
+    """目录锁跨越旧进程退出和新进程启动。一次性票据决定由谁释放锁。"""
+
+    directories: tuple[Path, ...]
+    ticket: Path
+
+    def cancel(self) -> bool:
+        # rmdir 是与后台脚本交接的原子操作。即使调度确认超时也只有一端能够成功。
+        try:
+            self.ticket.rmdir()
+        except FileNotFoundError:
+            return False
+        return True
+
+    def release(self) -> None:
+        _release_directories(self.directories)
+
+
+def _release_directories(directories: tuple[Path, ...]) -> None:
+    for path in reversed(directories):
+        try:
+            path.rmdir()
+        except OSError as exc:
+            logger.error("释放 Agent 升级锁失败 error=%s", scrub_text_for_log(exc))
+
+
+def _acquire_upgrade_locks(install_path: Path, *, source: bool) -> _UpgradeLocks:
+    directories = [UPGRADE_DIR / ".link42-upgrade.lock"]
+    install_root = os.getenv("LINK42_INSTALL_DIR")
+    if install_root or source:
+        root = Path(install_root) if install_root else install_path.parent
+        _check_directory(root, "installation")
+        if source and install_path.parent != root:
+            raise ValueError("agent source directory conflicts with LINK42_INSTALL_DIR")
+        if not root.is_dir():
+            raise RuntimeError("registered Agent installation directory is missing")
+        directories.append(root / ".link42-install.lock")
+    if not source:
+        # 不同安装目录也可能指向同一程序。锁必须与程序同目录，不能跟随替换的 inode。
+        directories.append(install_path.with_name(f".{install_path.name}.link42-install.lock"))
+
+    ticket = directories[0] / secrets.token_hex(16)
+    acquired: list[Path] = []
+    try:
+        for path in directories:
+            try:
+                path.mkdir(mode=0o700)
+            except FileExistsError as exc:
+                raise RuntimeError(f"Agent 安装或升级已在进行，或上次操作需要恢复，请核对 {path}") from exc
+            acquired.append(path)
+        if install_root or source:
+            owner = root / ".link42-agent-owner"
+            try:
+                registered = read_existing_bytes(owner, max_bytes=128)
+            except FileNotFoundError:
+                pass  # 旧版安装器没有写归属标记。
+            else:
+                if registered != f"{AGENT_SERVICE_NAME}\n".encode():
+                    raise RuntimeError("LINK42_INSTALL_DIR 已登记给其他 Agent 服务，请使用独立安装目录")
+        _check_upgrade_owner(register=True)
+        ticket.mkdir(mode=0o700)
+    except BaseException:
+        _release_directories(tuple(acquired))
+        raise
+    return _UpgradeLocks(tuple(acquired), ticket)
 
 
 def _require_upgrade_scheduler(service_manager: str) -> None:
@@ -140,6 +267,45 @@ def _require_upgrade_scheduler(service_manager: str) -> None:
             raise RuntimeError("节点缺少 systemd-run，无法独立调度升级，请改用主控提供的手动覆盖安装命令")
     elif service_manager != "openwrt-uci":
         raise RuntimeError("agent self upgrade requires systemd or OpenWrt procd")
+
+
+def _systemd_unit(name: str) -> str:
+    # 安装器始终写入 $SERVICE_NAME.service，.service 或 .timer 也属于原始名称。
+    return f"{_service_name(name)}.service"
+
+
+def _verify_running_service(manager: str, service_name: str, install_path: Path) -> None:
+    """拒绝接管同名的无关服务，包括旧版未登记服务名的自定义安装。"""
+
+    if manager == "systemd":
+        unit = _systemd_unit(service_name)
+        result = run_bounded_command(
+            ["systemctl", "show", "--property=MainPID", unit], timeout=10, output_limit=4096,
+        )
+        if result.returncode or result.truncated:
+            raise RuntimeError(f"无法确认 {unit} 的主进程，请检查当前服务和 LINK42_AGENT_SERVICE_NAME")
+        pid = result.stdout.strip()
+        if pid == f"MainPID={os.getpid()}":
+            return
+        # PyInstaller 单文件启动器是 systemd 的主进程，Python 在同一程序的子进程内执行。
+        parent = os.getppid()
+        if (getattr(sys, "frozen", False) and parent > 1 and pid == f"MainPID={parent}"
+                and os.path.samefile(f"/proc/{parent}/exe", install_path)):
+            return
+        raise RuntimeError(f"{unit} 不是当前 Agent 的服务，请核对 LINK42_AGENT_SERVICE_NAME 或手动覆盖安装")
+
+    if Path(__file__).absolute().parent != install_path / "apps/agent/link42_agent":
+        raise RuntimeError("LINK42_AGENT_SOURCE_DIR 与当前运行的 Agent 源码目录不一致")
+    script = OPENWRT_INIT_DIR / _service_name(service_name)
+    launcher = os.getenv("LINK42_AGENT_BIN", str(DEFAULT_BINARY_PATH))
+    env_file = Path(os.getenv("LINK42_ENV_DIR", "/etc/link42")) / "agent.env"
+    lines = read_existing_bytes(script, max_bytes=64 * 1024).decode("utf-8").splitlines()
+    commands = [line.strip() for line in lines if re.match(r"\s*procd_set_param\s+command\s+", line)]
+    env_files = [line.strip() for line in lines if re.match(r"\s*AGENT_ENV_FILE\s*=", line)]
+    if ("USE_PROCD=1" not in lines
+            or commands != [f"procd_set_param command {shell_quote(launcher)}"]
+            or env_files != [f"AGENT_ENV_FILE={shell_quote(str(env_file))}"]):
+        raise RuntimeError("OpenWrt 服务与当前 Agent 程序或环境文件不一致，请核对服务名或手动覆盖安装")
 
 
 def self_upgrade(payload: dict[str, Any], config: AgentConfig, dry_run: bool = False) -> dict[str, Any]:
@@ -162,16 +328,13 @@ def self_upgrade(payload: dict[str, Any], config: AgentConfig, dry_run: bool = F
         raise ValueError("only the fixed --version check is supported")
     upgrade_mode = str(payload.get("upgrade_mode") or "binary")
     source_dir = OPENWRT_SOURCE_DIR
-    service_name = AGENT_SERVICE_NAME
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", service_name):
-        raise ValueError("unsupported agent service name")
+    service_name = _service_name(AGENT_SERVICE_NAME)
     if service_manager == "systemd" and upgrade_mode != "binary":
         raise ValueError("systemd agent upgrade requires binary asset")
     if service_manager == "openwrt-uci" and upgrade_mode != "source":
         raise ValueError("OpenWrt agent upgrade requires source asset")
     _require_upgrade_scheduler(service_manager)
-    if upgrade_mode == "binary":
-        install_path = _local_binary_path(payload, dry_run=dry_run)
+    install_path = source_dir if upgrade_mode == "source" else _local_binary_path(payload, dry_run=dry_run)
     if dry_run:
         return {
             "status": "staged",
@@ -181,13 +344,15 @@ def self_upgrade(payload: dict[str, Any], config: AgentConfig, dry_run: bool = F
         }
 
     _validate_upgrade_paths(source_dir if upgrade_mode == "source" else None)
+    _verify_running_service(service_manager, service_name, install_path)
     ensure_managed_directory(UPGRADE_DIR)
     target = NEW_SOURCE_ARCHIVE if upgrade_mode == "source" else NEW_BINARY
-    staged_source = source_dir.parent / ".link42-agent-src.new"
+    staged_source, _ = _source_paths(source_dir, service_name)
     state_context = {"target_version": target_version, "upgrade_mode": upgrade_mode}
     if upgrade_id:
         state_context["upgrade_id"] = upgrade_id
     source_ready = False
+    locks = _acquire_upgrade_locks(install_path, source=upgrade_mode == "source")
     try:
         write_state({"status": "downloading", **state_context})
         download_file(config, download_url, target, expected_size=payload.get("size"))
@@ -198,22 +363,33 @@ def self_upgrade(payload: dict[str, Any], config: AgentConfig, dry_run: bool = F
         if upgrade_mode == "source":
             extract_source_archive(target, staged_source, target_version)
             source_ready = True
-            write_openwrt_upgrade_script(service_name, source_dir, staged_source, target_version, upgrade_id=upgrade_id)
+            write_openwrt_upgrade_script(
+                service_name, source_dir, staged_source, target_version, upgrade_id=upgrade_id, locks=locks,
+            )
         else:
             # 下载物在校验通过前只允许当前用户读写，不能作为程序执行。
             target.chmod(0o700)
             verify_binary_version(target, target_version, ["--version"])
-            write_systemd_upgrade_script(service_name, install_path, target_version=target_version, upgrade_id=upgrade_id)
+            write_systemd_upgrade_script(
+                service_name, install_path, target_version=target_version, upgrade_id=upgrade_id, locks=locks,
+            )
         # 调度之后只能由升级脚本写状态，否则旧进程可能覆盖较新的重启回执。
         write_state({"status": "staged", **state_context})
-        schedule_upgrade_script(service_manager)
-    except Exception as exc:
-        if source_ready and staged_source.exists():
-            try:
-                shutil.rmtree(staged_source)
-            except OSError as cleanup_error:
-                logger.error("清理暂存升级目录失败 error=%s", scrub_text_for_log(cleanup_error))
-        write_state({"status": "failed", "error": scrub_text_for_log(exc), **state_context})
+        schedule_upgrade_script(service_manager, locks.ticket.name)
+    except BaseException as exc:
+        if not locks.cancel():
+            # 后台脚本已接管或锁被外部移除，不能再改写脚本、回执和暂存文件。
+            logger.error("Agent 升级调度未确认，后台可能已接管，请核对节点服务和回执")
+            raise
+        try:
+            if source_ready and staged_source.exists():
+                try:
+                    shutil.rmtree(staged_source)
+                except OSError as cleanup_error:
+                    logger.error("清理暂存升级目录失败 error=%s", scrub_text_for_log(cleanup_error))
+            write_state({"status": "failed", "error": scrub_text_for_log(exc), **state_context})
+        finally:
+            locks.release()
         raise
     return {
         "status": "staged",
@@ -341,8 +517,10 @@ def write_state(data: dict[str, Any]) -> None:
     atomic_write_text(STATE_FILE, json.dumps(data, ensure_ascii=False) + "\n")
 
 
-def _script_state_writer(mode: str, version: str | None, upgrade_id: str | None) -> str:
-    """两个服务后端用同样的原子状态格式。printf 的参数只由本地脚本提供。"""
+def _script_helpers(
+    mode: str, version: str | None, upgrade_id: str | None, locks: _UpgradeLocks | None,
+) -> str:
+    """两个后端共用锁交接、原子回执和启动检查。状态参数只由本地脚本提供。"""
 
     data = {"status": "%s", "error": "%s", "upgrade_mode": mode}
     if version is not None:
@@ -351,23 +529,46 @@ def _script_state_writer(mode: str, version: str | None, upgrade_id: str | None)
         if upgrade_id:
             data["upgrade_id"] = upgrade_id
     state_format = shell_quote(json.dumps(data, separators=(",", ":")) + "\\n")
-    return f"""write_state() {{
+    claim, release = "", ":"
+    if locks:
+        # 已超时的旧定时器即使读到下一次生成的同名脚本，也没有对应的票据。
+        claim = f"""[ "${{1:-}}" = {shell_quote(locks.ticket.name)} ] || exit 1
+rmdir {shell_quote(str(locks.ticket))} || exit 1"""
+        release = "rmdir " + " ".join(shell_quote(str(path)) for path in reversed(locks.directories))
+    return f"""{claim}
+release_locks() {{
+  {release}
+}}
+
+write_state() {{
   (umask 077; set -C; printf {state_format} "$1" "${{2:-}}" > "$STATE_FILE.tmp.$$") &&
     mv -f "$STATE_FILE.tmp.$$" "$STATE_FILE"
+}}
+
+rollback_failed() {{
+  # Keep the locks and backup for recovery. A retry must not overwrite them.
+  write_state failed "$1"
+  exit 1
+}}
+
+wait_service_ready() {{
+  sleep 5 && "$@" >/dev/null 2>&1 &&
+    sleep 1 && "$@" >/dev/null 2>&1
 }}"""
 
 
 def write_systemd_upgrade_script(
     service_name: str, install_path: Path, *, target_version: str | None = None, upgrade_id: str | None = None,
+    locks: _UpgradeLocks | None = None,
 ) -> None:
     """生成负责停服务、替换二进制和失败回滚的升级脚本。"""
 
+    unit = _systemd_unit(service_name)
     backup_path = UPGRADE_DIR / "link42-agent.bak"
     script = f"""#!/bin/sh
 set -eu
-SERVICE_NAME={shell_quote(service_name)}
+SERVICE_NAME={shell_quote(unit)}
 INSTALL_PATH={shell_quote(str(install_path))}
-STATE_DIR={shell_quote(str(UPGRADE_DIR))}
 NEW_BIN={shell_quote(str(NEW_BINARY))}
 BACKUP_BIN={shell_quote(str(backup_path))}
 STATE_FILE={shell_quote(str(STATE_FILE))}
@@ -376,27 +577,29 @@ BACKUP_TMP=""
 SERVICE_STOPPED=0
 REPLACED=0
 
-{_script_state_writer("binary", target_version, upgrade_id)}
+{_script_helpers("binary", target_version, upgrade_id, locks)}
 
 rollback() {{
-  trap - 0 HUP INT TERM
+  trap - 0
+  trap '' HUP INT TERM
   if [ "$REPLACED" = 1 ]; then
-    systemctl stop "$SERVICE_NAME" >/dev/null 2>&1 || true
+    systemctl stop "$SERVICE_NAME" || rollback_failed 'cannot stop replacement service'
+    # The backup can live on another filesystem. Rename only within the target directory.
+    rm -f "$TEMP_BIN" || rollback_failed 'cannot remove staged binary'
+    TEMP_BIN=$(mktemp "$INSTALL_PATH.upgrade.XXXXXX") || rollback_failed 'cannot stage binary rollback'
     if ! install -m 0755 "$BACKUP_BIN" "$TEMP_BIN" || ! mv -f "$TEMP_BIN" "$INSTALL_PATH"; then
-      write_state failed 'binary rollback failed' || true
       rm -f "$TEMP_BIN"
-      exit 1
+      rollback_failed 'binary rollback failed'
     fi
   fi
   if [ -n "$TEMP_BIN" ]; then rm -f "$TEMP_BIN"; fi
   if [ -n "$BACKUP_TMP" ]; then rm -f "$BACKUP_TMP"; fi
   if [ "$SERVICE_STOPPED" = 1 ]; then
-    if ! systemctl start "$SERVICE_NAME"; then
-      write_state failed 'service rollback failed' || true
-      exit 1
-    fi
+    systemctl start "$SERVICE_NAME" || rollback_failed 'service rollback failed'
   fi
-  write_state rolled_back || true
+  wait_service_ready systemctl is-active --quiet "$SERVICE_NAME" || rollback_failed 'restored service not active'
+  write_state rolled_back
+  release_locks
   exit 1
 }}
 trap rollback 0 HUP INT TERM
@@ -416,16 +619,11 @@ systemctl stop "$SERVICE_NAME"
 REPLACED=1
 mv -f "$TEMP_BIN" "$INSTALL_PATH"
 
-if systemctl start "$SERVICE_NAME"; then
-  sleep 5
-  if systemctl is-active --quiet "$SERVICE_NAME"; then
-    write_state healthy
-    trap - 0 HUP INT TERM
-    exit 0
-  fi
-fi
-
-exit 1
+systemctl start "$SERVICE_NAME"
+wait_service_ready systemctl is-active --quiet "$SERVICE_NAME" || exit 1
+write_state healthy
+trap - 0 HUP INT TERM
+release_locks
 """
     atomic_write_text(UPGRADE_SCRIPT, script, mode=0o700)
 
@@ -536,11 +734,12 @@ def write_openwrt_upgrade_script(
     target_version: str,
     *,
     upgrade_id: str | None = None,
+    locks: _UpgradeLocks | None = None,
 ) -> None:
     """生成 OpenWrt procd 源码替换、健康检查和失败回滚脚本。"""
 
-    backup_source = source_dir.parent / ".link42-agent-src.bak"
-    service_path = Path("/etc/init.d") / service_name
+    _, backup_source = _source_paths(source_dir, service_name)
+    service_path = OPENWRT_INIT_DIR / service_name
     script = f"""#!/bin/sh
 set -eu
 SERVICE={shell_quote(str(service_path))}
@@ -551,12 +750,7 @@ STATE_FILE={shell_quote(str(STATE_FILE))}
 TARGET_VERSION={shell_quote(target_version)}
 SERVICE_STOPPED=0
 
-{_script_state_writer("source", target_version, upgrade_id)}
-
-rollback_failed() {{
-  write_state failed "$1" || true
-  exit 1
-}}
+{_script_helpers("source", target_version, upgrade_id, locks)}
 
 rollback() {{
   trap - 0
@@ -566,21 +760,27 @@ rollback() {{
     # The old backup was removed before stopping the service. A fresh backup
     # proves the first rename succeeded, even if mv returned an error.
     if [ -e "$BACKUP_SOURCE" ] || [ -L "$BACKUP_SOURCE" ]; then
-      [ -d "$BACKUP_SOURCE" ] && [ ! -L "$BACKUP_SOURCE" ] || rollback_failed 'invalid source backup'
+      if [ ! -d "$BACKUP_SOURCE" ] || [ -L "$BACKUP_SOURCE" ]; then rollback_failed 'invalid source backup'; fi
       if [ -e "$SOURCE_DIR" ] || [ -L "$SOURCE_DIR" ]; then
-        [ -d "$SOURCE_DIR" ] && [ ! -L "$SOURCE_DIR" ] || rollback_failed 'invalid source directory'
-        [ ! -e "$NEW_SOURCE" ] && [ ! -L "$NEW_SOURCE" ] || rollback_failed 'ambiguous source layout'
-        if ! "$SERVICE" stop >/dev/null 2>&1 && "$SERVICE" status >/dev/null 2>&1; then
-          rollback_failed 'cannot stop replacement service'
+        if [ ! -d "$SOURCE_DIR" ] || [ -L "$SOURCE_DIR" ]; then rollback_failed 'invalid source directory'; fi
+        if [ -e "$NEW_SOURCE" ] || [ -L "$NEW_SOURCE" ]; then
+          rollback_failed 'ambiguous source layout'
         fi
-        mv "$SOURCE_DIR" "$NEW_SOURCE" || rollback_failed 'cannot move replacement source'
+        if ! "$SERVICE" stop >/dev/null 2>&1; then
+          status=0
+          "$SERVICE" status >/dev/null 2>&1 || status=$?
+          [ "$status" = 3 ] || rollback_failed 'cannot stop replacement service'
+        fi
+        mv "$SOURCE_DIR" "$NEW_SOURCE" || rollback_failed "cannot move replacement source $TARGET_VERSION"
       fi
       mv "$BACKUP_SOURCE" "$SOURCE_DIR" || rollback_failed 'cannot restore source backup'
     fi
-    [ -d "$SOURCE_DIR" ] && [ ! -L "$SOURCE_DIR" ] || rollback_failed 'source directory missing'
+    if [ ! -d "$SOURCE_DIR" ] || [ -L "$SOURCE_DIR" ]; then rollback_failed 'source directory missing'; fi
     "$SERVICE" start >/dev/null 2>&1 || rollback_failed 'service rollback failed'
   fi
-  write_state rolled_back || true
+  wait_service_ready "$SERVICE" status || rollback_failed 'restored service not active'
+  write_state rolled_back
+  release_locks
   exit 1
 }}
 trap rollback 0 HUP INT TERM
@@ -595,34 +795,32 @@ SERVICE_STOPPED=1
 mv "$SOURCE_DIR" "$BACKUP_SOURCE"
 mv "$NEW_SOURCE" "$SOURCE_DIR"
 
-if "$SERVICE" start >/dev/null 2>&1; then
-  sleep 5
-  if "$SERVICE" status >/dev/null 2>&1; then
-    write_state healthy
-    trap - 0 HUP INT TERM
-    exit 0
-  fi
-fi
-
-exit 1
+"$SERVICE" start >/dev/null 2>&1
+wait_service_ready "$SERVICE" status || exit 1
+write_state healthy
+trap - 0 HUP INT TERM
+release_locks
 """
     atomic_write_text(UPGRADE_SCRIPT, script, mode=0o700)
 
 
-def schedule_upgrade_script(service_manager: str) -> None:
+def schedule_upgrade_script(service_manager: str, ticket: str) -> None:
     """让后台进程替换当前正在运行的 Agent。"""
 
     _require_upgrade_scheduler(service_manager)
+    if not UPGRADE_ID.fullmatch(ticket):
+        raise ValueError("invalid agent upgrade ticket")
     if service_manager == "systemd":
+        unit = f"link42-agent-upgrade-{_service_name(AGENT_SERVICE_NAME)}-{ticket}"
         subprocess.run(
-            ["systemd-run", "--unit=link42-agent-upgrade", "--on-active=1", str(UPGRADE_SCRIPT)],
+            ["systemd-run", f"--unit={unit}", "--on-active=1", str(UPGRADE_SCRIPT), ticket],
             check=True,
             timeout=15,
             env=subprocess_env(),
         )
         return
     subprocess.Popen(  # noqa: S603
-        ["sh", "-c", f"sleep 2; exec sh {shell_quote(str(UPGRADE_SCRIPT))}"],
+        ["sh", "-c", 'sleep 2 && exec sh "$1" "$2"', "sh", str(UPGRADE_SCRIPT), ticket],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         stdin=subprocess.DEVNULL,

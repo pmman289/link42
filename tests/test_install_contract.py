@@ -156,6 +156,49 @@ def test_install_metadata_survives_the_standalone_env_loader():
     assert "eval " not in INSTALLER
 
 
+def test_installer_and_upgrader_use_the_same_instance_and_workspace_names():
+    writer = section(INSTALLER, "\nwrite_env_file() {", "\nstop_existing_service() {")
+    assert 'printf \'LINK42_AGENT_SERVICE_NAME=%s\\n\' "$(shell_quote "$SERVICE_NAME")"' in writer
+    assert 'printf \'LINK42_AGENT_UPGRADE_DIR=%s\\n\' "$(shell_quote "$UPGRADE_ROOT")"' in writer
+    assert 'UPGRADE_DIR="$UPGRADE_ROOT/instances/$SERVICE_NAME"' in INSTALLER
+    assert 'UPGRADE_ROOT="$INSTALL_DIR/.link42-agent-upgrade"' in INSTALLER
+    assert 'UPGRADE_ROOT=/var/lib/link42/agent' in INSTALLER
+    for suffix in ("new", "bak"):
+        assert f'"$INSTALL_DIR/.link42-agent-src.$SERVICE_NAME.{suffix}"' in INSTALLER
+    for line in INSTALLER.splitlines():
+        if "systemctl " in line and "$SERVICE_NAME" in line:
+            assert '"$SERVICE_NAME.service"' in line
+    transaction = section(INSTALLER, "\nbegin_install_transaction() {", "\nrollback_install() {")
+    assert 'systemctl list-unit-files --no-legend --no-pager --plain --type=service' in transaction
+    assert 'awk -v wanted="$SERVICE_NAME.service"' in transaction
+    assert transaction.index("systemctl list-unit-files") < transaction.index("INSTALL_MUTATED=1")
+
+
+def test_registration_and_each_install_target_are_locked_and_checked_before_mutation():
+    ownership = section(INSTALLER, "\ncheck_existing_installation() (", "\ncheck_file_layout() (")
+    assert 'owner_file="$INSTALL_DIR/.link42-agent-owner"' in ownership
+    assert 'check_service_owner "$owner_file" LINK42_INSTALL_DIR' in ownership
+    assert 'check_service_owner "$UPGRADE_DIR/.link42-upgrade-owner" LINK42_AGENT_UPGRADE_DIR' in ownership
+    marker = section(INSTALLER, "\ncheck_service_owner() (", "\ncheck_existing_installation() (")
+    assert 'check_managed_file "$owner_file"' in marker
+    assert 'grep -Fxq "$SERVICE_NAME" "$owner_file"' in marker
+    assert '[ -e "$owner_file" ] || [ -e "$INSTALL_DIR/src" ]' in ownership
+    assert INSTALLER.count('owner) backup_path="$INSTALL_DIR/.link42-agent-owner"') == 2
+    assert 'write_atomic "$INSTALL_DIR/.link42-agent-owner" 0600 <<EOF\n$SERVICE_NAME\nEOF' in INSTALLER
+    locks = section(INSTALLER, "\nacquire_target_locks() {", "\nrelease_install_locks() {")
+    assert 'binary_lock="$(dirname "$BIN_PATH")/.${BIN_PATH##*/}.link42-install.lock"' in locks
+    for path, assigned in (("binary_lock", "BIN"), ("ENV_FILE.link42-install.lock", "ENV"),
+                           ("SERVICE_UNIT_PATH.link42-install.lock", "UNIT")):
+        assert locks.index(f'mkdir "${path}"') < locks.index(f'{assigned}_LOCK="${path}"')
+    for start, end in (("begin_install_transaction() {", "rollback_install() {"),
+                       ("uninstall_agent() {", '\ncase "$ACTION" in')):
+        body = section(INSTALLER, "\n" + start, end)
+        assert "acquire_target_locks\n  check_existing_installation" in body
+    assert 'for lock in "$UNIT_LOCK" "$ENV_LOCK" "$BIN_LOCK" "$INSTALL_LOCK"' in INSTALLER
+    assert 'rmdir "$lock"' in INSTALLER
+    assert 'rm -rf "$lock"' not in INSTALLER
+
+
 def test_installer_rollback_uses_owned_targets_only():
     assert 'rm -rf "$INSTALL_DIR"' not in INSTALLER
     assert 'mkdir "$INSTALL_DIR/.link42-install.lock"' in INSTALLER
@@ -189,7 +232,7 @@ def test_owner_checks_precede_packages_backup_and_service_operations():
     assert '[ -e "$BIN_PATH" ]' in ownership
     assert 'case "$REGISTERED_NODE_ID" in' in ownership
     assert 'verify_agent_unit' in ownership
-    unit = section(INSTALLER, "\nverify_agent_unit() (", "\ncheck_existing_installation() (")
+    unit = section(INSTALLER, "\nverify_agent_unit() (", "\ncheck_service_owner() (")
     for directive in ("EnvironmentFile", "ExecStart", "description", "command", "AGENT_ENV_FILE", "USE_PROCD"):
         assert "unit_setting " + directive in unit
     assert 'load_env_file $env_path' in unit  # 0.6.34 OpenRC

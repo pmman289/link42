@@ -1,10 +1,13 @@
 """升级文件、回执和协议边界。只检查文本、内存响应和临时文件，不运行升级产物。"""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
+import subprocess
 import tarfile
 import threading
 from unittest.mock import Mock
@@ -38,6 +41,8 @@ def stage(tmp_path, monkeypatch):
     binary = tmp_path / "local-agent"
     binary.write_bytes(b"previous version")
     monkeypatch.setenv("LINK42_AGENT_BIN", str(binary))
+    monkeypatch.setenv("LINK42_INSTALL_DIR", str(tmp_path))
+    monkeypatch.setattr(upgrade, "UPGRADE_ROOT", root)
     monkeypatch.setattr(upgrade, "UPGRADE_DIR", root)
     for name, filename in [
         ("NEW_BINARY", "agent.new"), ("NEW_SOURCE_ARCHIVE", "archive.tar.gz"),
@@ -46,6 +51,7 @@ def stage(tmp_path, monkeypatch):
         monkeypatch.setattr(upgrade, name, root / filename)
     monkeypatch.setattr(upgrade, "OPENWRT_SOURCE_DIR", tmp_path / "source")
     monkeypatch.setattr(upgrade, "get_service_manager_name", lambda: "systemd")
+    monkeypatch.setattr(upgrade, "_verify_running_service", Mock())
     monkeypatch.setattr(upgrade.shutil, "which", lambda name: "/usr/bin/systemd-run" if name == "systemd-run" else None)
     for name in ("run_bounded_command", "schedule_upgrade_script", "open_controller_asset"):
         monkeypatch.setattr(upgrade, name, Mock(side_effect=AssertionError("unexpected external action")))
@@ -201,8 +207,10 @@ def test_staging_completes_before_dispatch_and_keeps_newer_state(stage, monkeypa
         fake_download(monkeypatch, data)
         monkeypatch.setattr(upgrade, "get_service_manager_name", lambda: "openwrt-uci")
 
-    def dispatch(manager):
+    def dispatch(manager, ticket):
         assert manager == ("systemd" if mode == "binary" else "openwrt-uci")
+        assert (stage / ".link42-upgrade.lock" / ticket).is_dir()
+        assert (stage.parent / ".link42-install.lock").is_dir()
         assert upgrade.read_upgrade_receipt() == {**IDENTITY, "status": "staged"}
         script = upgrade.UPGRADE_SCRIPT.read_text()
         assert upgrade.UPGRADE_SCRIPT.stat().st_mode & 0o777 == 0o700
@@ -212,6 +220,9 @@ def test_staging_completes_before_dispatch_and_keeps_newer_state(stage, monkeypa
         assert '"target_version":"0.7.0"' in script
         assert "write_state restarting" in script and "write_state healthy" in script
         assert "write_state rolled_back" in script and "write_state failed" in script
+        assert f'[ "${{1:-}}" = \'{ticket}\' ] || exit 1' in script
+        assert script.index("rmdir ") < script.index("trap rollback")
+        assert script.index("write_state healthy") < script.rindex("release_locks")
         upgrade.write_state({**IDENTITY, "status": "restarting"})
 
     monkeypatch.setattr(upgrade, "schedule_upgrade_script", dispatch)
@@ -311,3 +322,263 @@ def test_unsafe_agent_path_fails_before_download(stage, monkeypatch, kind):
     assert not list(stage.iterdir())
     assert local.read_bytes() == b"previous version"
     upgrade.open_controller_asset.assert_not_called()
+
+
+def test_hardlinked_binary_cannot_be_a_shared_install_target(stage, monkeypatch):
+    binary = stage.parent / "local-agent"
+    os.link(binary, stage.parent / "other-agent")
+    with pytest.raises(RuntimeError, match="binary is missing or invalid"):
+        upgrade.self_upgrade(PAYLOAD, CONFIG)
+    assert not list(stage.iterdir())
+    upgrade.open_controller_asset.assert_not_called()
+
+
+def test_instance_paths_include_the_literal_name_and_preserve_default_locations(tmp_path):
+    service_names = ["link42-agent", "link42-agent.service", "node", "node.timer", "node.socket", "node.service"]
+    roots = [upgrade._instance_directory(tmp_path, name) for name in service_names]
+    assert roots[0] == tmp_path
+    assert roots[1:] == [tmp_path / "instances" / name for name in service_names[1:]]
+    for filename in ("link42-agent.new", "link42-agent.bak", "upgrade.sh", "upgrade-state.json"):
+        assert len({root / filename for root in roots}) == len(service_names)
+    source_paths = [upgrade._source_paths(tmp_path / "src", name) for name in service_names]
+    assert source_paths[0] == (tmp_path / ".link42-agent-src.new", tmp_path / ".link42-agent-src.bak")
+    assert len({path for paths in source_paths for path in paths}) == 2 * len(service_names)
+
+
+@pytest.mark.parametrize("output,returncode,truncated,accepted", [
+    ("MainPID=42\n", 0, False, True),
+    ("MainPID=43\n", 0, False, False),
+    ("MainPID=0", 0, False, False),
+    ("MainPID=42\nMainPID=44", 0, False, False),
+    ("MainPID=42\n", 1, False, False),
+    ("MainPID=42\n", 0, True, False),
+])
+def test_systemd_service_must_control_this_process(tmp_path, monkeypatch, output, returncode, truncated, accepted):
+    command = Mock(return_value=CommandResult(returncode, output, "", truncated))
+    monkeypatch.setattr(upgrade, "run_bounded_command", command)
+    monkeypatch.setattr(upgrade.os, "getpid", lambda: 42)
+    if accepted:
+        upgrade._verify_running_service("systemd", "node.timer", tmp_path / "agent")
+    else:
+        with pytest.raises(RuntimeError, match="LINK42_AGENT_SERVICE_NAME"):
+            upgrade._verify_running_service("systemd", "node.timer", tmp_path / "agent")
+    command.assert_called_once_with(
+        ["systemctl", "show", "--property=MainPID", "node.timer.service"], timeout=10, output_limit=4096,
+    )
+
+
+@pytest.mark.parametrize("matches", [False, True])
+def test_frozen_bootloader_must_be_the_registered_program(tmp_path, monkeypatch, matches):
+    binary = tmp_path / "agent"
+    command = Mock(return_value=CommandResult(0, "MainPID=1234\n", ""))
+    monkeypatch.setattr(upgrade, "run_bounded_command", command)
+    monkeypatch.setattr(upgrade.sys, "frozen", True, raising=False)
+    monkeypatch.setattr(upgrade.os, "getpid", lambda: 1235)
+    monkeypatch.setattr(upgrade.os, "getppid", lambda: 1234)
+    same = Mock(return_value=matches)
+    monkeypatch.setattr(upgrade.os.path, "samefile", same)
+    if matches:
+        upgrade._verify_running_service("systemd", "node.service", binary)
+    else:
+        with pytest.raises(RuntimeError, match="LINK42_AGENT_SERVICE_NAME"):
+            upgrade._verify_running_service("systemd", "node.service", binary)
+    same.assert_called_once_with("/proc/1234/exe", binary)
+    assert command.call_args.args[0][-1] == "node.service.service"
+
+
+@pytest.mark.parametrize("variant", ["valid", "wrong-program", "duplicate", "wrong-env", "not-procd", "wrong-source"])
+def test_procd_service_must_match_the_installer_paths(tmp_path, monkeypatch, variant):
+    monkeypatch.setattr(upgrade, "OPENWRT_INIT_DIR", tmp_path)
+    root = tmp_path / ("other" if variant == "wrong-source" else "src")
+    monkeypatch.setattr(upgrade, "__file__", str(root / "apps/agent/link42_agent/upgrade.py"))
+    binary = tmp_path / "program's bin"
+    settings = tmp_path / "node settings"
+    monkeypatch.setenv("LINK42_AGENT_BIN", str(binary))
+    monkeypatch.setenv("LINK42_ENV_DIR", str(settings))
+    env_path = settings / ("other.env" if variant == "wrong-env" else "agent.env")
+    command = upgrade.shell_quote(str(binary if variant != "wrong-program" else tmp_path / "other"))
+    lines = [
+        "USE_PROCD=" + ("0" if variant == "not-procd" else "1"),
+        "AGENT_ENV_FILE=" + upgrade.shell_quote(str(env_path)),
+        f"  procd_set_param command {command}",
+    ]
+    if variant == "duplicate":
+        lines.append(f"procd_set_param  command {command}")
+    (tmp_path / "node.service").write_text("\n".join(lines))
+    if variant == "valid":
+        upgrade._verify_running_service("openwrt-uci", "node.service", tmp_path / "src")
+    else:
+        with pytest.raises(RuntimeError, match="OpenWrt|LINK42_AGENT_SOURCE_DIR"):
+            upgrade._verify_running_service("openwrt-uci", "node.service", tmp_path / "src")
+
+
+def _prepare_binary(monkeypatch):
+    fake_download(monkeypatch)
+    monkeypatch.setattr(upgrade, "run_bounded_command", Mock(return_value=CommandResult(0, "0.7.0\n", "")))
+
+
+@pytest.mark.parametrize("busy", ["workspace", "install", "binary"])
+def test_competing_upgrade_never_overwrites_an_existing_transaction(stage, busy):
+    upgrade.write_state({**IDENTITY, "status": "restarting"})
+    upgrade.NEW_BINARY.write_bytes(ASSET)
+    upgrade.UPGRADE_SCRIPT.write_text("existing transaction")
+    shared = {
+        "workspace": stage / ".link42-upgrade.lock",
+        "install": stage.parent / ".link42-install.lock",
+        "binary": stage.parent / ".local-agent.link42-install.lock",
+    }
+    shared[busy].mkdir()
+    with pytest.raises(RuntimeError, match="安装或升级已在进行"):
+        upgrade.self_upgrade({**PAYLOAD, "upgrade_id": "ef" * 16}, CONFIG)
+    assert upgrade.read_upgrade_receipt() == {**IDENTITY, "status": "restarting"}
+    assert upgrade.NEW_BINARY.read_bytes() == ASSET
+    assert upgrade.UPGRADE_SCRIPT.read_text() == "existing transaction"
+    assert [name for name, path in shared.items() if path.exists()] == [busy]
+    upgrade.open_controller_asset.assert_not_called()
+
+
+def test_binary_lock_is_shared_across_independent_install_and_work_directories(stage, monkeypatch):
+    binary = stage.parent / "local-agent"
+    first = upgrade._acquire_upgrade_locks(binary, source=False)
+    next_root = stage.parent / "second"
+    next_root.mkdir()
+    next_stage = next_root / "upgrades"
+    next_stage.mkdir()
+    monkeypatch.setattr(upgrade, "UPGRADE_DIR", next_stage)
+    monkeypatch.setenv("LINK42_INSTALL_DIR", str(next_root))
+    with pytest.raises(RuntimeError, match=r"local-agent\.link42-install\.lock"):
+        upgrade._acquire_upgrade_locks(binary, source=False)
+    assert list(next_root.iterdir()) == [next_stage]
+    assert not list(next_stage.iterdir())
+    assert first.ticket.is_dir()
+    assert first.cancel() is True
+    first.release()
+    other = upgrade._acquire_upgrade_locks(binary, source=False)
+    assert other.ticket.name != first.ticket.name
+    assert other.cancel()
+    other.release()
+
+
+def test_concurrent_requests_can_only_reserve_and_consume_one_ticket(stage):
+    workers = 8
+    ready = threading.Barrier(workers, timeout=10)
+
+    def reserve():
+        ready.wait()
+        try:
+            return upgrade._acquire_upgrade_locks(stage.parent / "local-agent", source=False)
+        except RuntimeError as exc:
+            assert "安装或升级已在进行" in str(exc)
+            return None
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        jobs = [pool.submit(reserve) for _ in range(workers)]
+        winners = [result for job in jobs if (result := job.result()) is not None]
+        assert len(winners) == 1
+        winner = winners[0]
+        assert winner.ticket.is_dir()
+        claims = [pool.submit(winner.cancel) for _ in range(workers)]
+        assert sum(job.result() for job in claims) == 1
+        winner.release()
+    assert not list(stage.parent.rglob("*.lock"))
+
+
+def test_new_request_cannot_replace_a_dispatched_script_before_handoff(stage, monkeypatch):
+    _prepare_binary(monkeypatch)
+    dispatch = Mock()
+    monkeypatch.setattr(upgrade, "schedule_upgrade_script", dispatch)
+    upgrade.self_upgrade(PAYLOAD, CONFIG)
+    ticket = stage / ".link42-upgrade.lock" / dispatch.call_args.args[1]
+    assert ticket.is_dir()
+    script = upgrade.UPGRADE_SCRIPT.read_bytes()
+    with pytest.raises(RuntimeError, match="安装或升级已在进行"):
+        upgrade.self_upgrade({**PAYLOAD, "upgrade_id": "cc" * 16}, CONFIG)
+    assert upgrade.UPGRADE_SCRIPT.read_bytes() == script
+    assert upgrade.read_upgrade_receipt() == {**IDENTITY, "status": "staged"}
+    dispatch.assert_called_once()
+    upgrade.open_controller_asset.assert_called_once()
+
+
+@pytest.mark.parametrize("taken", [False, True])
+def test_scheduler_timeout_is_resolved_by_atomic_handoff(stage, monkeypatch, taken):
+    _prepare_binary(monkeypatch)
+
+    def timeout(manager, ticket):
+        if taken:
+            (stage / ".link42-upgrade.lock" / ticket).rmdir()
+            upgrade.write_state({**IDENTITY, "status": "restarting"})
+        raise subprocess.TimeoutExpired("scheduler", 15)
+
+    monkeypatch.setattr(upgrade, "schedule_upgrade_script", timeout)
+    with pytest.raises(subprocess.TimeoutExpired):
+        upgrade.self_upgrade(PAYLOAD, CONFIG)
+    assert upgrade.read_upgrade_receipt()["status"] == ("restarting" if taken else "failed")
+    assert (stage / ".link42-upgrade.lock").exists() is taken
+    assert (stage.parent / ".link42-install.lock").exists() is taken
+    assert (stage.parent / ".local-agent.link42-install.lock").exists() is taken
+
+
+@pytest.mark.parametrize("source", [False, True])
+def test_registered_installation_owner_must_match_before_the_first_write(stage, source):
+    marker = stage.parent / ".link42-agent-owner"
+    marker.write_text("another.service\n")
+    path = stage.parent / ("source" if source else "local-agent")
+    with pytest.raises(RuntimeError, match="其他 Agent 服务"):
+        upgrade._acquire_upgrade_locks(path, source=source)
+    assert marker.read_text() == "another.service\n"
+    assert not list(stage.parent.rglob("*.lock"))
+    marker.write_text(f"{upgrade.AGENT_SERVICE_NAME}\n")
+    reserved = upgrade._acquire_upgrade_locks(path, source=source)
+    assert reserved.cancel()
+    reserved.release()
+
+
+def test_aliasing_another_instances_workspace_preserves_its_receipt_and_files(stage, monkeypatch):
+    binary = stage.parent / "local-agent"
+    first = upgrade._acquire_upgrade_locks(binary, source=False)
+    marker = stage / ".link42-upgrade-owner"
+    assert marker.read_text() == "link42-agent\n"
+    assert marker.stat().st_mode & 0o777 == 0o600
+    upgrade.write_state({**IDENTITY, "status": "healthy"})
+    assert first.cancel()
+    first.release()
+    monkeypatch.setattr(upgrade, "AGENT_SERVICE_NAME", "link42-agent.service")
+    assert upgrade.read_upgrade_receipt() is None
+    with pytest.raises(ValueError, match="LINK42_AGENT_UPGRADE_DIR"):
+        upgrade.self_upgrade(PAYLOAD, CONFIG)
+    assert not list(stage.parent.rglob("*.lock"))
+    upgrade.open_controller_asset.assert_not_called()
+    monkeypatch.setattr(upgrade, "AGENT_SERVICE_NAME", "link42-agent")
+    assert upgrade.read_upgrade_receipt() == {**IDENTITY, "status": "healthy"}
+
+
+@pytest.mark.parametrize("name", [".link42-agent-src.new", ".link42-agent-src.bak"])
+def test_unrecognized_source_work_tree_cannot_be_deleted(stage, monkeypatch, name):
+    source = upgrade.OPENWRT_SOURCE_DIR
+    for filename, _ in SOURCE:
+        path = source / filename
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+    private = source.parent / name / "keep"
+    private.parent.mkdir()
+    private.write_text("unrelated")
+    monkeypatch.setattr(upgrade, "get_service_manager_name", lambda: "openwrt-uci")
+    with pytest.raises(RuntimeError, match="invalid Agent source"):
+        upgrade.self_upgrade({**PAYLOAD, "upgrade_mode": "source"}, CONFIG)
+    assert private.read_text() == "unrelated"
+    upgrade.open_controller_asset.assert_not_called()
+
+
+@pytest.mark.parametrize("mounted", ["source", ".link42-agent-src.new", ".link42-agent-src.bak"])
+def test_source_upgrade_rejects_mounts_before_extraction_or_backup(stage, monkeypatch, mounted):
+    source = upgrade.OPENWRT_SOURCE_DIR
+    for name, _ in SOURCE:
+        path = source / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+    monkeypatch.setattr(Path, "is_mount", lambda path: path == source.parent / mounted)
+    monkeypatch.setattr(upgrade, "get_service_manager_name", lambda: "openwrt-uci")
+    with pytest.raises(ValueError, match="atomic renames|mount point"):
+        upgrade.self_upgrade({**PAYLOAD, "upgrade_mode": "source"}, CONFIG)
+    upgrade.open_controller_asset.assert_not_called()
+    assert not list(stage.iterdir())

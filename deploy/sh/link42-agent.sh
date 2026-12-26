@@ -45,6 +45,9 @@ INSTALL_COMMITTED=0
 INSTALL_MUTATED=0
 SOURCE_ACTIVATED=0
 INSTALL_LOCK=""
+BIN_LOCK=""
+ENV_LOCK=""
+UNIT_LOCK=""
 tmp_file=""
 tmp_sha=""
 staged_source=""
@@ -69,6 +72,7 @@ INPUT_LINK42_UDP2RAW_BIN="${LINK42_UDP2RAW_BIN-}"
 INPUT_LINK42_MIMIC_SYSTEM_CONFIG_DIR="${LINK42_MIMIC_SYSTEM_CONFIG_DIR-}"
 INPUT_LINK42_AGENT_UPGRADE_DIR="${LINK42_AGENT_UPGRADE_DIR-}"
 INPUT_LINK42_LINK_MONITOR_WORKERS="${LINK42_LINK_MONITOR_WORKERS-}"
+UPGRADE_ROOT=""
 UPGRADE_DIR=""
 MONITOR_WORKERS="${LINK42_LINK_MONITOR_WORKERS:-8}"
 
@@ -223,12 +227,13 @@ reject_dangerous_path() {
   esac
 }
 
-validate_service_name() {
+validate_service_name() (
+  LC_ALL=C
   case "$1" in
     ''|[!A-Za-z0-9]*|*[!A-Za-z0-9_.-]*) fail "invalid service name" ;;
   esac
   [ "${#1}" -le 64 ] || fail "service name must not exceed 64 characters"
-}
+)
 
 # Legacy env files may be readable by other users. Never use paths or service
 # credentials from a file they can change. Linux and BusyBox both support ls -n.
@@ -484,18 +489,34 @@ verify_agent_unit() (
   esac
 )
 
+check_service_owner() (
+  owner_file="$1"
+  check_managed_file "$owner_file"
+  if [ -f "$owner_file" ]; then
+    if [ "$(wc -c < "$owner_file")" -ne "$((${#SERVICE_NAME} + 1))" ] ||
+       ! grep -Fxq "$SERVICE_NAME" "$owner_file"; then
+      fail "$2 belongs to another Agent service; use a separate directory for each instance"
+    fi
+  fi
+)
+
 check_existing_installation() (
   check_managed_file "$ENV_FILE"
   check_managed_file "$BIN_PATH"
   check_managed_file "$ENV_DIR/load-env.sh"
+  owner_file="$INSTALL_DIR/.link42-agent-owner"
+  check_service_owner "$owner_file" LINK42_INSTALL_DIR
+  if [ -n "$UPGRADE_DIR" ]; then
+    check_service_owner "$UPGRADE_DIR/.link42-upgrade-owner" LINK42_AGENT_UPGRADE_DIR
+  fi
   if [ -n "$SERVICE_UNIT_PATH" ]; then
     check_install_directory "$(dirname "$SERVICE_UNIT_PATH")"
     check_managed_file "$SERVICE_UNIT_PATH"
   fi
   if [ ! -f "$ENV_FILE" ]; then
     if [ -n "$REGISTERED_KEYS" ] || [ -e "$BIN_PATH" ] || [ -e "$ENV_DIR/load-env.sh" ] ||
-       [ -e "$SERVICE_UNIT_PATH" ]; then
-      fail "refusing to replace files without an Agent environment"
+       [ -e "$SERVICE_UNIT_PATH" ] || [ -e "$owner_file" ] || [ -e "$INSTALL_DIR/src" ]; then
+      fail "refusing to replace files without an Agent environment; use separate Agent paths for each service"
     fi
     return 0
   fi
@@ -513,7 +534,8 @@ check_existing_installation() (
   if [ -f "$SERVICE_UNIT_PATH" ]; then
     verify_agent_unit
   elif [ -f "$BIN_PATH" ] || [ -f "$ENV_DIR/load-env.sh" ] || [ "$ACTION" != install ]; then
-    if ! registered LINK42_AGENT_BIN || ! registered LINK42_INSTALL_DIR || ! registered LINK42_ENV_DIR; then
+    if ! registered LINK42_AGENT_BIN || ! registered LINK42_INSTALL_DIR || ! registered LINK42_ENV_DIR ||
+       { ! registered LINK42_AGENT_SERVICE_NAME && [ ! -f "$owner_file" ]; }; then
       fail "no matching service or registered Agent paths"
     fi
   else
@@ -535,7 +557,7 @@ check_existing_installation() (
   if [ -f "$INSTALL_DIR/src/apps/agent/link42_agent/main.py" ] &&
      [ -f "$INSTALL_DIR/src/packages/link42_common/version.py" ]; then
     check_install_directory "$INSTALL_DIR/src"
-    if ! registered LINK42_INSTALL_DIR; then
+    if [ ! -f "$owner_file" ]; then
       old_pythonpath="$(shell_quote "$INSTALL_DIR/src/apps/agent:$INSTALL_DIR/src/packages")"
       if [ ! -f "$BIN_PATH" ] || ! grep -Fxq "export PYTHONPATH=$old_pythonpath" "$BIN_PATH"; then
         fail "source directory is not linked to this Agent"
@@ -545,7 +567,7 @@ check_existing_installation() (
 )
 
 check_file_layout() (
-  set -- "$BIN_PATH" "$ENV_FILE" "$ENV_DIR/load-env.sh" "$UDP2RAW_BIN"
+  set -- "$BIN_PATH" "$ENV_FILE" "$ENV_DIR/load-env.sh" "$UDP2RAW_BIN" "$INSTALL_DIR/.link42-agent-owner"
   if [ -n "$SERVICE_UNIT_PATH" ]; then set -- "$@" "$SERVICE_UNIT_PATH"; fi
   while [ "$#" -gt 0 ]; do
     file="$1"
@@ -561,6 +583,9 @@ check_file_layout() (
       "$MIDDLEWARE_DIR/"*|"$INSTALL_DIR/.link42-install.lock/"*|"$INSTALL_DIR/src/"*)
         fail "Agent file conflicts with a managed directory" ;;
     esac
+    if [ -n "$UPGRADE_DIR" ]; then
+      case "$file/" in "$UPGRADE_DIR/"*) fail "Agent file conflicts with the upgrade directory" ;; esac
+    fi
   done
 )
 
@@ -598,7 +623,7 @@ cleanup_install() {
   [ -z "${tmp_sha:-}" ] || rm -f "$tmp_sha"
   case "$staged_source" in "$INSTALL_DIR/.src.new."??????) rm -rf "$staged_source" ;; esac
   [ -z "${staged_bin:-}" ] || rm -f "$staged_bin"
-  [ -z "$INSTALL_LOCK" ] || rmdir "$INSTALL_LOCK"
+  release_install_locks
   exit "$cleanup_status"
 }
 
@@ -633,7 +658,8 @@ check_source_layout() {
     esac
   done
   for source_tree in "$INSTALL_DIR/src" "$INSTALL_DIR/.src.bak" \
-                     "$INSTALL_DIR/.link42-agent-src.new" "$INSTALL_DIR/.link42-agent-src.bak"; do
+                     "$INSTALL_DIR/.link42-agent-src.new" "$INSTALL_DIR/.link42-agent-src.bak" \
+                     "$INSTALL_DIR/.link42-agent-src.$SERVICE_NAME.new" "$INSTALL_DIR/.link42-agent-src.$SERVICE_NAME.bak"; do
     for protected in "$BIN_PATH" "$ENV_DIR" "$GRE_DIR" "$WIREGUARD_DIR" "$UDP2RAW_BIN" "$MIMIC_SYSTEM_CONFIG_DIR" "$UPGRADE_DIR"; do
       case "$protected/" in "$source_tree/"*) fail "configured path overlaps Agent source" ;; esac
     done
@@ -652,6 +678,36 @@ acquire_install_lock() {
   mkdir "$INSTALL_DIR/.link42-install.lock" 2>/dev/null ||
     fail "Agent install is already running or needs recovery: $INSTALL_DIR/.link42-install.lock"
   INSTALL_LOCK="$INSTALL_DIR/.link42-install.lock"
+}
+
+acquire_target_locks() {
+  # A second installer may have a different install root but share a target.
+  # The running Agent takes the same binary lock before scheduling a switch.
+  if [ "$ACTION" = install ]; then mkdir -p "$ENV_DIR"; fi
+  if [ -d "$(dirname "$BIN_PATH")" ]; then
+    binary_lock="$(dirname "$BIN_PATH")/.${BIN_PATH##*/}.link42-install.lock"
+    mkdir "$binary_lock" 2>/dev/null || fail "Agent binary is busy or needs recovery: $binary_lock"
+    BIN_LOCK="$binary_lock"
+  fi
+  mkdir "$ENV_FILE.link42-install.lock" 2>/dev/null || fail "Agent environment is busy or needs recovery: $ENV_FILE"
+  ENV_LOCK="$ENV_FILE.link42-install.lock"
+  if [ -n "$SERVICE_UNIT_PATH" ]; then
+    mkdir "$SERVICE_UNIT_PATH.link42-install.lock" 2>/dev/null ||
+      fail "Agent service is busy or needs recovery: $SERVICE_UNIT_PATH"
+    UNIT_LOCK="$SERVICE_UNIT_PATH.link42-install.lock"
+  fi
+}
+
+release_install_locks() {
+  for lock in "$UNIT_LOCK" "$ENV_LOCK" "$BIN_LOCK" "$INSTALL_LOCK"; do
+    if [ -n "$lock" ]; then
+      rmdir "$lock" || log "warning: failed to release Agent installation lock: $lock"
+    fi
+  done
+  UNIT_LOCK=""
+  ENV_LOCK=""
+  BIN_LOCK=""
+  INSTALL_LOCK=""
 }
 
 prepare_write() {
@@ -674,14 +730,16 @@ write_atomic() {
 begin_install_transaction() {
   # Downloads and package installation can take minutes. Recheck the files
   # under the install lock before making backups or contacting the service.
+  acquire_target_locks
   check_existing_installation
   ROLLBACK_DIR="$(mktemp -d "$INSTALL_DIR/.rollback.XXXXXX")"
-  for backup_key in bin env unit loader; do
+  for backup_key in bin env unit loader owner; do
     case "$backup_key" in
       bin) backup_path="$BIN_PATH" ;;
       env) backup_path="$ENV_FILE" ;;
       unit) backup_path="$SERVICE_UNIT_PATH" ;;
       loader) backup_path="$ENV_DIR/load-env.sh" ;;
+      owner) backup_path="$INSTALL_DIR/.link42-agent-owner" ;;
     esac
     check_regular_target "$backup_path"
     if [ -f "$backup_path" ]; then
@@ -693,6 +751,13 @@ begin_install_transaction() {
   SERVICE_WAS_ENABLED=0
   case "$SERVICE_BACKEND" in
     systemd)
+      if [ ! -f "$SERVICE_UNIT_PATH" ]; then
+        # Disabled vendor units are neither active nor enabled. Never shadow one.
+        registered_units="$(systemctl list-unit-files --no-legend --no-pager --plain --type=service)" ||
+          fail "cannot verify systemd service ownership"
+        printf '%s\n' "$registered_units" | awk -v wanted="$SERVICE_NAME.service" '$1 == wanted {exit 1}' ||
+          fail "another systemd service is already registered under this name"
+      fi
       systemctl is-active --quiet "$SERVICE_NAME.service" && SERVICE_WAS_ACTIVE=1
       systemctl is-enabled --quiet "$SERVICE_NAME.service" && SERVICE_WAS_ENABLED=1
       ;;
@@ -724,12 +789,13 @@ rollback_install() {
     openwrt-procd) "$SERVICE_UNIT_PATH" disable >/dev/null 2>&1 || true ;;
   esac
   rollback_source_install || return 1
-  for backup_key in bin env unit loader; do
+  for backup_key in bin env unit loader owner; do
     case "$backup_key" in
       bin) backup_path="$BIN_PATH" ;;
       env) backup_path="$ENV_FILE" ;;
       unit) backup_path="$SERVICE_UNIT_PATH" ;;
       loader) backup_path="$ENV_DIR/load-env.sh" ;;
+      owner) backup_path="$INSTALL_DIR/.link42-agent-owner" ;;
     esac
     if [ -f "$ROLLBACK_DIR/$backup_key" ]; then
       rollback_tmp="$(mktemp "$(dirname "$backup_path")/.link42-restore.XXXXXX")" || return 1
@@ -1143,6 +1209,7 @@ uninstall_agent() {
     check_install_directory "$(dirname "$UDP2RAW_BIN")"
   fi
   acquire_install_lock
+  acquire_target_locks
   check_existing_installation
   if [ "$KEEP_MIDDLEWARE" != 1 ]; then
     check_udp2raw_ownership
@@ -1163,8 +1230,8 @@ uninstall_agent() {
      [ -f "$INSTALL_DIR/src/packages/link42_common/version.py" ]; then
     rm -rf "$INSTALL_DIR/src"
   fi
-  rmdir "$INSTALL_LOCK"
-  INSTALL_LOCK=""
+  rm -f "$INSTALL_DIR/.link42-agent-owner"
+  release_install_locks
   rmdir "$ENV_DIR" >/dev/null 2>&1 || true
   rmdir "$INSTALL_DIR" >/dev/null 2>&1 || log "kept non-empty installation directory: $INSTALL_DIR"
   log "uninstalled $SERVICE_NAME"
@@ -1261,13 +1328,20 @@ reject_symlink_path "$ENV_DIR"
 reject_symlink_path "$WIREGUARD_DIR"
 reject_symlink_path "$GRE_DIR"
 
-UPGRADE_DIR="${INPUT_LINK42_AGENT_UPGRADE_DIR:-${LINK42_AGENT_UPGRADE_DIR:-}}"
+UPGRADE_ROOT="${INPUT_LINK42_AGENT_UPGRADE_DIR:-${LINK42_AGENT_UPGRADE_DIR:-}}"
 MONITOR_WORKERS="${INPUT_LINK42_LINK_MONITOR_WORKERS:-${LINK42_LINK_MONITOR_WORKERS:-8}}"
-if [ -n "$UPGRADE_DIR" ]; then
-  UPGRADE_DIR="$(normalize_install_path "$UPGRADE_DIR")"
-  reject_dangerous_path "$UPGRADE_DIR"
-  check_install_directory "$UPGRADE_DIR"
+if [ -z "$UPGRADE_ROOT" ]; then
+  if [ -f /etc/openwrt_release ] || { command -v uci >/dev/null 2>&1 && [ -f /etc/rc.common ]; }; then
+    UPGRADE_ROOT="$INSTALL_DIR/.link42-agent-upgrade"
+  else
+    UPGRADE_ROOT=/var/lib/link42/agent
+  fi
 fi
+UPGRADE_ROOT="$(normalize_install_path "$UPGRADE_ROOT")"
+reject_dangerous_path "$UPGRADE_ROOT"
+UPGRADE_DIR="$UPGRADE_ROOT"
+if [ "$SERVICE_NAME" != link42-agent ]; then UPGRADE_DIR="$UPGRADE_ROOT/instances/$SERVICE_NAME"; fi
+check_install_directory "$UPGRADE_DIR"
 for target in "$INSTALL_DIR" "$BIN_PATH" "$UDP2RAW_BIN" "$MIMIC_SYSTEM_CONFIG_DIR"; do
   reject_dangerous_path "$target"
 done
@@ -1561,6 +1635,9 @@ def release_version(destination, requested):
 
 try:
     destination = Path(sys.argv[2]).resolve(strict=True)
+    current = destination.parent / "src"
+    if current.is_mount() or (current.exists() and current.stat().st_dev != destination.stat().st_dev):
+        raise ValueError("source must support atomic renames in the installation directory")
     _extract_members(Path(sys.argv[1]), destination)
     print(release_version(destination, sys.argv[3]))
 except (OSError, EOFError, SyntaxError, ValueError, RuntimeError, tarfile.TarError):
@@ -1683,8 +1760,8 @@ write_env_file() {
     printf 'LINK42_UDP2RAW_CONFIG_DIR=%s\n' "$(shell_quote "$UDP2RAW_CONFIG_DIR")"
     printf 'LINK42_MIMIC_CONFIG_DIR=%s\n' "$(shell_quote "$MIMIC_CONFIG_DIR")"
     printf 'LINK42_LINK_MONITOR_WORKERS=%s\n' "$(shell_quote "$MONITOR_WORKERS")"
-    if [ -n "$UPGRADE_DIR" ]; then
-      printf 'LINK42_AGENT_UPGRADE_DIR=%s\n' "$(shell_quote "$UPGRADE_DIR")"
+    if [ -n "$UPGRADE_ROOT" ]; then
+      printf 'LINK42_AGENT_UPGRADE_DIR=%s\n' "$(shell_quote "$UPGRADE_ROOT")"
     fi
     printf 'LINK42_AGENT_TOKEN=%s\n' "$(shell_quote "$LINK42_AGENT_TOKEN")"
   } > "$staged_write"
@@ -1850,6 +1927,9 @@ fi
 
 download_agent
 write_env_file
+write_atomic "$INSTALL_DIR/.link42-agent-owner" 0600 <<EOF
+$SERVICE_NAME
+EOF
 
 if [ "$SERVICE_BACKEND" = "systemd" ]; then
   install_systemd_service
@@ -1871,6 +1951,7 @@ if [ -n "$backup_source" ] && [ -d "$backup_source" ]; then
 fi
 
 log "installed $SERVICE_NAME using $SERVICE_BACKEND"
+log "installer URL: $SCRIPT_URL"
 log "binary: $BIN_PATH"
 log "config: $ENV_FILE"
 log "version: $installed_version"
