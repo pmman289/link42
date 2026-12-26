@@ -6,29 +6,36 @@ import json
 import os
 import platform
 import re
+import secrets
 import shlex
 import shutil
+import stat
 import sys
 import tempfile
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
 from urllib import request
 from urllib.parse import urlsplit
 
 from link42_common.connection_types import validate_udp2raw_password
+from link42_common.diagnostics import scrub_text_for_log
 
 from .commands import service_unit_is_absent
 from .config import AgentConfig
 from .controller_http import open_controller_asset
 from .service_manager import OpenWrtUciManager, detect_service_manager
 from .system import kernel_newer_than, mimic_runtime_health, read_os_release, run_command
+from .systemd_state import read_unit_state
 from .udp2raw_wrapper import procd_command, systemd_wrapper
 from .validation import (
+    atomic_write_bytes,
     atomic_write_text,
     ensure_managed_directory,
     managed_child_path,
     read_existing_bytes,
     read_existing_text,
+    reject_symlink_components,
     validate_instance_name as validate_managed_instance_name,
     validate_interface_name,
 )
@@ -72,6 +79,152 @@ def read_managed_middleware_text(path: Path) -> str:
     """读取受管中间层配置并限制单文件大小，避免本地文件耗尽 Agent 内存。"""
 
     return read_existing_bytes(path, max_bytes=MAX_MANAGED_MIDDLEWARE_CONFIG_BYTES).decode("utf-8")
+
+
+def _file_revision(path: Path) -> tuple[int, ...] | None:
+    """服务命令可能耗时较长，检测期间发生的替换、就地写入和权限变更。"""
+
+    reject_symlink_components(path.parent)
+    try:
+        metadata = path.lstat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(metadata.st_mode):
+        raise ValueError(f"managed middleware file must be a regular file: {path}")
+    return metadata.st_dev, metadata.st_ino, metadata.st_size, metadata.st_mtime_ns, metadata.st_ctime_ns
+
+
+@dataclass
+class _ManagedFile:
+    path: Path
+    content: str | None = field(repr=False)
+    mode: int
+    expected: tuple[int, ...] | None
+
+    @classmethod
+    def capture(cls, path: Path) -> _ManagedFile:
+        revision = _file_revision(path)
+        if revision is None:
+            return cls(path, None, 0, None)
+        return cls(path, read_managed_middleware_text(path), stat.S_IMODE(path.lstat().st_mode), revision)
+
+    def check_current(self) -> None:
+        if _file_revision(self.path) != self.expected:
+            raise RuntimeError(f"managed middleware file changed on node: {self.path}")
+
+    def restore(self) -> None:
+        if self.content is None:
+            self.check_current()
+            self.path.unlink(missing_ok=True)
+            return
+        try:
+            self.check_current()
+            atomic_write_text(self.path, self.content, mode=self.mode)
+        except Exception as failure:
+            # 文件本身可能被锁定或不可替换。尽量保住内存中最后一份旧配置。
+            backup = self.path.with_name(f".link42-{secrets.token_hex(8)}.bak")
+            try:
+                atomic_write_bytes(backup, self.content.encode("utf-8"), mode=0o600)
+            except Exception as exc:
+                raise RuntimeError(f"{failure}. Could not preserve backup: {exc}") from failure
+            raise RuntimeError(f"Backup retained at {backup}. {failure}") from failure
+
+
+def _checked_service_command(command: list[str], allow_failure: bool = False) -> dict[str, Any]:
+    result = run_command(command, allow_failure)
+    if result.get("returncode") != 0:
+        raise RuntimeError(command_failure_message({"command": command, **result}))
+    return result if command[0] == "systemctl" else normalize_openwrt_result(result)
+
+
+@dataclass
+class _ServiceChange:
+    """分别记录进程和自启状态。命令超时也可能已改变服务，调用前即登记。"""
+
+    target: str | Path  # systemd unit 名或 OpenWrt init 文件
+    active: bool
+    startup: str
+    runtime_attempted: bool = False
+    startup_changed: bool = False
+    files: list[_ManagedFile] = field(default_factory=list)
+
+    @classmethod
+    def capture(cls, target: str | Path) -> _ServiceChange:
+        if isinstance(target, str):
+            return cls(target, *read_unit_state(run_command, "systemctl", target))
+        if not target.exists():
+            return cls(target, False, "disabled")
+        running = normalize_openwrt_result(run_command([str(target), "status"], True))
+        enabled = normalize_openwrt_result(run_command([str(target), "enabled"], True))
+        # 超时、权限错误和服务管理器不可达时，不能把未知状态当作已停止或未启用。
+        if running.get("truncated") or running.get("returncode") not in (0, 3) or running.get("stderr"):
+            raise RuntimeError(command_failure_message(running))
+        if enabled.get("truncated") or enabled.get("returncode") not in (0, 1) or enabled.get("stderr"):
+            raise RuntimeError(command_failure_message(enabled))
+        startup = "enabled" if enabled["returncode"] == 0 else "disabled"
+        return cls(target, running["returncode"] == 0, startup)
+
+    def command(self, action: str) -> list[str]:
+        if isinstance(self.target, Path):
+            return [str(self.target), action]
+        return ["systemctl", action, self.target]
+
+    def record_write(self, snapshot: _ManagedFile) -> None:
+        self.files.append(snapshot)
+        snapshot.expected = _file_revision(snapshot.path)
+
+    def run(self, command: list[str], allow_failure: bool = False) -> dict[str, Any]:
+        action = command[1]
+        if action in {"start", "stop", "restart"} or "--now" in command:
+            self.runtime_attempted = True
+        if action in {"enable", "disable"}:
+            self.startup_changed = True
+        result = _checked_service_command(command, allow_failure)
+        if action in {"enable", "disable"}:
+            self.startup_changed = self.startup != ("enabled" if action == "enable" else "disabled")
+        return result
+
+    def rollback(self) -> list[str]:
+        errors: list[str] = []
+
+        def recover(command: list[str]) -> None:
+            try:
+                _checked_service_command(command, allow_failure=True)
+            except Exception as exc:
+                errors.append(f"{' '.join(command)} ({scrub_text_for_log(exc)})")
+
+        # 撤销本次新增的运行状态和自启链接，再移除首次部署生成的 procd 脚本。
+        if self.runtime_attempted and not self.active:
+            recover(self.command("stop"))
+        if self.startup_changed and self.startup != "enabled":
+            recover(self.command("disable"))
+        restored = True
+        for snapshot in reversed(self.files):
+            if errors and snapshot.path == self.target and snapshot.content is None:
+                # 清理服务失败时保留唯一可用的 stop/disable 入口，便于重试。
+                errors.append(f"retained init script {self.target}")
+                continue
+            try:
+                snapshot.restore()
+            except Exception as exc:
+                restored = False
+                errors.append(f"{snapshot.path} ({scrub_text_for_log(exc)})")
+        if restored:
+            if self.startup_changed and self.startup == "enabled":
+                recover(self.command("enable"))
+            elif self.startup_changed and self.startup == "enabled-runtime":
+                recover(["systemctl", "enable", "--runtime", str(self.target)])
+            if self.runtime_attempted and self.active:
+                recover(self.command("restart"))
+        return errors
+
+
+def _rollback_services(plugin: str, changes: list[_ServiceChange], failure: Exception) -> None:
+    errors = [error for change in reversed(changes) for error in change.rollback()]
+    if errors:
+        raise RuntimeError(
+            f"{plugin} rollback failed: {', '.join(errors)}. Original error: {scrub_text_for_log(failure)}"
+        ) from failure
 
 
 def install_middleware(payload: dict[str, Any], config: AgentConfig, dry_run: bool = False) -> dict[str, Any]:
@@ -521,25 +674,27 @@ def apply_udp2raw(payload: dict[str, Any], dry_run: bool = False) -> dict[str, A
     if dry_run:
         preview = build_udp2raw_args({**payload, "password": "***"})
         return {"changed": False, "dry_run": True, "args": preview, "config_file": str(config_file)}
-    ensure_udp2raw_layout()
-    old_config = read_managed_middleware_text(config_file) if config_file.exists() else None
+    backend = udp2raw_service_backend()
+    if backend not in {"systemd", "openwrt-procd"}:
+        raise RuntimeError("udp2raw middleware requires systemd or OpenWrt procd")
+    ensure_managed_directory(UDP2RAW_CONFIG_DIR)
+    config = _ManagedFile.capture(config_file)
+    init = None
+    if backend == "openwrt-procd":
+        ensure_managed_directory(OPENWRT_INIT_DIR)
+        init = _ManagedFile.capture(init_path(mode, instance))
+    service = _ServiceChange.capture(init.path if init else unit_name(mode, instance))
+    config.check_current()
     upsert_instance(config_file, instance, args)
     try:
-        commands = apply_service(mode, instance, payload)
-    except Exception:
-        if old_config is None:
-            config_file.unlink(missing_ok=True)
-        else:
-            atomic_write_text(config_file, old_config, mode=0o600)
-        # 重新加载旧配置；恢复失败不应掩盖原始服务错误。
-        try:
-            if udp2raw_service_backend() == "openwrt-procd":
-                run_command([str(init_path(mode, instance)), "restart"], True)
-            else:
-                run_command(["systemctl", "daemon-reload"], True)
-                run_command(["systemctl", "restart", unit_name(mode, instance)], True)
-        except Exception:
-            pass
+        service.record_write(config)
+        if init:
+            init.check_current()
+            write_openwrt_init(mode, instance)
+            service.record_write(init)
+        commands = apply_service(service)
+    except Exception as failure:
+        _rollback_services("udp2raw", [service], failure)
         raise
     return {"changed": True, "mode": mode, "instance": instance, "config_file": str(config_file), "commands": commands}
 
@@ -563,16 +718,44 @@ def delete_udp2raw(payload: dict[str, Any], dry_run: bool = False) -> dict[str, 
     modes = payload_modes(payload)
     if dry_run:
         return {"changed": False, "dry_run": True, "instance": instance, "modes": modes}
-    results: list[dict[str, Any]] = []
-    for mode in modes:
-        results.extend(delete_service(mode, instance))
-    # 先确认所有角色都已停止/禁用，再删除配置和 OpenWrt init 文件。
-    # 多角色旧任务中若第二端失败，保留第一端配置便于人工恢复。
-    for mode in modes:
-        remove_instance(config_file_for_mode(mode), instance)
-        if udp2raw_service_backend() == "openwrt-procd":
-            init_path(mode, instance).unlink(missing_ok=True)
-    results.extend(reload_services())
+    openwrt = udp2raw_service_backend() == "openwrt-procd"
+    pending: list[tuple[_ServiceChange, _ManagedFile, _ManagedFile | None]] = []
+    results = []
+    try:
+        for mode in modes:
+            config = _ManagedFile.capture(config_file_for_mode(mode))
+            init = _ManagedFile.capture(init_path(mode, instance)) if openwrt else None
+            if not instance_exists(config.path, instance) and (not init or init.content is None):
+                # 首次部署已取消，没有配置可恢复。仍需清理可能遗留的 systemd 链接。
+                if not openwrt:
+                    result = run_command(["systemctl", "disable", "--now", unit_name(mode, instance)], True)
+                    if not service_unit_is_absent(result):
+                        if result.get("returncode") != 0:
+                            raise RuntimeError(command_failure_message(result))
+                        results.append(result)
+                continue
+            if init and init.content is None:
+                raise RuntimeError(f"udp2raw init script is missing: {init.path}")
+            service = _ServiceChange.capture(init.path if init else unit_name(mode, instance))
+            pending.append((service, config, init))
+            if init:
+                results.append(service.run(service.command("stop"), True))
+                results.append(service.run(service.command("disable"), True))
+            else:
+                results.append(service.run(["systemctl", "disable", "--now", str(service.target)], True))
+        # 延迟删除，旧任务的全部角色都停止、禁用成功后才动共享配置。
+        for service, config, init in pending:
+            config.check_current()
+            remove_instance(config.path, instance)
+            service.record_write(config)
+            if init:
+                init.check_current()
+                init.path.unlink()
+                service.record_write(init)
+        results.extend(reload_services())
+    except Exception as failure:
+        _rollback_services("udp2raw", [item[0] for item in pending], failure)
+        raise
     return {"changed": True, "instance": instance, "modes": modes, "commands": results}
 
 
@@ -581,6 +764,23 @@ def status_udp2raw(payload: dict[str, Any]) -> dict[str, Any]:
 
     instance = validate_instance_name(str(payload["instance"]))
     return {mode: service_status(mode, instance) for mode in payload_modes(payload)}
+
+
+def _restore_install_file(path: Path, backup: Path | None) -> None:
+    """避免直接截断可执行文件。备份可能位于另一文件系统，先复制到目标目录。"""
+
+    ensure_managed_directory(path.parent)
+    if backup is None:
+        path.unlink(missing_ok=True)
+        return
+    fd, name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".restore", dir=path.parent)
+    temporary = Path(name)
+    try:
+        os.close(fd)
+        shutil.copy2(backup, temporary)
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def install_udp2raw(config: AgentConfig, dry_run: bool = False) -> dict[str, Any]:
@@ -592,44 +792,66 @@ def install_udp2raw(config: AgentConfig, dry_run: bool = False) -> dict[str, Any
     asset = detect_udp2raw_asset()
     if dry_run:
         return {"changed": False, "dry_run": True, "asset": asset, "backend": backend}
+    targets = [(UDP2RAW_BIN, "binary")]
+    if backend == "systemd":
+        targets.extend([
+            (UDP2RAW_LIBEXEC, "wrapper"),
+            (UDP2RAW_SERVER_UNIT, "server.service"),
+            (UDP2RAW_CLIENT_UNIT, "client.service"),
+        ])
+    if len({path for path, _ in targets}) != len(targets):
+        raise ValueError("udp2raw installation paths must be distinct")
     ensure_udp2raw_layout()
-    # Keep every file touched by installation restorable.  A successful
-    # download followed by a unit-generation or daemon-reload failure must not
-    # leave a new binary paired with old services (or half-written units).
     backup_dir = Path(tempfile.mkdtemp(prefix="link42-udp2raw-install-", dir=str(UDP2RAW_BIN.parent)))
     backups: dict[Path, Path | None] = {}
-    touched = [UDP2RAW_BIN]
-    if backend == "systemd":
-        touched.extend([UDP2RAW_LIBEXEC, UDP2RAW_SERVER_UNIT, UDP2RAW_CLIENT_UNIT])
+    touched: list[Path] = []
+    reload_attempted = False
     try:
-        for path in touched:
-            if path.exists():
-                backup = backup_dir / str(len(backups))
-                shutil.copy2(path, backup)
-                backups[path] = backup
-            else:
+        # 完成整组备份前不写安装目标，备份自身失败时也不回写尚未变更的文件。
+        for path, name in targets:
+            try:
+                metadata = path.lstat()
+            except FileNotFoundError:
                 backups[path] = None
+                continue
+            if not stat.S_ISREG(metadata.st_mode):
+                raise ValueError(f"udp2raw installation target must be a regular file: {path}")
+            backup = backup_dir / name
+            shutil.copy2(path, backup)
+            backups[path] = backup
+        touched.append(UDP2RAW_BIN)
         download_asset(config, asset, UDP2RAW_BIN)
         UDP2RAW_BIN.chmod(0o755)
         if backend == "systemd":
+            touched.append(UDP2RAW_LIBEXEC)
             write_wrapper()
+            touched.extend([UDP2RAW_SERVER_UNIT, UDP2RAW_CLIENT_UNIT])
             write_units()
+            reload_attempted = True
         result = reload_services()
-    except Exception:
-        for path, saved_path in backups.items():
+    except Exception as failure:
+        errors = []
+        for path in reversed(touched):
             try:
-                if saved_path is None:
-                    path.unlink(missing_ok=True)
-                else:
-                    ensure_managed_directory(path.parent)
-                    shutil.copy2(saved_path, path)
-            except OSError:
-                # Preserve the original install error; the next task/status
-                # call will still expose any file that could not be restored.
-                pass
+                _restore_install_file(path, backups[path])
+            except Exception as exc:
+                errors.append(f"{path} ({scrub_text_for_log(exc)})")
+        if reload_attempted and not errors:
+            try:
+                reload_services()
+            except Exception as exc:
+                errors.append(f"daemon-reload ({scrub_text_for_log(exc)})")
+        if errors:
+            raise RuntimeError(
+                f"udp2raw install rollback failed. Backups retained at {backup_dir}. "
+                f"{', '.join(errors)}. Original error: {failure}"
+            ) from failure
+        try:
+            shutil.rmtree(backup_dir)
+        except OSError as exc:
+            raise RuntimeError(f"{failure}. Failed to clean backup directory {backup_dir}: {exc}") from failure
         raise
-    finally:
-        shutil.rmtree(backup_dir, ignore_errors=True)
+    shutil.rmtree(backup_dir)
     return {"changed": True, "asset": asset, "binary": str(UDP2RAW_BIN), "backend": backend, "service_reload": result}
 
 
@@ -728,12 +950,9 @@ def ensure_udp2raw_layout() -> None:
     if backend == "systemd":
         ensure_managed_directory(UDP2RAW_LIBEXEC.parent)
         ensure_managed_directory(UDP2RAW_SERVER_UNIT.parent)
+        ensure_managed_directory(UDP2RAW_CLIENT_UNIT.parent)
     if backend == "openwrt-procd":
         ensure_managed_directory(OPENWRT_INIT_DIR)
-    for name in ["server", "client"]:
-        path = UDP2RAW_CONFIG_DIR / name
-        if not path.exists():
-            atomic_write_text(path, "", mode=0o600)
 
 
 def write_wrapper() -> None:
@@ -926,23 +1145,15 @@ def service_command(mode: str, instance: str, action: str) -> list[str]:
     return ["systemctl", action, unit_name(mode, instance)]
 
 
-def apply_service(mode: str, instance: str, payload: dict[str, Any]) -> list[dict[str, Any]]:
+def apply_service(service: _ServiceChange) -> list[dict[str, Any]]:
     """启用并重启指定 udp2raw 实例服务。"""
 
-    if udp2raw_service_backend() == "openwrt-procd":
-        write_openwrt_init(mode, instance)
-        return run_openwrt_service_commands(
-            [
-                [str(init_path(mode, instance)), "enable"],
-                [str(init_path(mode, instance)), "restart"],
-            ],
-            allow_failure=False,
-        )
-    return [
-        run_command(["systemctl", "daemon-reload"], False),
-        run_command(["systemctl", "enable", unit_name(mode, instance)], False),
-        run_command(["systemctl", "restart", unit_name(mode, instance)], False),
-    ]
+    results = []
+    if isinstance(service.target, str):
+        results.append(service.run(["systemctl", "daemon-reload"]))
+    results.append(service.run(service.command("enable")))
+    results.append(service.run(service.command("restart")))
+    return results
 
 
 def _no_init_or_instance(mode: str, instance: str) -> bool:
@@ -957,37 +1168,11 @@ def _absent_service(result: dict[str, Any], mode: str, instance: str) -> bool:
     return service_unit_is_absent(result) and not instance_exists(config_file_for_mode(mode), instance)
 
 
-def delete_service(mode: str, instance: str) -> list[dict[str, Any]]:
-    """停止、禁用并清理指定 udp2raw 实例服务。"""
-
-    if udp2raw_service_backend() == "openwrt-procd":
-        if _no_init_or_instance(mode, instance):
-            return []
-        path = init_path(mode, instance)
-        results = run_openwrt_service_commands(
-            [
-                [str(path), "stop"],
-                [str(path), "disable"],
-            ],
-            allow_failure=True,
-        )
-        failed = next((result for result in results if int(result.get("returncode", 1)) != 0), None)
-        if failed is not None:
-            raise RuntimeError(command_failure_message(failed))
-        return results
-    result = run_command(["systemctl", "disable", "--now", unit_name(mode, instance)], True)
-    if _absent_service(result, mode, instance):
-        return []
-    if int(result.get("returncode", 1)) != 0:
-        raise RuntimeError(command_failure_message(result))
-    return [result]
-
-
 def reload_services() -> list[dict[str, Any]]:
     """在需要时重新加载服务管理器配置。"""
 
     if udp2raw_service_backend() == "systemd":
-        return [run_command(["systemctl", "daemon-reload"], False)]
+        return [_checked_service_command(["systemctl", "daemon-reload"])]
     return []
 
 
@@ -997,12 +1182,6 @@ def service_status(mode: str, instance: str) -> dict[str, Any]:
     if udp2raw_service_backend() == "openwrt-procd":
         return normalize_openwrt_result(run_command([str(init_path(mode, instance)), "status"], True))
     return run_command(["systemctl", "is-active", unit_name(mode, instance)], True)
-
-
-def run_openwrt_service_commands(commands: list[list[str]], allow_failure: bool) -> list[dict[str, Any]]:
-    """批量执行 OpenWrt init 脚本命令并归一化返回结果。"""
-
-    return [normalize_openwrt_result(run_command(command, allow_failure)) for command in commands]
 
 
 def normalize_openwrt_result(result: dict[str, Any]) -> dict[str, Any]:
@@ -1237,7 +1416,6 @@ def write_mimic_system_config(path: Path, content: str) -> None:
 
     ensure_mimic_layout()
     atomic_write_text(path, content, mode=0o644)
-    path.chmod(0o644)
 
 
 def validate_mimic_interface(name: str) -> str:
@@ -1377,10 +1555,8 @@ def mimic_service_action(payload: dict[str, Any], action: str, dry_run: bool = F
     paused = managed_child_path(MIMIC_CONFIG_DIR, bind, f"{instance}.paused")
     system = mimic_system_config_path(bind)
     result = {"changed": False, "instance": instance, "bind_interface": bind, "config_path": str(system)}
-    before = {
-        path: read_managed_middleware_text(path) if path.exists() else None
-        for path in (active, paused, system)
-    }
+    snapshots = {path: _ManagedFile.capture(path) for path in (active, paused, system)}
+    before = {path: snapshot.content for path, snapshot in snapshots.items()}
     if dry_run:
         result["dry_run"] = True
     snippet: str | None
@@ -1407,40 +1583,19 @@ def mimic_service_action(payload: dict[str, Any], action: str, dry_run: bool = F
     commands = _mimic_commands(bind, action, bool(rendered))
     if dry_run:
         return {**result, "config": rendered or "", "commands": commands}
+    service = _ServiceChange.capture(mimic_unit_name(bind))
     ensure_mimic_layout()
     ensure_managed_directory(active.parent)
     desired = {active: snippet, paused: before[active] if action == "stop" else None, system: rendered}
-    touched: list[Path] = []
-    executed = []
-    service_attempted = False
     try:
         # 先写入恢复所需的片段，再移除原位置。
         for path in ([paused, active, system] if action == "stop" else [active, paused, system]):
             if before[path] != desired[path]:
-                touched.append(path)
+                snapshots[path].check_current()
                 _write_mimic_file(path, desired[path])
-        for command in commands:
-            service_attempted = True
-            step = run_command(command, action in {"stop", "delete"})
-            if int(step.get("returncode", 1)) != 0:
-                raise RuntimeError(command_failure_message(step))
-            executed.append(step)
+                service.record_write(snapshots[path])
+        executed = [service.run(command, action in {"stop", "delete"}) for command in commands]
     except Exception as failure:
-        errors = []
-        for path in reversed(touched):
-            try:
-                _write_mimic_file(path, before[path])
-            except (OSError, ValueError):
-                errors.append(path.name)
-        if service_attempted and touched and not errors:
-            unit = mimic_unit_name(bind)
-            try:
-                restore = ["systemctl", "restart", unit] if before[system] else ["systemctl", "disable", "--now", unit]
-                if run_command(restore, True).get("returncode") != 0:
-                    errors.append(unit)
-            except (OSError, RuntimeError):
-                errors.append(unit)
-        if errors:
-            raise RuntimeError(f"{failure}; mimic rollback failed: {', '.join(errors)}") from failure
+        _rollback_services("mimic", [service], failure)
         raise
     return {**result, "changed": True, "commands": executed}

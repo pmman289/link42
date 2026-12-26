@@ -24,6 +24,7 @@ BIRD_ROOT = Path("/etc/bird")
 BIRD_LEGACY_MAIN = Path("/etc/bird.conf")
 BIRD_DEFAULT_MAIN = BIRD_ROOT / "bird.conf"
 BIRD_BACKUP_DIR = Path("/var/lib/link42/backups/bird")
+BIRD_OPENWRT_BACKUP_DIR = Path("/etc/link42/backups/bird")
 BIRD_MAX_FILE_BYTES = 512 * 1024
 
 
@@ -92,27 +93,41 @@ class BirdAgentPlugin(AgentNodePlugin):
         if action == "validate":
             return validate_bird_resource(
                 str(payload.get("resource_key") or ""),
-                str(payload.get("content") or ""),
+                _require_content(payload),
                 dry_run=context.config.dry_run,
             )
-        if action == "apply":
-            return apply_bird_resource(
-                str(payload.get("resource_key") or ""),
-                str(payload.get("content") or ""),
-                str(payload.get("base_sha256") or "") or None,
-                reload=bool(payload.get("reload", True)),
-                dry_run=context.config.dry_run,
-            )
-        if action == "apply_many":
+        if action in {"apply", "apply_many"}:
+            # 仅以本机平台检测为准。未安装 WireGuard 的 OpenWrt 可能没有 UCI 后端。
+            openwrt = context.platform.get("is_openwrt") is True or context.platform.get("distro_id") == "openwrt"
+            reload = payload.get("reload", True)
+            if action == "apply":
+                return apply_bird_resource(
+                    str(payload.get("resource_key") or ""),
+                    _require_content(payload),
+                    str(payload.get("base_sha256") or "") or None,
+                    reload=reload,
+                    dry_run=context.config.dry_run,
+                    openwrt=openwrt,
+                )
             files = payload.get("files")
             return apply_bird_resources(
                 files if isinstance(files, list) else [],
-                reload=bool(payload.get("reload", True)),
+                reload=reload,
                 dry_run=context.config.dry_run,
+                openwrt=openwrt,
             )
         if action == "status":
             return bird_status()
         raise ValueError(f"unsupported bird action: {action}")
+
+
+def _require_content(item: dict[str, Any]) -> str:
+    """空字符串是显式清空，缺字段和非文本不能当作清空指令。"""
+
+    content = item.get("content")
+    if not isinstance(content, str):
+        raise ValueError("BIRD resource content must be a string")
+    return content
 
 
 def bird_roots() -> list[Path]:
@@ -341,14 +356,15 @@ def validate_bird_resource(resource_key: str, content: str, dry_run: bool = Fals
     }
 
 
-def bird_backup_path(path: Path) -> Path:
-    """生成当前配置文件的带时间戳备份路径。"""
+def bird_backup_path(path: Path, *, openwrt: bool = False) -> Path:
+    """OpenWrt 的 /var 通常指向易失的 /tmp，改在持久的 /etc 下保存。"""
 
-    ensure_managed_directory(BIRD_BACKUP_DIR, mode=0o700)
-    os.chmod(BIRD_BACKUP_DIR, 0o700)
+    directory = BIRD_OPENWRT_BACKUP_DIR if openwrt else BIRD_BACKUP_DIR
+    ensure_managed_directory(directory, mode=0o700)
+    os.chmod(directory, 0o700)
     stamp = utc_now().strftime("%Y%m%d%H%M%S%f")
     safe_name = path.name[:40]
-    return BIRD_BACKUP_DIR / f"{safe_name}.{stamp}.{secrets.token_hex(8)}.bak"
+    return directory / f"{safe_name}.{stamp}.{secrets.token_hex(8)}.bak"
 
 
 @dataclass(frozen=True)
@@ -383,10 +399,7 @@ def _prepare_changes(files: list[Any]) -> list[BirdChange]:
         current_sha = file_sha256(path)
         if item.get("base_sha256") and current_sha != item["base_sha256"]:
             raise ValueError(f"BIRD resource changed on node: {path}")
-        content = item.get("content")
-        if not isinstance(content, str):
-            raise ValueError("BIRD resource content must be a string")
-        encoded = content.encode("utf-8")
+        encoded = _require_content(item).encode("utf-8")
         if len(encoded) > BIRD_MAX_FILE_BYTES:
             raise ValueError("BIRD config content is too large")
         changes.append(BirdChange(path, encoded, current_sha, metadata))
@@ -410,9 +423,13 @@ def _restore_changes(written: list[BirdChange], backups: dict[Path, Path]) -> No
         raise RuntimeError("BIRD rollback incomplete: " + ", ".join(failures))
 
 
-def apply_bird_resources(files: list[Any], *, reload: bool, dry_run: bool) -> dict[str, Any]:
+def apply_bird_resources(
+    files: list[Any], *, reload: bool, dry_run: bool, openwrt: bool = False,
+) -> dict[str, Any]:
     """全部备份完成后逐个原子替换，整体校验、重载或写入失败时恢复已写文件。"""
 
+    if not isinstance(reload, bool):
+        raise ValueError("reload must be a boolean")
     changes = _prepare_changes(files)
     if dry_run:
         return {
@@ -426,7 +443,7 @@ def apply_bird_resources(files: list[Any], *, reload: bool, dry_run: bool) -> di
         original = _read_config(item.path)
         if hashlib.sha256(original).hexdigest() != item.base_sha256:
             raise ValueError(f"BIRD resource changed on node: {item.path}")
-        backup = bird_backup_path(item.path)
+        backup = bird_backup_path(item.path, openwrt=openwrt)
         atomic_write_bytes(backup, original, mode=0o600)
         backups[item.path] = backup
 
@@ -475,12 +492,13 @@ def apply_bird_resource(
     *,
     reload: bool,
     dry_run: bool,
+    openwrt: bool = False,
 ) -> dict[str, Any]:
     """单文件入口复用批量处理，保持原协议的扁平返回结构。"""
 
     result = apply_bird_resources(
         [{"resource_key": resource_key, "content": content, "base_sha256": base_sha256}],
-        reload=reload, dry_run=dry_run,
+        reload=reload, dry_run=dry_run, openwrt=openwrt,
     )
     file = result.pop("files")[0]
     if "backups" in result:

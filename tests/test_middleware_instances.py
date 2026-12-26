@@ -38,7 +38,11 @@ def test_only_paused_link_is_removed_from_shared_service(systemd):
     systemd.clear()
     middleware.stop_mimic(FIRST)
     assert "192.0.2.1" not in config().read_text() and "192.0.2.2" in config().read_text()
-    assert systemd == [["systemctl", "restart", "mimic@eth0.service"]]
+    assert systemd == [
+        ["systemctl", "is-active", "mimic@eth0.service"],
+        ["systemctl", "is-enabled", "mimic@eth0.service"],
+        ["systemctl", "restart", "mimic@eth0.service"],
+    ]
     assert middleware.status_mimic(FIRST)["paused"]
     assert not middleware.stop_mimic(FIRST)["changed"]
     middleware.stop_mimic(SECOND)

@@ -1954,6 +1954,8 @@ def test_mimic_apply_renders_systemd_config(tmp_path: Path, monkeypatch) -> None
     assert "ingress_ifname" not in config
     assert "egress_ifname" not in config
     assert commands == [
+        ["systemctl", "is-active", "mimic@eth0.service"],
+        ["systemctl", "is-enabled", "mimic@eth0.service"],
         ["systemctl", "daemon-reload"],
         ["systemctl", "enable", "mimic@eth0.service"],
         ["systemctl", "restart", "mimic@eth0.service"],
@@ -2825,7 +2827,7 @@ def test_udp2raw_delete_preserves_config_when_stop_fails(tmp_path: Path, monkeyp
     monkeypatch.setattr(
         middleware,
         "run_command",
-        lambda command, allow_failure: command_result(command, returncode=1),
+        lambda command, allow_failure: command_result(command, returncode=1 if "disable" in command else 0),
     )
 
     with pytest.raises(RuntimeError, match="command failed"):
@@ -3230,6 +3232,8 @@ def test_udp2raw_delete_uses_openwrt_role_init(tmp_path: Path, monkeypatch) -> N
 
     assert result["modes"] == ["client"]
     assert commands == [
+        [str(init_script), "status"],
+        [str(init_script), "enabled"],
         [str(init_script), "stop"],
         [str(init_script), "disable"],
     ]
