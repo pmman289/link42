@@ -20,7 +20,17 @@ from link42_common.agent_protocol import bounded_list_result
 from link42_common.diagnostics import scrub_text_for_log
 from link42_wireguard import parse_wg_quick, parsed_interface_to_dict
 
-from .wireguard_rename import preserve_rename_source
+from .wireguard_files import (
+    WIREGUARD_CONFIG_MAX_BYTES as WIREGUARD_CONFIG_MAX_BYTES,
+    ConfigFile,
+    forget_receipt,
+    read_config,
+    receipt_matches,
+    record_success,
+    replace_config,
+    require_config,
+)
+from .wireguard_rename import preserve_rename_source, require_known_service_state, wireguard_running
 from .service_manager import (
     DirectWgQuickManager,
     OpenRCServiceManager,
@@ -31,7 +41,7 @@ from .service_manager import (
     detect_service_manager,
 )
 from .commands import MAX_COMMAND_OUTPUT_BYTES, interface_is_absent, require_cleanup_success, run_bounded_command, subprocess_env
-from .validation import atomic_write_bytes, atomic_write_text, ensure_managed_directory, managed_child_path, read_existing_bytes, read_existing_text, reject_symlink_components, validate_interface_name
+from .validation import atomic_write_bytes, managed_child_path, read_existing_bytes, read_existing_text, reject_symlink_components, validate_interface_name
 
 
 # wg-quick 默认配置目录；可通过环境变量覆盖，便于测试和非标准系统布局。
@@ -40,7 +50,6 @@ IMPORT_SCAN_MAX_CANDIDATES = 100
 # Agent result uploads are capped at 1 MiB by the controller.  Leave headroom
 # for JSON metadata when returning imported config contents.
 IMPORT_SCAN_MAX_BYTES = 768 * 1024
-WIREGUARD_CONFIG_MAX_BYTES = 512 * 1024
 # Platform discovery runs several commands before each poll.  Keep a hung
 # helper from occupying the whole offline window; individual long operations
 # pass an explicit larger timeout where they need it.
@@ -290,68 +299,139 @@ def _validate_wireguard_text(content: object) -> str:
 
 
 def _verify_wireguard_file(
-    payload: dict[str, Any], path: Path, *, deleting: bool = False,
-) -> None:
-    """按原始文件字节检查部署依据，不能通过不安全路径或使用扫描后的其他文件。"""
+    payload: dict[str, Any], current: ConfigFile | None, *, allow_missing: bool = False,
+) -> bool:
+    """匹配原始文件字节。清理任务还须单独确认无文件的名称没有关联设备或服务。"""
 
     if "expected_config_sha256" not in payload:
-        return
+        return True
     expected = payload["expected_config_sha256"]
     if not isinstance(expected, str) or not re.fullmatch(r"absent|[a-f0-9]{64}", expected):
         raise ValueError("invalid WireGuard configuration precondition")
-    try:
-        current = read_existing_bytes(path, max_bytes=WIREGUARD_CONFIG_MAX_BYTES)
-    except FileNotFoundError:
-        if expected == "absent" or deleting:
-            return
-    else:
-        if sha256(current).hexdigest() == expected:
-            return
-    raise RuntimeError("WireGuard configuration changed on the node; refresh the configuration before retrying")
+    if current is None:
+        return expected == "absent" or allow_missing
+    return sha256(current.content).hexdigest() == expected
+
+
+def _confirm_wireguard_retry(
+    payload: dict[str, Any], target: Path, current: ConfigFile | None, previous: Path | None,
+    manager: ServiceManager, state: dict[str, Any], direct: DirectWgQuickManager,
+) -> dict[str, Any]:
+    """仅确认已成功的同一请求。不能因目标内容碰巧相同便启停、接管或删除设备。"""
+
+    reason = (
+        "WireGuard configuration changed on the node; cannot confirm a previous deployment. "
+        "Check the interface status and refresh the configuration before retrying"
+    )
+    if (
+        current is None or current.content != payload["config"].encode("utf-8")
+        or not receipt_matches(target, payload, current)
+    ):
+        raise RuntimeError(reason)
+    name = target.stem
+    if not wireguard_running(direct, name):
+        raise RuntimeError(reason)
+    if not isinstance(manager, DirectWgQuickManager):
+        boot = payload.get("enable_on_boot", False)
+        if (boot or state["managed"]) and state["active_state"] != "active":
+            raise RuntimeError(reason)
+        if boot and state["enabled_state"] != "enabled":
+            raise RuntimeError(reason)
+    result: dict[str, Any] = {
+        "changed": False, "config_path": str(target), "service": state,
+        "runtime_status": "running", "rename_cleanup": None,
+    }
+    if "expected_config_sha256" in payload:
+        result["file_guard_verified"] = True
+    if previous is not None:
+        old = previous.stem
+        previous_state = manager.state(old)
+        require_known_service_state(manager, previous_state)
+        if previous_state["managed"] or wireguard_running(direct, old):
+            raise RuntimeError(reason)
+        require_config(previous, None, previous=True)
+        result["rename_cleanup"] = {
+            "confirmed": True, "previous_interface_name": old, "delete_config": {"changed": False},
+        }
+    require_config(target, current)
+    return result
 
 
 def publish_wireguard_config(target: Path, content: str) -> Path | None:
-    """只负责文件发布。必须完成受限权限的备份以后才能替换现有配置。"""
+    """单独发布文件时也必须先完成受限权限的备份。"""
 
     _validate_wireguard_text(content)
-    ensure_managed_directory(target.parent)
-    backup = rotate_wireguard_backup(target) if target.exists() else None
-    atomic_write_text(target, content)
+    original = read_config(target)
+    backup = rotate_wireguard_backup(target, original) if original is not None else None
+    replace_config(target, content.encode("utf-8"), original)
+    forget_receipt(target)
     return backup
+
+
+def _restart_wireguard(
+    manager: ServiceManager, name: str, target: Path, config: ConfigFile, *, was_running: bool | None,
+) -> dict[str, Any]:
+    if not isinstance(manager, DirectWgQuickManager):
+        return manager.restart(name)
+    down = manager.stop(name)
+    if was_running:
+        require_cleanup_success(down)
+    # down 可能因 SaveConfig 或管理员操作改写文件，不能对新出现的文件执行 up。
+    require_config(target, config)
+    return {"down": down, "up": manager.start(name)}
 
 
 def _restore_wireguard_config(
     interface_name: str,
     target: Path,
-    proposed: str,
-    backup: Path | None,
+    published: ConfigFile,
+    original: ConfigFile | None,
     manager: ServiceManager,
     service_state: dict[str, Any],
     *,
-    originally_running: bool | None = None,
+    originally_running: bool | None,
+    direct: DirectWgQuickManager | None,
+    started: bool,
 ) -> None:
-    """既有配置必须从备份恢复，找不到备份或发生并发修改时保留现场。"""
+    """使用部署前的原始字节恢复。停机失败也应恢复原文件，但绝不能覆盖外部修改。"""
 
-    if target.exists() and read_existing_bytes(target) != proposed.encode("utf-8"):
-        raise RuntimeError("WireGuard config changed during deployment")
-    if backup is None:
-        stopped = manager.stop(interface_name)
-        if isinstance(manager, DirectWgQuickManager):
-            require_cleanup_success(stopped)
-        target.unlink(missing_ok=True)
+    require_config(target, published)
+    stop_failure: Exception | None = None
+    if original is None or originally_running is False:
+        try:
+            if direct is not None and not started:
+                # start 若报告失败却出现了同名设备，无法确定归属，不能贸然执行 down。
+                if wireguard_running(direct, interface_name):
+                    raise RuntimeError(f"cannot confirm ownership after failed WireGuard start: {interface_name}")
+            else:
+                stopped = manager.stop(interface_name)
+                if isinstance(manager, DirectWgQuickManager):
+                    require_cleanup_success(stopped)
+                if direct is not None and wireguard_running(direct, interface_name):
+                    raise RuntimeError(f"WireGuard interface did not stop during rollback: {interface_name}")
+        except Exception as error:
+            stop_failure = error
+        require_config(target, published)
+    if original is None:
+        if stop_failure is not None:
+            raise stop_failure
+        target.unlink()
+        forget_receipt(target)
         return
+    restored = replace_config(target, original.content, published)
+    forget_receipt(target)
+    if stop_failure is not None:
+        raise stop_failure
     if originally_running is False:
-        stopped = manager.stop(interface_name)
-        if isinstance(manager, DirectWgQuickManager):
-            require_cleanup_success(stopped)
-        atomic_write_bytes(target, read_existing_bytes(backup))
         return
-    atomic_write_bytes(target, read_existing_bytes(backup))
-    if not isinstance(manager, DirectWgQuickManager) and service_state["active_state"] == "inactive":
+    if originally_running is None and not isinstance(manager, DirectWgQuickManager) and service_state["active_state"] == "inactive":
         manager.stop(interface_name)
     else:
         # direct 模式缺乏服务状态；沿用重启旧配置的恢复语义。
-        manager.restart(interface_name)
+        _restart_wireguard(manager, interface_name, target, restored, was_running=None)
+        if direct is not None and not wireguard_running(direct, interface_name):
+            raise RuntimeError(f"original WireGuard interface did not restart: {interface_name}")
+    require_config(target, restored)
 
 
 def _direct_wireguard_manager(manager: ServiceManager, wireguard_dir: str) -> DirectWgQuickManager:
@@ -408,95 +488,136 @@ def apply_wireguard_config(
         }
     if isinstance(manager, UnsupportedServiceManager):
         raise RuntimeError(manager.state(interface_name)["message"])
+    if previous_name == interface_name:
+        previous_name = None
+    guarded = "expected_config_sha256" in payload
     if isinstance(manager, OpenWrtUciManager):
-        if "expected_config_sha256" in payload:
+        if guarded:
             raise RuntimeError("WireGuard file checks require a wg-quick backend")
-        if safe_rename:
-            return manager.apply_config(
-                interface_name, config_text, enable_on_boot=enable_on_boot, previous_name=previous_name,
-            )
-        result = manager.apply_config(interface_name, config_text, enable_on_boot=enable_on_boot)
-    else:
-        target = wireguard_config_path(wireguard_dir, interface_name)
-        original_path = wireguard_config_path(wireguard_dir, previous_name) if safe_rename else target
-        _verify_wireguard_file(payload, original_path)
-        state = manager.state(interface_name)
-        use_service = state["managed"] or enable_on_boot
-        if use_service:
+        if previous_name and not manager.state(previous_name)["managed"] and manager.state(interface_name)["managed"]:
+            raise RuntimeError("cannot confirm previous OpenWrt deployment; check both UCI sections before retrying")
+        return manager.apply_config(
+            interface_name, config_text, enable_on_boot=enable_on_boot, previous_name=previous_name,
+        )
+    if guarded and previous_name and not safe_rename:
+        raise ValueError("WireGuard file checks for a rename require rename_with_rollback")
+
+    target = wireguard_config_path(wireguard_dir, interface_name)
+    old_path = wireguard_config_path(wireguard_dir, previous_name) if previous_name else None
+    original = read_config(target)
+    old = read_config(old_path) if old_path is not None else None
+    matches = _verify_wireguard_file(payload, old if safe_rename else original)
+    state = manager.state(interface_name)
+    use_service = state["managed"] or enable_on_boot
+    if use_service:
+        _require_service_config_dir(manager, wireguard_dir)
+    if previous_name and Path(wireguard_dir) != Path(DEFAULT_WIREGUARD_DIR):
+        if manager.state(previous_name).get("managed"):
             _require_service_config_dir(manager, wireguard_dir)
-        if previous_name and previous_name != interface_name and Path(wireguard_dir) != Path(DEFAULT_WIREGUARD_DIR):
-            if manager.state(previous_name).get("managed"):
-                _require_service_config_dir(manager, wireguard_dir)
-        backend = (
-            manager if use_service and not isinstance(manager, DirectWgQuickManager)
-            else _direct_wireguard_manager(manager, wireguard_dir)
-        )
-        guarded = "expected_config_sha256" in payload
-        originally_running = None
-        if guarded and not safe_rename:
-            kernel = run_command(["wg", "show", interface_name], allow_failure=True)
-            originally_running = kernel["returncode"] == 0
-            if not originally_running and not interface_is_absent(kernel):
-                raise RuntimeError("cannot determine original WireGuard interface status")
-            if payload["expected_config_sha256"] == "absent" and originally_running:
-                raise RuntimeError("WireGuard interface already exists on the node")
-        source = (
-            preserve_rename_source(
-                previous_name, wireguard_config_path(wireguard_dir, previous_name),
-                interface_name, target, config_text, manager, _direct_wireguard_manager(manager, wireguard_dir),
-                WIREGUARD_CONFIG_MAX_BYTES,
-            )
-            if safe_rename and previous_name else nullcontext(None)
-        )
-        with source as rename:
-            _verify_wireguard_file(payload, original_path)
-            if guarded and rename is not None and rename.original is not None:
-                # 即使本端成功、远端失败，也给运维留下原配置的受限备份。
-                atomic_write_bytes(rename.path.with_name(rename.path.name + ".link42-backup"), rename.original)
-            backup = publish_wireguard_config(target, config_text)
-            result = {
-                "changed": True, "config_path": str(target), "backup_path": str(backup) if backup else None,
-                "service": state,
-            }
+    backend = (
+        manager if use_service and not isinstance(manager, DirectWgQuickManager)
+        else _direct_wireguard_manager(manager, wireguard_dir)
+    )
+    direct = _direct_wireguard_manager(manager, wireguard_dir) if guarded or safe_rename else None
+    if direct:
+        require_known_service_state(manager, state)
+    if direct and (not matches or (safe_rename and old is None)):
+        if safe_rename and old is None and original is None and not guarded:
+            raise RuntimeError("missing previous WireGuard config; check both interfaces before retrying")
+        return _confirm_wireguard_retry(payload, target, original, old_path, manager, state, direct)
+    if previous_name and original is not None:
+        raise RuntimeError("WireGuard rename target already exists; check both configurations before retrying")
+    originally_running = None
+    if direct and not safe_rename:
+        originally_running = wireguard_running(direct, interface_name)
+        if original is None and (originally_running or state["managed"]):
+            raise RuntimeError("WireGuard interface already exists on the node")
+    if safe_rename and state["managed"]:
+        raise RuntimeError("WireGuard rename target service already exists")
+    source = (
+        preserve_rename_source(previous_name, old_path, old, interface_name, target, manager, direct)
+        if safe_rename and previous_name and old_path and old and direct else nullcontext(None)
+    )
+    with source as rename:
+        if old_path:
+            require_config(old_path, old, previous=True)
+        require_config(target, original)
+        backup = None
+        if original:
+            backup = rotate_wireguard_backup(target, original)
+        elif rename and guarded:
+            backup = rotate_wireguard_backup(rename.path, rename.original)
+        if direct and (originally_running is False or rename) and wireguard_running(direct, interface_name):
+            raise RuntimeError("WireGuard interface already exists on the node")
+        published = replace_config(target, config_text.encode("utf-8"), original)
+        result: dict[str, Any] = {
+            "changed": True, "config_path": str(target), "backup_path": str(backup) if backup else None,
+            "service": state, "rename_cleanup": None,
+        }
+        enable_attempted = False
+        started = False
+        try:
+            if old_path:
+                require_config(old_path, old, previous=True)
+            if originally_running is False or rename:
+                # 新名字从未由本次任务启动，不能先执行 down 停掉刚出现的其他设备。
+                restarted = {"up": backend.start(interface_name)}
+            else:
+                restarted = _restart_wireguard(
+                    backend, interface_name, target, published, was_running=originally_running,
+                )
+            started = True
+            require_config(target, published)
+            if use_service:
+                result["restart"] = restarted
+                enable_attempted = enable_on_boot and not isinstance(backend, DirectWgQuickManager)
+                result["enable"] = backend.enable(interface_name) if enable_on_boot else None
+                if enable_on_boot and isinstance(backend, DirectWgQuickManager):
+                    result["warnings"] = ["直接调用 wg-quick 的节点无法设置开机自启"]
+            else:
+                result.update(restarted)
+            if direct and not wireguard_running(direct, interface_name):
+                raise RuntimeError("WireGuard interface did not start")
+            require_config(target, published)
             if guarded:
                 result["file_guard_verified"] = True
-            enable_attempted = False
-            try:
-                restarted = backend.restart(interface_name)
-                if use_service:
-                    # 新配置可以启动后再启用自启，避免首次部署失败留下空服务。
-                    result["restart"] = restarted
-                    enable_attempted = enable_on_boot and not isinstance(backend, DirectWgQuickManager)
-                    result["enable"] = backend.enable(interface_name) if enable_on_boot else None
-                    if enable_on_boot and isinstance(backend, DirectWgQuickManager):
-                        result["warnings"] = ["直接调用 wg-quick 的节点无法设置开机自启"]
-                else:
-                    result.update(restarted)
-                if rename is not None:
-                    result["rename_cleanup"] = rename.commit(interface_name)
-                    return result
-                if guarded and run_command(["wg", "show", interface_name], allow_failure=True)["returncode"] != 0:
-                    raise RuntimeError("WireGuard interface did not start")
-            except Exception as failure:
+            if rename:
+                result["rename_cleanup"] = rename.commit(interface_name, target, published)
+            elif old_path:
+                require_config(old_path, old, previous=True)
+                result["rename_cleanup"] = cleanup_previous_wireguard_interface(
+                    previous_name, interface_name, manager, wireguard_dir, deployed=published, previous=old,
+                )
+        except Exception as failure:
+            errors = []
+            if enable_attempted and state.get("enabled_state") == "disabled":
                 try:
-                    try:
-                        _restore_wireguard_config(
-                            interface_name, target, config_text, backup, backend, state,
-                            originally_running=originally_running,
-                        )
-                    finally:
-                        if enable_attempted and state.get("enabled_state") == "disabled":
-                            disable_wireguard_service(
-                                interface_name, manager, {**state, "managed": True, "enabled_state": "enabled"},
-                            )
-                except Exception as rollback:
-                    raise RuntimeError(
-                        f"{scrub_text_for_log(failure)}; WireGuard rollback incomplete: {scrub_text_for_log(rollback)}"
-                    ) from rollback
-                raise
-    cleanup = cleanup_previous_wireguard_interface(previous_name, interface_name, manager, wireguard_dir)
-    if cleanup or not isinstance(manager, OpenWrtUciManager):
-        result["rename_cleanup"] = cleanup
+                    require_config(target, published)
+                    disable_wireguard_service(
+                        interface_name, manager, {**state, "managed": True, "enabled_state": "enabled"},
+                        stop_now=False,
+                    )
+                except Exception as disable_error:
+                    errors.append(scrub_text_for_log(disable_error))
+            try:
+                _restore_wireguard_config(
+                    interface_name, target, published, original, backend, state,
+                    originally_running=originally_running, direct=direct, started=started,
+                )
+            except Exception as rollback:
+                errors.append(scrub_text_for_log(rollback))
+            if errors:
+                recovery = f"backup: {backup}" if backup else f"check configuration: {target}"
+                raise RuntimeError(
+                    f"{scrub_text_for_log(failure)}; WireGuard rollback incomplete: "
+                    f"{'; '.join(errors)}; {recovery}"
+                ) from failure
+            raise
+    if guarded or safe_rename:
+        if not record_success(target, payload, published):
+            result.setdefault("warnings", []).append("未保存本地部署回执，重试前请核对节点配置和接口状态")
+    else:
+        forget_receipt(target)
     return result
 
 
@@ -506,6 +627,9 @@ def cleanup_previous_wireguard_interface(
     manager: Any,
     wireguard_dir: str,
     dry_run: bool = False,
+    *,
+    deployed: ConfigFile | None = None,
+    previous: ConfigFile | None = None,
 ) -> dict[str, Any] | None:
     """清理改名后遗留的旧接口和旧配置文件。"""
 
@@ -542,12 +666,16 @@ def cleanup_previous_wireguard_interface(
     if isinstance(manager, UnsupportedServiceManager):
         return None
 
+    current = previous if deployed is not None else read_config(target)
     state = manager.state(previous_interface_name)
     if state.get("managed"):
         _require_service_config_dir(manager, wireguard_dir)
     wg_state = run_command(["wg", "show", previous_interface_name], allow_failure=True)
     if wg_state["returncode"] != 0 and not interface_is_absent(wg_state):
         raise RuntimeError("cannot confirm previous WireGuard interface status")
+    if current is None and (wg_state["returncode"] == 0 or state.get("managed")):
+        raise RuntimeError("missing previous WireGuard config; check the previous interface before retrying")
+    require_config(target, current, previous=True)
     stop_result = None
     if state.get("active_state") == "active":
         stop_result = manager.stop(previous_interface_name)
@@ -555,11 +683,14 @@ def cleanup_previous_wireguard_interface(
         stop_result = _direct_wireguard_manager(manager, wireguard_dir).stop(previous_interface_name)
     runtime_after = assert_wireguard_stopped(previous_interface_name, {"stop": stop_result}) if stop_result else None
 
+    require_config(target, current, previous=True)
     disable_result = disable_wireguard_service(previous_interface_name, manager, state)
-    deleted = False
-    if target.exists():
+    if deployed is not None:
+        require_config(wireguard_config_path(wireguard_dir, interface_name), deployed)
+    require_config(target, current, previous=True)
+    if current is not None:
         target.unlink()
-        deleted = True
+    forget_receipt(target)
     return {
         "previous_interface_name": previous_interface_name,
         "config_path": str(target),
@@ -568,19 +699,17 @@ def cleanup_previous_wireguard_interface(
         "stop": stop_result,
         "runtime": runtime_after,
         "disable": disable_result,
-        "delete_config": {"changed": deleted},
+        "delete_config": {"changed": current is not None},
     }
 
 
-def rotate_wireguard_backup(target: Path) -> Path:
+def rotate_wireguard_backup(target: Path, original: ConfigFile) -> Path:
     """先以仅属主可读写的权限替换备份，再清理同接口旧版的时间戳备份。"""
 
     backup = target.with_name(f"{target.name}.link42-backup")
-    original = read_existing_bytes(target)
-    if len(original) > WIREGUARD_CONFIG_MAX_BYTES:
-        raise ValueError("WireGuard config file is too large")
-    atomic_write_bytes(backup, original, mode=0o600)
-    for old_backup in target.parent.glob(f"{target.name}.link42-backup-*"):
+    require_config(target, original)
+    atomic_write_bytes(backup, original.content, mode=0o600)
+    for old_backup in target.parent.glob(f"{target.name}.link42-backup-" + "[0-9]" * 14):
         old_backup.unlink(missing_ok=True)
     return backup
 
@@ -656,7 +785,9 @@ def assert_wireguard_stopped(
         time.sleep(OPENWRT_INTERFACE_STOP_POLL_SECONDS)
 
 
-def disable_wireguard_service(interface_name: str, manager: Any, service_state: dict[str, Any]) -> dict[str, Any] | None:
+def disable_wireguard_service(
+    interface_name: str, manager: Any, service_state: dict[str, Any], *, stop_now: bool = True,
+) -> dict[str, Any] | None:
     """删除配置文件前关闭 wg-quick 开机自启，避免重启后启动缺失配置。"""
 
     interface_name = validate_interface_name(interface_name)
@@ -666,7 +797,8 @@ def disable_wireguard_service(interface_name: str, manager: Any, service_state: 
         return None
     if manager.name == "systemd":
         unit = str(service_state.get("unit") or f"wg-quick@{interface_name}.service")
-        result = run_command(["systemctl", "disable", "--now", unit], allow_failure=True)
+        flags = ["--now"] if stop_now else []
+        result = run_command(["systemctl", "disable", *flags, unit], allow_failure=True)
     elif manager.name == "openrc" and service_state.get("enabled_state") != "disabled":
         unit = str(service_state.get("unit") or f"wg-quick.{interface_name}")
         result = run_command(["rc-update", "del", unit, "default"], allow_failure=True)
@@ -704,6 +836,15 @@ def start_wireguard_interface(
     return {"changed": True, "up": _direct_wireguard_manager(manager, wireguard_dir).start(interface_name)}
 
 
+def _check_cleanup_file(
+    payload: dict[str, Any], original: ConfigFile | None, current: dict[str, Any],
+) -> None:
+    if not _verify_wireguard_file(payload, original, allow_missing=True):
+        raise RuntimeError("WireGuard configuration changed on the node; refresh the configuration before retrying")
+    if original is None and (current["runtime_status"] != "stopped" or current["service"].get("managed")):
+        raise RuntimeError("missing WireGuard config; check the interface and service before retrying")
+
+
 def stop_wireguard_interface(
     payload: dict[str, Any], dry_run: bool = False, *, wireguard_dir: str | None = None,
 ) -> dict[str, Any]:
@@ -712,14 +853,25 @@ def stop_wireguard_interface(
     interface_name = validate_interface_name(payload["interface_name"])
     if dry_run:
         return {"changed": False, "dry_run": True, "message": "dry-run enabled, wg-quick down was not executed"}
+    wireguard_dir = wireguard_dir or DEFAULT_WIREGUARD_DIR
+    manager = detect_service_manager(run_command)
+    guarded = "expected_config_sha256" in payload
+    if guarded and isinstance(manager, (OpenWrtUciManager, UnsupportedServiceManager)):
+        raise RuntimeError("WireGuard file checks require a wg-quick backend")
+    target = wireguard_config_path(wireguard_dir, interface_name) if guarded else None
+    original = read_config(target) if target is not None else None
     current = get_wireguard_status(payload)
     if current["runtime_status"] == "unknown":
         raise RuntimeError(f"cannot determine wireguard interface {interface_name} status")
+    verified = {}
+    if target is not None:
+        require_known_service_state(manager, current["service"])
+        _check_cleanup_file(payload, original, current)
+        require_config(target, original)
+        verified["file_guard_verified"] = True
     if current["runtime_status"] == "stopped":
-        return {"changed": False, "runtime_status": "stopped", "message": "interface already stopped"}
+        return {"changed": False, "runtime_status": "stopped", "message": "interface already stopped", **verified}
     service_state = current["service"]
-    manager = detect_service_manager(run_command)
-    wireguard_dir = wireguard_dir or DEFAULT_WIREGUARD_DIR
     if isinstance(manager, OpenWrtUciManager) and not service_state["managed"]:
         raise RuntimeError("cannot confirm OpenWrt WireGuard interface ownership")
     if service_state["managed"]:
@@ -731,10 +883,12 @@ def stop_wireguard_interface(
         }
         wait_seconds = OPENWRT_INTERFACE_STOP_TIMEOUT_SECONDS if isinstance(manager, OpenWrtUciManager) else 0
         result["runtime"] = assert_wireguard_stopped(interface_name, result, wait_seconds=wait_seconds)
-        return result
-    result = {"changed": True, "down": _direct_wireguard_manager(manager, wireguard_dir).stop(interface_name)}
-    result["runtime"] = assert_wireguard_stopped(interface_name, result)
-    return result
+    else:
+        result = {"changed": True, "down": _direct_wireguard_manager(manager, wireguard_dir).stop(interface_name)}
+        result["runtime"] = assert_wireguard_stopped(interface_name, result)
+    if target is not None:
+        require_config(target, original)
+    return {**result, **verified}
 
 
 def delete_wireguard_config(
@@ -754,24 +908,33 @@ def delete_wireguard_config(
             "config_path": str(target),
             "message": "dry-run enabled, config file was not deleted",
         }
+    guarded = "expected_config_sha256" in payload
+    if guarded and isinstance(manager, (OpenWrtUciManager, UnsupportedServiceManager)):
+        raise RuntimeError("WireGuard file checks require a wg-quick backend")
+    original = None if isinstance(manager, (OpenWrtUciManager, UnsupportedServiceManager)) else read_config(target)
     current = get_wireguard_status({"interface_name": interface_name})
     if current["runtime_status"] != "stopped":
         raise RuntimeError(f"wireguard interface {interface_name} must be stopped before deleting config")
     if isinstance(manager, OpenWrtUciManager):
-        if "expected_config_sha256" in payload:
-            raise RuntimeError("WireGuard file checks require a wg-quick backend")
         return manager.delete_config(interface_name)
     if isinstance(manager, UnsupportedServiceManager):
         raise RuntimeError(manager.state(interface_name)["message"])
     if current["service"].get("managed"):
         _require_service_config_dir(manager, wireguard_dir)
-    _verify_wireguard_file(payload, target, deleting=True)
-    service_disable = disable_wireguard_service(interface_name, manager, current["service"])
-    verified = {"file_guard_verified": True} if "expected_config_sha256" in payload else {}
-    if target.exists():
-        _verify_wireguard_file(payload, target, deleting=True)
+    if guarded:
+        require_known_service_state(manager, current["service"])
+        _check_cleanup_file(payload, original, current)
+    require_config(target, original)
+    service_disable = disable_wireguard_service(interface_name, manager, current["service"], stop_now=not guarded)
+    verified = {"file_guard_verified": True} if guarded else {}
+    if guarded and service_disable is not None:
+        assert_wireguard_stopped(interface_name)
+    require_config(target, original)
+    if original is not None:
         target.unlink()
+        forget_receipt(target)
         return {"changed": True, "config_path": str(target), "service_disable": service_disable, **verified}
+    forget_receipt(target)
     return {
         **verified,
         "changed": bool(service_disable and service_disable.get("returncode") == 0),
