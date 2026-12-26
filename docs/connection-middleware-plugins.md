@@ -1,517 +1,140 @@
-# 连接中间层插件规范
+# 受管 WireGuard 连接中间层指南
 
-本文定义 Link42 “连接中间层插件”的规范和注册流程。连接中间层位于受管 WireGuard 连接和真实网络入口之间，用于接管部分连接字段，并由插件自己的配置生成真实转发或伪装通道。
+进入在线节点的工作区，选择「创建受管连接」和 WireGuard，在「连接中间层」选择传输方式。已有受管连接可以从任一端编辑。两端需要是不同的在线节点，并且都能部署 WireGuard。每条连接最多启用一种中间层。手动 WireGuard 接口和 GRE 没有这个选项。BIRD 和端口台账见[节点插件指南](node-plugin-architecture.md)。
 
-第一版目标插件是 `udp2raw`，但规范应允许后续增加 `gost`、`socat`、`ssh-tunnel` 等协议。
+| 选择 | 入口和监听要求 | 部署前提 |
+| --- | --- | --- |
+| 不使用中间层 | 至少一端有可拨入的入口地址，另一端可留空。对外映射端口可与本机监听端口不同。 | 双方可以直接传输 WireGuard UDP 报文 |
+| udp2raw | 一端运行服务端并固定 WireGuard 监听端口，另一端运行客户端。主控接管双方 Peer 的 Endpoint。 | Agent 0.2.0 及以上，双方有 `middleware.install`、`middleware.udp2raw`，使用 systemd 或 OpenWrt UCI/procd |
+| mimic | 双方都要有可达的入口 IP、固定 WireGuard 监听端口和出口网卡。保留真实 Endpoint。 | Agent 0.5.2 及以上，双方安装完成并上报 `middleware.mimic`，使用符合下文条件的 Linux 系统 |
 
-## 设计目标
+**保存会直接安排两端部署。** 创建时主控生成双方密钥和预共享密钥。提交前核对接口名、隧道地址、经对端路由、入口、监听端口与管理通道。页面显示已下发后，还需要分别确认两端任务和链路状态。
 
-- 插件绑定到受管连接，而不是单独绑定到节点。
-- 插件可以声明自己接管哪些受管连接字段。
-- 被接管字段在原表单位置保留展示，但变成只读，并标记“由插件接管”。
-- 插件真实使用的地址、端口、密码、模式等配置放在插件自己的表单区域。
-- 后端根据插件输出的覆盖值生成 WireGuard 配置。
-- Agent 根据插件类型执行对应的 apply/start/stop/status/delete 任务。
+## 配置 udp2raw
 
-## 核心概念
+### 先分清三处端口
 
-### 连接中间层实例
+假设从节点 A 创建连接，选择节点 B 为对端，让 B 运行服务端。下面使用文档示例地址，实际配置请换成自己的可达 IP 和空闲端口。
 
-一个连接中间层实例属于一条受管连接。它负责描述“这条连接是否启用中间层、使用什么协议、双方如何运行”。
+| 位置 | 示例值 | 由谁使用 |
+| --- | --- | --- |
+| A 的「客户端本地监听地址」和「客户端本地监听端口」 | `127.0.0.1:23001` | A 的 WireGuard 把加密报文发给这里。该 UDP 端口不能与 A 的 WireGuard 监听端口相同。 |
+| 「客户端连接服务端 IP」和「服务端会话端口」 | `[2001:db8:2::20]:41001` | A 的 udp2raw 客户端连接 B。主控为两端设置同一个会话端口。 |
+| B 的「服务端转发到 IP」和「服务端转发到端口」 | `127.0.0.1:51821` | B 的 udp2raw 解包后转给本机 WireGuard。转发端口留空时使用 B 的 WireGuard 监听端口。 |
 
-建议字段：
+1. 先填写双方接口和隧道地址。B 的 WireGuard 监听端口填 `51821`，A 可以不固定。需要保留的直连入口可在启用中间层前填好。
+2. 选择 udp2raw，确认「启用 udp2raw」已勾选，服务端所在节点选对端。原入口地址和端口会锁定，真实传输参数在中间层区域填写。按表格分开输入地址和数字端口，IPv6 地址栏只填 `2001:db8:2::20`，Agent 会在拼接端口时补方括号。udp2raw 的地址字段只接受 IP 字面量。
+3. 「服务端监听地址」用于本机绑定。若服务端在 NAT 或 EIP 后，连接 IP 填客户端实际访问的地址，监听地址填服务端网卡上的本地 IP，两者要使用同一地址族。切换服务端后重新核对转发目标。
+4. 按下表选择传输模式。创建时共享密码留空，主控会生成一份供双方使用。继续编辑同一条 udp2raw 连接时留空可保留原值，填写新值会更新两端。新密码须为单行，不能含控制字符，按 UTF-8 编码最多 999 字节。管理详情只返回 `has_password` 标记。
+5. 选择「创建并启动双方连接」或「保存并下发双方配置」。本例中 A 的 WireGuard Peer 指向 `127.0.0.1:23001`，B 的 Peer 不写固定 Endpoint。A 发起流量后检查双方握手和链路监测。
 
-```text
-connection_middlewares
-- id
-- managed_link_id 或 local_interface_id
-- plugin_type              # udp2raw
-- enabled
-- status
-- config                   # 插件级 JSON 配置
-- created_at
-- updated_at
-```
+### 传输模式与入口防火墙
 
-### 连接中间层端点
+| `raw_mode` | 通配监听地址的处理 | 入口要求 |
+| --- | --- | --- |
+| `faketcp`，默认 | 随连接 IP 选择 `0.0.0.0` 或 `::` | 放行服务端对应的 TCP 端口 |
+| `udp` | 随连接 IP 选择 IPv4 或 IPv6 通配地址 | 放行服务端对应的 UDP 端口，端口号必须与同机 WireGuard 监听端口不同 |
+| `icmp` | 监听值为 `0.0.0.0` 或 `::` 时，主控改为绑定服务端连接 IP，缩小自动规则的影响范围 | IPv4 允许 ICMP Echo，IPv6 允许 ICMPv6 Echo。双方需上报 `middleware.udp2raw.icmp` |
 
-端点表示插件在某个节点上的运行配置。一条双端受管连接通常有两个端点。
+ICMP 没有传输层端口。表单仍需「服务端会话端口」作为本地绑定和会话标识，客户端的本地 UDP 监听端口也要填写。核对两端主机、云安全组及中间网络是否允许相应的 Echo 请求和回复。OpenWrt 作为服务端时，在实际入口防火墙区域允许相应的 **Echo 请求**。
 
-建议字段：
+默认的 `auto_rule=true` 会给 udp2raw 传递 `-a`。Link42 不会自动开放 OpenWrt 入口区域。不要额外添加针对整个服务端口的无条件丢弃规则，这可能截断 FakeTCP 建连报文。中间层参数 `cipher_mode` 可选 `xor`、`aes128cbc`、`none`，`auth_mode` 可选 `md5`、`hmac_sha1`、`crc32`、`simple`、`none`。兼容默认值为 `xor` 和 `md5`。隧道内的加密和对端认证仍由 WireGuard 负责。
 
-```text
-connection_middleware_endpoints
-- id
-- middleware_id
-- node_id
-- interface_id
-- side                     # local / peer
-- role                     # client / server / symmetric
-- listen_host
-- listen_port
-- connect_host
-- connect_port
-- status
-- config                   # 端点级 JSON 配置
-- created_at
-- updated_at
-```
+### 受管部署与独立安装
 
-第一版可以先用一张表和 JSON 保存，但代码层面仍应按“插件实例 + 双端端点”组织。
+受管连接的 Agent 会按平台从主控下载 udp2raw。它使用节点身份访问 `/api/agent/plugins/udp2raw/assets/{asset_name}`，校验响应的 SHA-256 和文件长度后替换程序。安装时会尝试保留并在失败后恢复旧程序及相关 systemd 文件。正式环境应使用节点信任的 HTTPS，摘要与程序来自同一主控。
 
-## 字段接管模型
+- 默认程序为 `/usr/local/bin/udp2raw`。受管配置为 `/etc/link42/middleware/udp2raw/server` 和同目录下的 `client`，按角色每个实例一行，文件权限为 `0600`。更新前按整个角色文件检查 256 KiB 上限，超限会拒绝此次写入。
+- 新写入的实例参数包含 `--log-level 3`，减少启动参数进入日志的风险。旧实例不会因升级自动改写。外部进程仍通过 `-k` 接收共享密码，有权查看本机进程参数的用户可能看到它。请限制本机访问，导出日志和配置前先脱敏。
+- systemd 使用 `link42-udp2raw-{角色}@{实例}.service`。OpenWrt 用 procd 管理 `/etc/init.d/link42-udp2raw-{角色}-{实例}`。角色为 `server` 或 `client`。断开只停止实例，清理旧实例时还会禁用服务并移除对应记录。
+- [独立菜单安装](agent-public-deployment.md)使用 `/etc/udp2raw/`，与受管实例的配置目录分开，默认共用同一程序。部署受管连接无需运行独立菜单。两种方式并存时需核对端口和程序版本，避免重复定义同一条转发。
 
-插件不能随意修改受管连接字段。插件必须显式声明它接管的字段。
+## 安装与配置 mimic
 
-字段接管声明示例：
+mimic 在出口网卡上处理 WireGuard UDP 流量。Agent 的运行检测要求非 OpenWrt Linux、systemd、amd64 或 arm64，并且内核的主次版本高于 6.1。6.1 系列即使带有更高的补丁号也不满足条件。
+
+1. 分别到两端的「节点设置 → Agent 管理 → 中间层插件」。如果已经显示「已安装」，可进入连接配置。自动安装还要求 Debian 或 Ubuntu、代号为 `bookworm`、`trixie` 或 `noble`，具备 `dpkg`、`apt-get` 并上报 `middleware.install.mimic`。
+2. 在维护窗口点击「安装最新版」。Agent 从 `hack3ric/mimic` 的最新正式发布中匹配发行版和架构，校验 `mimic` 与 `mimic-dkms` 两个 deb 包的配套摘要。需要能访问发布资源和系统软件源。若节点配置了 GitHub 代理，发布元数据优先直连，失败后尝试代理，资产下载使用配置的代理。
+3. 安装会处理包管理器依赖，尝试安装 DKMS、构建工具和内核头文件。若显示「需要重启」，请安排节点进入已有模块的内核。Agent 不会自动重启节点。安装任务完成后还要等待心跳确认两端都有 `middleware.mimic`。检测包括包状态、程序、服务单元、运行用户、内核模块及版本命令。
+4. 选择「mimic」，为两端填入真实可达的入口 IP、WireGuard 监听端口和对应的出口网卡。选承载外层流量的网卡，避开 WireGuard 虚拟接口。启用时任一端的网卡名为空或只有空白字符都会被拒绝。入口端口可使用对外映射值，留空时使用该端监听端口。防火墙需允许对应的 WireGuard 端口。
+5. 一般可使用 `xdp_mode=skb`。在「链路类型」下拉菜单中，普通以太网选择默认的 `eth`，无链路层头的接口可选 `none`。XDP 也支持 `auto` 和 `native`，使用 `native` 前应确认驱动支持。握手与保活间隔可留空或填非负整数，填充长度可留空或填 0 至 16 字节。
+
+例如 B 的入口 IP 为 `2001:db8:2::20`，WireGuard 监听 `51821`，对外映射为 `42021`。A 侧 Peer 和 mimic 过滤器都应使用对外端口，过滤器为 `filter = remote=[2001:db8:2::20]:42021`。B 侧则使用 A 的实际入口。mimic 过滤器要求 IP 字面量，无法使用域名。
+
+### 同一网卡承载多条连接
+
+每条活动连接的片段保存在 `/etc/link42/middleware/mimic/{网卡}/{实例}.conf`，暂停时扩展名改为 `.paused`。Agent 把活动片段汇总到 `/etc/mimic/{网卡}.conf` 的 `# BEGIN Link42 managed mimic filters` 与 `# END Link42 managed mimic filters` 之间。请把手工过滤器放在这两行之外，以便下次合并时保留。
+
+同一网卡共用 `mimic@{网卡}.service`。暂停或删除单条连接时，其他活动片段和手工配置仍会参与合并。仍有配置时服务可能重启，网卡上其他连接可能短时受影响。配置清空后服务才会被禁用。启动会恢复本连接的暂停片段，也兼容旧版只停服务的节点。
+
+## 调整、断开与删除
+
+| 操作 | 主控和 Agent 如何处理 |
+| --- | --- |
+| 创建或编辑 | 每个节点独立执行。udp2raw 依次安装、应用实例、应用 WireGuard。mimic 已预装，先应用过滤器再应用 WireGuard。应用动作包含启用与启动操作。 |
+| 修改参数 | 角色和网卡不变时原地更新。切换插件、改变服务端、改绑网卡或关闭中间层时，安排停止和清理旧实例，再按新设置部署。关闭后记得核对直连入口与端口。 |
+| 断开双方连接 | 取消尚未领取的相关部署任务，安排停止 WireGuard 和中间层。已领取的任务需要先结束。停止会保留配置。 |
+| 启动双方连接 | 通常先恢复中间层，再启动 WireGuard。若某端上次 WireGuard 应用失败或被取消，主控会为需要恢复的该端重新部署。 |
+| 仅删除 Link42 记录 | 要求双方在线并已停止。删除两端主控记录和监测历史，保留节点上的配置。 |
+| 删除记录并清理节点 | 额外安排清理中间层实例和节点 WireGuard 配置。删除记录后仍需检查清理任务，这项操作不会卸载整套插件软件。 |
+
+**从导入配置转换时先备份。** 在受管连接表单中，选择本端导入记录时也要选择对应的对端记录。仅可选择未受管的导入配置，多个 Peer 要先拆成点对点连接。原 Peer 指向回环地址时，先核对旧代理和实际入口。地址缺失或与节点登记信息不符时，页面会要求额外确认。替换会移除旧记录和监测历史，安排停止并删除原接口，再用新密钥部署。新连接不继承旧 DNS，双方共用表单中的 MTU、路由表与保活设置。
+
+## 诊断与恢复
+
+先在「任务中心」分别按两端节点筛选，记录最先失败的任务编号。管理 API 的 `GET /api/tasks/{task_id}` 可读取单个结果。后续任务如果因依赖失败而结束，先处理上游的安装、实例应用或旧配置清理错误。
+
+- **单边已部署。** 双方的任务独立执行，某一侧失败不会自动撤销另一侧。核实两端实际配置和任务终态，修复相应依赖后再启动双方连接。需要改参数时重新保存。正在断开时，等停止结束再操作。
+- **udp2raw 启动失败或握手超时。** 先检查主控资产是否存在、架构是否匹配、节点能否下载并校验。再核对两端角色、转发端口和真实入口。FakeTCP 持续出现 RST 时检查自动规则、入口防火墙区域和 NAT 转发。ICMP 尤其要检查监听 IP 是否属于本机。应用失败会尝试恢复旧角色文件并重启服务，仍需确认实际运行的实例。
+- **mimic 不可用或应用失败。** 区分可安装、等待重启和已就绪。检查发行版资产、内核头文件和 DKMS 模块是否匹配当前内核。网卡规则更新失败时，Agent 会尝试恢复活动片段、暂停片段及系统配置。若结果提示回滚失败，保留现场，核对同网卡所有连接与手工过滤器后再恢复服务。
+- **服务已启动但业务不通。** 检查对端可达性、双方 AllowedIPs、路由和 MTU。新建表单对 udp2raw 建议 1300，对 mimic 建议 1408，手动输入会保留。含 IPv6 隧道地址时 MTU 不得低于 1280。服务进程运行无法单独证明握手和路由正常。
+
+## API 与维护契约
+
+使用主控管理会话，Cookie 会话的写请求带 `X-Link42-CSRF: 1`。下面的 `{interface_id}` 决定本端视角，换用另一端的接口 ID 后，服务端所在端或两端的网卡字段也会相应翻转。
+
+| 方法 | 路径 | 作用 |
+| --- | --- | --- |
+| POST | `/api/nodes/{node_id}/middleware/mimic/install` | 节点级安装。已安装时可直接返回 `succeeded` 和空 `task_id`。udp2raw 由连接部署流程安装。 |
+| POST | `/api/nodes/{node_id}/wireguard/managed-links` | 创建并返回双方接口 |
+| GET、PATCH | `/api/wireguard/configs/{interface_id}/managed-link` | 读取或更新双方配置 |
+| POST | 上述单条连接路径后接 `/start` 或 `/stop` | 启动或断开双方连接 |
+| DELETE | 上述单条连接路径 | 默认保留节点配置，显式传 `?delete_node_config=true` 才安排清理 |
+
+要复现前面的 udp2raw 示例，向 `POST /api/nodes/{node_id}/wireguard/managed-links` 提交以下 JSON。路径中的 `node_id` 使用 A 的编号，`peer_node_id` 改用 B 在当前主控的编号，并替换示例地址。此请求会创建连接和部署任务，适合在隔离环境核对字段。
 
 ```json
 {
-  "claimed_fields": [
-    "local_endpoint_host",
-    "local_endpoint_port",
-    "peer_endpoint_host",
-    "peer_endpoint_port"
-  ]
-}
-```
-
-覆盖值示例：
-
-```json
-{
-  "overrides": {
-    "local_endpoint_host": "127.0.0.1",
-    "local_endpoint_port": 41001,
-    "peer_endpoint_host": "127.0.0.1",
-    "peer_endpoint_port": 41002
+  "peer_node_id": 8,
+  "local_interface_name": "wg_a",
+  "peer_interface_name": "wg_b",
+  "local_tunnel_ips": ["192.0.2.1/32", "2001:db8:42::1/128"],
+  "peer_tunnel_ips": ["192.0.2.2/32", "2001:db8:42::2/128"],
+  "peer_listen_port": 51821,
+  "peer_endpoint_host": "2001:db8:2::20",
+  "mtu": 1300,
+  "table_name": "off",
+  "udp2raw": {
+    "enabled": true,
+    "server_side": "peer",
+    "server_connect_host": "2001:db8:2::20",
+    "server_listen_host": "::",
+    "server_listen_port": 41001,
+    "server_forward_host": "127.0.0.1",
+    "client_listen_host": "127.0.0.1",
+    "client_listen_port": 23001,
+    "raw_mode": "icmp"
   }
 }
 ```
 
-前端规则：
+示例使用 IPv6 外层，`server_forward_port` 留空，由主控取 B 的监听端口。两端未指定的 AllowedIPs 默认使用对方隧道地址，`table_name="off"` 表示路由需另行维护。API 还兼容省略 `server_connect_host` 后使用服务端真实入口 IP 的旧请求。Web 表单要求显式填写连接 IP。
 
-- 未启用插件时，原字段正常可编辑。
-- 启用插件后，被接管字段只读。
-- 被接管字段显示插件给出的实际值。
-- 被接管字段旁显示“由 udp2raw 接管”。
-- 插件关闭后，字段恢复可编辑。
+**更新时提交完整双端设置。** `PATCH` 要求双方接口名和隧道地址。缺省字段可能恢复默认值，省略两个插件对象会关闭中间层。读取结果中的 `middleware` 用于展示，写入时按类型使用 `udp2raw` 或 `mimic` 字段，设 `enabled=true`，不得同时启用。
 
-后端规则：
+### 维护现有连接和扩展动作
 
-- 保存受管连接时，最终入库和渲染 WireGuard 配置的值必须以插件覆盖值为准。
-- 插件未声明接管的字段不能被覆盖。
-- 插件覆盖值必须通过后端校验，不能只信任前端计算。
-
-## 插件描述文件
-
-插件应提供一份描述信息，供前端渲染和后端校验使用。
-
-示例：
-
-```json
-{
-  "type": "udp2raw",
-  "display_name": "udp2raw",
-  "description": "使用 udp2raw 包装 WireGuard UDP 流量",
-  "claimed_fields": [
-    "local_endpoint_host",
-    "local_endpoint_port",
-    "peer_endpoint_host",
-    "peer_endpoint_port"
-  ],
-  "config_schema": {
-    "raw_mode": {
-      "type": "enum",
-      "options": ["faketcp", "udp", "icmp"],
-      "default": "faketcp"
-    },
-    "password": {
-      "type": "secret",
-      "required": true,
-      "default": "auto"
-    },
-    "local_real_host": {
-      "type": "string",
-      "required": true
-    },
-    "local_real_port": {
-      "type": "port",
-      "required": true
-    },
-    "peer_real_host": {
-      "type": "string",
-      "required": true
-    },
-    "peer_real_port": {
-      "type": "port",
-      "required": true
-    },
-    "local_wg_proxy_port": {
-      "type": "port",
-      "required": true
-    },
-    "peer_wg_proxy_port": {
-      "type": "port",
-      "required": true
-    }
-  }
-}
-```
-
-## 后端插件接口
-
-后端插件可以先做内置注册表，不需要第一版就做外部动态加载。
-
-建议接口：
-
-```python
-class ConnectionMiddlewarePlugin:
-    type: str
-    display_name: str
-    claimed_fields: list[str]
-
-    def default_config(self, context) -> dict:
-        ...
-
-    def validate_config(self, config: dict, context) -> dict:
-        ...
-
-    def build_overrides(self, config: dict, context) -> dict:
-        ...
-
-    def build_agent_payloads(self, config: dict, context) -> list[dict]:
-        ...
-```
-
-注册表：
-
-```python
-CONNECTION_MIDDLEWARE_PLUGINS = {
-    "udp2raw": Udp2RawPlugin(),
-}
-```
-
-后端保存受管连接时的顺序：
-
-1. 根据 `plugin_type` 查找插件。
-2. 调用 `validate_config()` 清洗配置。
-3. 调用 `build_overrides()` 生成字段覆盖值。
-4. 校验覆盖字段都在 `claimed_fields` 内。
-5. 用覆盖值参与 WireGuard 配置生成。
-6. 保存插件实例和双端端点配置。
-7. 创建插件相关 Agent 任务。
-
-## 前端注册流程
-
-前端也使用内置注册表。它只负责展示和基础校验，不负责最终可信计算。
-
-建议接口：
-
-```ts
-type ConnectionMiddlewarePlugin = {
-  type: string;
-  displayName: string;
-  claimedFields: string[];
-  renderConfigForm: (...) => React.ReactNode;
-  previewOverrides: (...) => Record<string, string | number | null>;
-};
-```
-
-注册表：
-
-```ts
-const connectionMiddlewarePlugins = {
-  udp2raw: udp2rawPlugin,
-};
-```
-
-前端渲染流程：
-
-1. 用户启用“连接中间层”。
-2. 用户选择插件类型。
-3. 插件表单区域出现。
-4. 原受管连接表单中被接管字段切换为只读。
-5. 只读字段显示插件预览覆盖值。
-6. 提交时发送原受管连接字段和插件配置；后端最终决定覆盖结果。
-
-## Agent 任务规范
-
-连接中间层任务不要混入 WireGuard 任务，应使用独立任务类型。
-
-插件任务必须经过 Agent 版本和能力门禁。详细规则见
-`docs/agent-versioning-and-upgrade.md`。
-
-建议任务类型：
-
-```text
-middleware.install
-middleware.apply
-middleware.start
-middleware.stop
-middleware.status
-middleware.delete
-```
-
-任务 payload 示例：
-
-```json
-{
-  "middleware_id": 1,
-  "type": "udp2raw",
-  "side": "local",
-  "service_name": "link42-udp2raw-1-local",
-  "config": {
-    "raw_mode": "faketcp",
-    "listen_host": "0.0.0.0",
-    "listen_port": 40001,
-    "connect_host": "peer.example.com",
-    "connect_port": 40002,
-    "password": "secret"
-  }
-}
-```
-
-Agent 处理流程：
-
-- `middleware.install`：安装插件二进制、服务模板和运行目录。
-- `middleware.apply`：写入插件配置和服务文件。
-- `middleware.start`：启动插件服务。
-- `middleware.stop`：停止插件服务。
-- `middleware.status`：返回插件服务状态。
-- `middleware.delete`：删除插件配置和服务文件。
-
-## 受管连接生命周期
-
-创建或更新受管连接：
-
-1. 保存插件配置。
-2. 下发 `middleware.apply`。
-3. 下发 `middleware.start`。
-4. 生成被插件覆盖后的 WireGuard 配置。
-5. 下发 `wireguard.apply_config`。
-6. 启动 WireGuard。
-7. 查询中间层和 WireGuard 状态。
-
-停止受管连接：
-
-1. 停止 WireGuard。
-2. 停止连接中间层。
-
-删除受管连接：
-
-1. 停止 WireGuard。
-2. 删除 WireGuard 配置。
-3. 停止连接中间层。
-4. 删除连接中间层配置。
-
-## udp2raw 第一版约定
-
-第一版 `udp2raw` 插件建议只支持：
-
-- Linux systemd。
-- 内置插件注册，不做外部动态插件。
-- `raw_mode` 默认 `faketcp`。
-- 密码自动生成，允许手动覆盖。
-- 每条受管连接一组双端 udp2raw 配置。
-- udp2raw 是 client -> server 的单向封装：client 监听本机 UDP，封装为 raw TCP/faketcp/icmp 发往 server IP:port；server 再转回 UDP 发往显式配置的 `server_forward_host:server_forward_port`，常见值是 `127.0.0.1:<server WireGuard ListenPort>`。
-- WireGuard Endpoint 指向 client 本机 `127.0.0.1:<client_listen_port>`。
-- udp2raw server 侧必须填写 WireGuard ListenPort，client 侧 WireGuard 可以不写 ListenPort。
-- 插件真实连接地址填写在 udp2raw 表单区域。
-- udp2raw 的 IP 参数必须是 IPv4/IPv6 字面量，不能填写域名。
-- 通过 Agent 的 `middleware.install` 安装 udp2raw，不在节点上执行交互式脚本。
-
-udp2raw 至少要求：
-
-```text
-min_agent_version = 0.2.0
-capabilities = middleware, middleware.install, middleware.udp2raw, service:systemd
-```
-
-OpenWrt/procd 节点能力为：
-
-```text
-capabilities = middleware, middleware.install, middleware.udp2raw, service:openwrt-uci, middleware.udp2raw.openwrt-procd
-```
-
-OpenWrt 注意事项：
-
-- Link42 不再额外插入 `iptables -j DROP` 防 RST 规则；OpenWrt/procd 后端只启动 udp2raw，并使用 udp2raw 自身的 `-a` 自动规则。
-- 不要手工添加 `iptables -I INPUT -p tcp --dport <server_listen_port> -j DROP` 这类 direct DROP 规则，它会吞掉 client 发来的 faketcp SYN。
-- Link42 不自动修改 OpenWrt firewall zone，不自动放行 WAN/LAN/DN42 等区域的入站端口。
-- 当 OpenWrt 作为 udp2raw server 时，用户仍需要按实际入口区域手动放行 `server_listen_port`。例如入口来自 WAN，就在对应 WAN zone 放行该 TCP 端口；入口来自自定义 DN42 zone，则在该 zone 放行。
-- 如果 client 日志持续出现 `rst==1`，优先检查是否存在错误的 direct DROP/ACCEPT 顺序、udp2raw 自身自动规则、上游 NAT/端口转发和 OpenWrt firewall zone；如果表现为超时或没有入站包，再检查入口区域是否放行。
-
-udp2raw ICMP 模式：
-
-- `raw_mode=icmp` 时，服务端连接地址为 IPv4 会使用 ICMP Echo，为 IPv6 会使用 ICMPv6 Echo。
-- IPv6 地址写入 udp2raw 参数时必须使用 `[addr]:port` 格式，Agent 会自动完成渲染。
-- ICMP 模式的服务端监听地址保留通配值时，主控会自动绑定到服务端连接 IP，避免 udp2raw `-a` 生成的 Echo Request 规则误伤隧道内或其它本机 ICMP 流量。
-- 服务端位于 NAT/EIP 后时，`server_connect_host` 填客户端可达的公网 IP，`server_listen_host` 必须填写机器网卡上的实际本地 IP。
-- ICMP 本身没有传输层端口，但 udp2raw 仍使用服务端会话端口进行本地绑定和会话区分，因此表单中的双方端口仍为必填。
-- ICMP/ICMPv6 模式要求双方 Agent 上报 `middleware.udp2raw.icmp`，旧 Agent 需要先升级。
-- 使用前需要确认主机防火墙、云安全组和中间网络允许 ICMP Echo 或 ICMPv6 Echo。
-- 追求最低处理开销时可选择 `cipher_mode=none`、`auth_mode=none`；隧道内敏感流量应继续由 WireGuard 加密认证。
-
-Agent 测试隔离：
-
-- 正式部署无需设置下列变量，默认路径和服务名保持兼容。
-- `LINK42_UDP2RAW_BIN` 可指定独立的 udp2raw 二进制路径。
-- `LINK42_UDP2RAW_CONFIG_DIR` 可指定独立的实例配置目录。
-- `LINK42_UDP2RAW_SERVICE_PREFIX` 可指定独立的 systemd/procd 服务前缀。
-- systemd 测试环境还可通过 `LINK42_UDP2RAW_LIBEXEC`、`LINK42_UDP2RAW_SERVER_UNIT`、`LINK42_UDP2RAW_CLIENT_UNIT` 隔离包装脚本和 unit 文件。
-
-## mimic 第一版约定
-
-`mimic` 插件用于 Linux 网卡层透明处理 WireGuard UDP 流量，不修改 WireGuard
-Endpoint。它适合大流量场景的透明伪装，但对内核和系统环境要求更高。
-
-第一版 `mimic` 插件约定：
-
-- 仅支持非 OpenWrt 的 Linux systemd 节点。
-- Linux kernel 必须大于 6.1。
-- 仅支持 Debian/Ubuntu，架构为 `amd64` 或 `arm64`。
-- 节点必须具备 `dpkg` 和 `apt-get`。
-- 未安装时 Agent 只上报 `middleware.install.mimic`；安装后必须通过 dpkg 包状态、systemd unit、`mimic` 用户、内核模块和 `mimic --version` 健康检查，才上报 `middleware.mimic`。
-- 受管连接启用 mimic 时，双方 WireGuard 都必须填写 ListenPort，因为 mimic 需要按真实 WireGuard 四元组生成透明 filter。
-- mimic 不接管 Endpoint 字段，用户仍需填写双方真实可达入口地址和端口。
-- 默认建议 WireGuard MTU 为 1408，用户可手动覆盖。
-
-能力门禁：
-
-```text
-min_agent_version = 0.5.2
-install capability = middleware.install, middleware.install.mimic, service:systemd
-runtime capability = middleware.mimic, service:systemd
-```
-
-mimic 安装流程：
-
-1. 用户在节点设置中填写可选 `GitHub 代理 URL`。
-2. 用户点击 mimic 插件安装按钮。
-3. 主控创建 `middleware.install` 任务，payload 固定为：
-
-```json
-{
-  "plugin": "mimic",
-  "source": "github_latest",
-  "repo": "hack3ric/mimic",
-  "allow_prerelease": false,
-  "github_proxy_url": "https://gh-proxy.example.com/"
-}
-```
-
-4. Agent 访问 `https://api.github.com/repos/hack3ric/mimic/releases/latest`。
-5. 如果直连失败且配置了代理，Agent 使用代理 URL 前缀包装 GitHub API 和 release asset 下载 URL。
-6. Agent 按系统代号和架构选择官方 release 资产，例如：
-
-```text
-bookworm_mimic-dkms_<version>_amd64.deb
-bookworm_mimic_<version>_amd64.deb
-bookworm_mimic-dkms_<version>_amd64.deb.sha256
-bookworm_mimic_<version>_amd64.deb.sha256
-```
-
-7. Agent 以 `DEBIAN_FRONTEND=noninteractive` 执行安装命令，并使用较长命令超时。
-8. Agent 会预装 `dkms`、`dwarves`、`bubblewrap`，并依次尝试安装精确内核 headers、cloud kernel headers 和发行版通用 headers；其中 `dwarves` 提供 DKMS 常见依赖 `pahole`。如果当前源缺少精确 headers，安装流程不会提前中断，最终由 runtime health 检查确认 DKMS/module 是否可用。
-9. Agent 校验 sha256 后执行 `dpkg -i`，必要时执行 `apt-get -f install -y`、`dpkg --configure -a` 做恢复。
-10. 安装完成后执行健康检查；未通过时任务失败，且后续心跳不应上报 `middleware.mimic`。
-11. 健康检查通过后执行 `systemctl daemon-reload` 和 `mimic --version`，后续心跳刷新能力。
-
-节点配置文件：
-
-```text
-/etc/link42/middleware/mimic/<bind_interface>/<instance>.conf
-/etc/mimic/<bind_interface>.conf
-mimic@<bind_interface>.service
-```
-
-字段接管：
-
-```text
-无
-```
-
-真实连接配置：
-
-```text
-local_bind_interface
-peer_bind_interface
-xdp_mode
-link_type
-filter = remote=<peer_endpoint_ip>:<peer_endpoint_port>
-handshake = <interval>:
-keepalive = <time>:::
-padding = <bytes>
-```
-
-注意：
-
-- Link42 渲染到 `/etc/mimic/<interface>.conf` 的配置只使用 mimic 0.7.x 官方支持键，例如 `link_type`、`xdp_mode`、`filter`、`handshake`、`keepalive`、`padding`。
-- 不再生成 `ingress_ifname`、`egress_ifname`、`handshake_interval`、`keepalive_interval` 等 mimic 不支持的键。
-- mimic filter 只接受 IP 字面量。IPv6 会渲染为 `[addr]:port`。
-- mimic padding 按官方 `MAX_PADDING_LEN` 限制为 `0-16`。
-- 当前 Link42 使用 `remote=<peer endpoint>` 生成 filter，以减少本机公网地址/NAT 场景中 `local=<public endpoint>` 不匹配的风险。
-
-udp2raw 插件资产由主控提供，Agent 下载并校验后安装：
-
-```text
-/usr/local/bin/udp2raw
-/usr/local/libexec/link42-udp2raw-systemd
-/etc/systemd/system/link42-udp2raw-server@.service
-/etc/systemd/system/link42-udp2raw-client@.service
-/etc/link42/middleware/udp2raw/
-```
-
-字段接管：
-
-```text
-local_endpoint_host
-local_endpoint_port
-peer_endpoint_host
-peer_endpoint_port
-```
-
-真实连接配置：
-
-```text
-server_side
-server_listen_host
-server_connect_host
-server_listen_port
-server_forward_host
-server_forward_port
-client_listen_host
-client_listen_port
-raw_mode
-cipher_mode
-auth_mode
-password
-```
-
-## 导入场景
-
-如果导入配置中的 Endpoint 是 `127.0.0.1` 或其它本机地址，前端应提示：
-
-```text
-检测到本地 Endpoint，可能由连接中间层提供。
-转为受管连接时可选择连接中间层插件接管。
-```
-
-启用插件后：
-
-- 原 WireGuard Endpoint 字段显示为只读。
-- 插件表单要求填写真实连接地址。
-- 后端用插件覆盖值生成新的 WireGuard 配置。
-
-## 非目标
-
-第一版不做：
-
-- 第三方插件包动态安装。
-- 插件脚本上传。
-- 多租户插件权限模型。
-- 自动解析系统中已有 udp2raw 配置。
-- 多层插件链式叠加。
-
-这些能力可以在内置注册表稳定后再扩展。
+- [双端路由](../apps/api/link42_api/routes/managed_links.py)和[入口转换](../apps/api/link42_api/wireguard_middleware.py)分别保存真实入口 `extras.managed_endpoint`、插件设置 `extras.middleware` 和实际 Peer Endpoint。新连接两端共享 `extras.middleware_instance`，历史记录缺少实例名时沿用 `link42-{较小接口ID}-{较大接口ID}`。旧记录可能两端保存同一方向，读写时需按当前接口还原角色，不能将客户端回环地址当成公开入口。
+- [中间层编排](../apps/api/link42_api/middleware_deployment.py)通过 `depends_on_task_id` 串起同一节点上的任务。普通部署须等待前序成功。带清理标记的停止和中间层删除可在前序失败后继续。演练模式下，写操作以 `dry_run` 失败上报，依赖它的部署不会因此放行。
+- 安装任务统一使用 `middleware.install`。实例任务使用 `middleware.{插件}.{动作}`，支持 `apply`、`start`、`stop`、`delete` 和 `status`。新增类型需要同步[任务要求](../packages/link42_common/connection_types.py)、[演练模式限制](../packages/link42_common/agent_protocol.py)、[Agent 处理器](../apps/agent/link42_agent/task_handlers.py)和[节点实现](../apps/agent/link42_agent/middleware.py)。
+- 维护时同时核对[表单](../apps/web/src/WireGuardFields.tsx)、[请求模型](../apps/api/link42_api/schemas/wireguard.py)和节点端约束。回归场景包括[反向编辑、切换及中断恢复](../tests/test_managed_link_lifecycle.py)、[共享网卡和服务失败](../tests/test_middleware_instances.py)、[参数解析](../tests/test_udp2raw_wrapper.py)及[浏览器中的协议提示和口令保留](../tests/browser_plugins.py)。
