@@ -19,7 +19,7 @@
 | --- | --- |
 | `PRAGMA integrity_check` | 仅返回 `ok` |
 | `PRAGMA foreign_key_check` | 无行 |
-| `SELECT revision, name FROM link42_schema_revisions ORDER BY revision` | 依次为 `1 legacy_schema` 和 `2 monitor_targets_and_tasks` |
+| `SELECT revision, name FROM link42_schema_revisions ORDER BY revision` | 依次为 `1 legacy_schema`、`2 monitor_targets_and_tasks` 和 `3 legacy_timestamps` |
 | `SELECT value FROM system_settings WHERE key='controller_version'` | `0.7.0` |
 | 旧链路的 `link_monitors.target_changed_at` | 初始为 `NULL`，保留原监测历史。更换目标后汇总按新边界计算 |
 | 任务索引 | 包含 `ix_agent_tasks_status_id` 和 `ix_agent_tasks_plan` |

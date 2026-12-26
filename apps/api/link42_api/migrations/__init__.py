@@ -9,7 +9,8 @@ import sqlite3
 
 from sqlalchemy import Connection, Engine, MetaData
 
-from . import legacy, operations
+from . import legacy, operations, timestamps
+from .validation import verify_structure
 
 
 # 已发布版本只可追加。改名、跳号或遇到更新版本均应停止启动。
@@ -17,6 +18,7 @@ Rebuild = Callable[[Connection, MetaData, set[str]], None]
 REVISIONS: tuple[tuple[str, Rebuild], ...] = (
     ("legacy_schema", legacy.upgrade),
     ("monitor_targets_and_tasks", operations.upgrade),
+    ("legacy_timestamps", timestamps.upgrade),
 )
 REVISION_TABLE = "link42_schema_revisions"
 
@@ -41,24 +43,33 @@ def _revision_number(rows: list[tuple[int, str]]) -> int:
     return len(rows)
 
 
+def _stored_revision(db: sqlite3.Connection) -> int:
+    found = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (REVISION_TABLE,)).fetchone()
+    if not found:
+        return 0
+    rows = db.execute(f"SELECT revision, name FROM {REVISION_TABLE} ORDER BY revision").fetchall()
+    return _revision_number(rows)
+
+
 def schema_is_current(path: Path) -> bool:
     """以只读方式在生成密钥或覆盖旧备份之前检查版本。"""
 
     with closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)) as db:
-        found = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (REVISION_TABLE,)).fetchone()
-        if not found:
-            return False
-        rows = db.execute(f"SELECT revision, name FROM {REVISION_TABLE} ORDER BY revision").fetchall()
-        return _revision_number(rows) == len(REVISIONS)
+        return _stored_revision(db) == len(REVISIONS)
+
+
+def verify_existing_schema(db: sqlite3.Connection, metadata: MetaData) -> None:
+    """在轮换备份前检查已纳入版本管理的结构，允许后续迁移补齐旧字段。"""
+
+    current = _stored_revision(db)
+    if current >= 2:
+        verify_structure(db, metadata, allow_missing_timestamps=current < 3)
 
 
 def verify_schema(connection: Connection, metadata: MetaData, *, check_data: bool) -> None:
-    """缺表、缺列或升级造成的外键/页损坏均直接报错，禁止带病启动。"""
+    """在迁移事务提交前核对结构，并在升级时验证页和外键。"""
 
-    for name, table in metadata.tables.items():
-        fields = {row[1] for row in connection.exec_driver_sql(f"PRAGMA table_info({name})")}
-        if missing := set(table.columns.keys()) - fields:
-            raise RuntimeError(f"missing Link42 schema fields in {name}: {', '.join(sorted(missing))}")
+    verify_structure(sqlite_connection(connection), metadata)
     if check_data:
         if connection.exec_driver_sql("PRAGMA quick_check(1)").scalar() != "ok":
             raise RuntimeError("SQLite integrity check failed")

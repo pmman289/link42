@@ -4,6 +4,7 @@ import json
 from collections.abc import Awaitable, Callable
 from typing import Any
 
+from starlette._utils import get_route_path
 from link42_common.agent_protocol import AGENT_BODY_LIMIT
 
 from .api_errors import looking_glass_path
@@ -42,7 +43,7 @@ class RequestBodyLimitMiddleware:
         if scope.get("type") != "http":
             await self.app(scope, receive, send)
             return
-        path = str(scope.get("path") or "")
+        path = get_route_path(scope)
         limit = request_body_limit(path)
         headers = {key.lower(): value for key, value in scope.get("headers") or []}
         content_length = headers.get(b"content-length")

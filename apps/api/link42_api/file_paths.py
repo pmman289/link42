@@ -2,9 +2,20 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 from fastapi import HTTPException
+
+
+def sync_directory(directory: Path) -> None:
+    """文件内容落盘后，还须等新文件名或原子替换在所在目录中持久化。"""
+
+    descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
 
 
 def reject_symlink_components(path: Path) -> None:

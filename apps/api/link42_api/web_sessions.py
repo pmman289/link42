@@ -84,7 +84,7 @@ def _session_times(values: dict[str, str], now: float) -> tuple[float, float] | 
     except ValueError:
         return None
     if (
-        not math.isfinite(issued) or not math.isfinite(last)
+        not math.isfinite(issued) or not math.isfinite(last) or not 0 < issued <= last <= now
         or now - issued > settings.web_session_absolute_seconds
         or now - last > settings.web_session_idle_seconds
     ):
@@ -92,14 +92,24 @@ def _session_times(values: dict[str, str], now: float) -> tuple[float, float] | 
     return issued, last
 
 
+def lock_web_session(request: Request, db: Session) -> None:
+    """对高敏写操作在提交事务中再检查一次当前会话，不提前释放写锁。"""
+
+    token, _ = web_session_token_from_request(request)
+    values = _session_snapshot(db, token, lock=True)
+    if not _session_times(values, time.time()):
+        raise HTTPException(status_code=401, detail="session expired")
+
+
 def require_web_session(request: Request, db: Session) -> None:
-    """正常鉴权只读一次，最多每分钟续期一次。"""
+    """正常鉴权只读一次，短空闲窗口内也会定期续期。"""
 
     token, _ = web_session_token_from_request(request)
     values = _session_snapshot(db, token)
     now = time.time()
     times = _session_times(values, now)
-    if times and values.get(SETTING_ADMIN_SESSION_ISSUED_AT) and now - times[1] < 60:
+    renewal = min(60.0, settings.web_session_idle_seconds / 3)
+    if times and values.get(SETTING_ADMIN_SESSION_ISSUED_AT) and now - times[1] < renewal:
         return
     values = _session_snapshot(db, token, lock=True)
     now = time.time()
@@ -108,7 +118,7 @@ def require_web_session(request: Request, db: Session) -> None:
         clear_web_session(db)
         db.commit()
         raise HTTPException(status_code=401, detail="session expired")
-    if not values.get(SETTING_ADMIN_SESSION_ISSUED_AT) or now - times[1] >= 60:
+    if not values.get(SETTING_ADMIN_SESSION_ISSUED_AT) or now - times[1] >= renewal:
         set_setting(db, SETTING_ADMIN_SESSION_ISSUED_AT, str(times[0]))
         set_setting(db, SETTING_ADMIN_SESSION_LAST_USED_AT, str(now))
     db.commit()

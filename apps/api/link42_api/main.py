@@ -36,7 +36,7 @@ from .database import (
     SessionLocal, get_db, init_db, protect_sensitive_database_values, sqlite_database_path,
     transaction_savepoint,
 )
-from .file_paths import reject_symlink_components
+from .file_paths import reject_symlink_components, sync_directory
 from .gre_service import gre_task_payload, validate_manual_gre_payload
 from .http_security import RequestBodyLimitMiddleware
 from .import_candidates import mark_import_candidate_available_for_interface
@@ -264,6 +264,7 @@ def publish_initial_credentials(password: str) -> Path:
             output.flush()
             os.fsync(output.fileno())
         temporary_path.replace(password_path)
+        sync_directory(password_path.parent)
     finally:
         if temporary_path is not None:
             temporary_path.unlink(missing_ok=True)
@@ -274,11 +275,20 @@ def ensure_admin_credentials() -> None:
     """首次启动时初始化管理员。凭据文件发布失败必须回滚，重启后才可重试。"""
 
     with SessionLocal() as db:
-        if get_setting(db, SETTING_ADMIN_PASSWORD_HASH):
+        database.ensure_sqlite_transaction(db, immediate=True)
+        password_row = db.get(models.SystemSetting, SETTING_ADMIN_PASSWORD_HASH)
+        if password_row is not None:
+            if not password_row.value or not password_row.value.strip():
+                raise RuntimeError("empty administrator credentials; restore the matching database backup")
             if not get_setting(db, SETTING_ADMIN_USERNAME):
                 set_setting(db, SETTING_ADMIN_USERNAME, DEFAULT_ADMIN_USERNAME)
                 db.commit()
             return
+        if any(get_setting(db, key) for key in (
+            SETTING_ADMIN_USERNAME, SETTING_ADMIN_INITIAL_PASSWORD_PENDING, SETTING_ADMIN_SESSION_HASH,
+            SETTING_ADMIN_SESSION_ISSUED_AT, SETTING_ADMIN_SESSION_LAST_USED_AT,
+        )):
+            raise RuntimeError("incomplete administrator credentials; restore the matching database backup")
         password = secrets.token_urlsafe(18)
         # 多 worker 同时启动时，只有成功插入密码行的 worker 能发布引导文件；
         # 其它 worker 看到主键冲突后直接读取已提交凭据，避免文件与数据库不匹配。
@@ -288,7 +298,9 @@ def ensure_admin_credentials() -> None:
                 db.flush()
         except IntegrityError:
             db.expire_all()
-            return
+            if get_setting(db, SETTING_ADMIN_PASSWORD_HASH) and get_setting(db, SETTING_ADMIN_USERNAME):
+                return
+            raise
         set_setting(db, SETTING_ADMIN_USERNAME, DEFAULT_ADMIN_USERNAME)
         set_setting(db, SETTING_ADMIN_INITIAL_PASSWORD_PENDING, "1")
         set_setting(db, SETTING_CONTROLLER_URL, get_setting(db, SETTING_CONTROLLER_URL) or "")

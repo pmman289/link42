@@ -145,3 +145,121 @@ def test_unwritable_bootstrap_credentials_are_retried_at_next_startup(sessions, 
         assert verify_password(fields["password"], main.get_setting(db, main.SETTING_ADMIN_PASSWORD_HASH))
     main.ensure_admin_credentials()
     assert path.read_text() == initial
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize("change", ["password", "username"])
+def test_login_rechecks_credentials_after_concurrent_account_update(sessions, monkeypatch, legacy, change):
+    from link42_api import schemas
+    from link42_api.routes import account
+
+    login = schemas.LoginRequest(username="operator", password="old-password")
+    original = hash_token(login.password) if legacy else main.hash_password(login.password)
+    replacement = main.hash_password("new-password")
+    with sessions.begin() as db:
+        main.set_setting(db, main.SETTING_ADMIN_USERNAME, login.username)
+        main.set_setting(db, main.SETTING_ADMIN_PASSWORD_HASH, original)
+
+    def verify_across_change(password, stored):
+        valid = verify_password(password, stored)
+        with sessions.begin() as other:
+            if change == "username":
+                main.set_setting(other, main.SETTING_ADMIN_USERNAME, "changed")
+            else:
+                main.set_setting(other, main.SETTING_ADMIN_PASSWORD_HASH, replacement)
+            web_sessions.clear_web_session(other)
+        return valid
+
+    monkeypatch.setattr(account, "verify_password", verify_across_change)
+    with sessions() as db, pytest.raises(HTTPException) as denied:
+        main.login(login, db)
+    assert denied.value.status_code == 401
+    with sessions() as db:
+        assert main.get_setting(db, main.SETTING_ADMIN_SESSION_HASH) == ""
+        assert main.get_setting(db, main.SETTING_ADMIN_PASSWORD_HASH) == (original if change == "username" else replacement)
+        assert main.admin_username(db) == ("changed" if change == "username" else login.username)
+
+
+def test_new_login_during_settings_hash_does_not_get_revoked(sessions, monkeypatch):
+    from link42_api import schemas
+    from link42_api.routes import settings as settings_route
+
+    issue(sessions)
+    payload = schemas.ControllerSettingsUpdate(
+        username="changed", controller_url="https://example.org", new_password="replacement-password",
+    )
+
+    def change_during_hash(_):
+        issue(sessions, "replacement")
+        return "uncommitted"
+
+    monkeypatch.setattr(settings_route, "hash_password", change_during_hash)
+    with sessions() as db, pytest.raises(HTTPException) as denied:
+        settings_route.save_settings(payload, request(method="PATCH"), db)
+    assert denied.value.status_code == 401
+    with sessions() as db:
+        main.require_web_session(request("replacement"), db)
+        assert main.get_setting(db, main.SETTING_ADMIN_PASSWORD_HASH) is None
+        assert main.get_setting(db, main.SETTING_CONTROLLER_URL) is None
+
+
+@pytest.mark.parametrize(("issued", "last"), [(10, 9), (10, 11), (11, 11), (-1, 4)])
+def test_invalid_session_clock_order_expires(sessions, monkeypatch, issued, last):
+    issue(sessions)
+    with sessions.begin() as db:
+        main.set_setting(db, main.SETTING_ADMIN_SESSION_ISSUED_AT, str(issued))
+        main.set_setting(db, main.SETTING_ADMIN_SESSION_LAST_USED_AT, str(last))
+    monkeypatch.setattr(web_sessions.time, "time", lambda: 10)
+    with sessions() as db, pytest.raises(HTTPException) as denied:
+        main.require_web_session(request(), db)
+    assert denied.value.status_code == 401
+
+
+def test_active_short_session_renews_before_idle_timeout(sessions, monkeypatch):
+    now = 1000.0
+    monkeypatch.setattr(main.settings, "web_session_idle_seconds", 60)
+    monkeypatch.setattr(web_sessions.time, "time", lambda: now)
+    issue(sessions, age=0, idle=0)
+    with sessions() as db:
+        for _ in range(10):
+            now += 20.1
+            main.require_web_session(request(), db)
+            assert float(main.get_setting(db, main.SETTING_ADMIN_SESSION_LAST_USED_AT)) == now
+        now += 61
+        with pytest.raises(HTTPException):
+            main.require_web_session(request(), db)
+
+
+@pytest.mark.parametrize("case", ["empty", "orphan_name", "orphan_session"])
+def test_damaged_credential_rows_cannot_reopen_bootstrap(sessions, case, tmp_path):
+    if case == "orphan_session":
+        issue(sessions, "old-token")
+    else:
+        with sessions.begin() as db:
+            if case == "empty":
+                main.set_setting(db, main.SETTING_ADMIN_PASSWORD_HASH, "")
+            else:
+                main.set_setting(db, main.SETTING_ADMIN_USERNAME, "existing")
+    with pytest.raises(RuntimeError, match="administrator credentials"):
+        main.ensure_admin_credentials()
+    assert not (tmp_path / "config" / "initial-admin-password").exists()
+
+
+def test_concurrent_login_at_first_session_creation(sessions):
+    from concurrent.futures import ThreadPoolExecutor
+    from link42_api import schemas
+
+    user = schemas.LoginRequest(username="operator", password="test-only")
+    with sessions.begin() as db:
+        main.set_setting(db, main.SETTING_ADMIN_USERNAME, user.username)
+        main.set_setting(db, main.SETTING_ADMIN_PASSWORD_HASH, main.hash_password(user.password))
+
+    def enter():
+        with sessions() as db:
+            return main.login(user, db).token
+
+    with ThreadPoolExecutor(max_workers=3) as workers:
+        tokens = list(workers.map(lambda _: enter(), range(3)))
+    assert len(set(tokens)) == 3
+    with sessions() as db:
+        assert sum(hash_token(token) == main.get_setting(db, main.SETTING_ADMIN_SESSION_HASH) for token in tokens) == 1

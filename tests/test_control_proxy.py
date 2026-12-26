@@ -84,3 +84,40 @@ def test_sensitive_api_success_and_error_headers(browser):
         assert response.headers["strict-transport-security"] == "max-age=31536000"
         assert "frame-ancestors 'none'" in response.headers["content-security-policy"]
         assert response.headers["x-request-id"]
+
+
+@pytest.mark.parametrize("prefix", ["/controller", "/control/tenant", "/api/outer", "/apiary"])
+def test_mounted_application_uses_the_same_route_for_security_and_dispatch(browser, prefix):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from link42_api.http_security import LOGIN_BODY_LIMIT, THIRD_PARTY_BODY_LIMIT
+
+    outer = FastAPI()
+    outer.mount(prefix, browser.app)
+    with TestClient(outer, base_url="https://testserver") as client:
+        denied = client.get(prefix + "/api/nodes")
+        assert denied.status_code == 401 and denied.headers["cache-control"] == "no-store"
+        assert client.get(prefix + "/api/health").status_code == 200
+        assert client.post(prefix + "/api/auth/login", content=b"x" * (LOGIN_BODY_LIMIT + 1)).status_code == 413
+        bad = client.post(
+            prefix + "/third-party-api/looking-glass/v1/nodes",
+            content=b"x" * (THIRD_PARTY_BODY_LIMIT + 1),
+        )
+        assert bad.status_code == 413 and "error" in bad.json()
+        missing = client.get(prefix + "/third-party-api/looking-glass/v1/missing")
+        assert missing.status_code == 404 and "error" in missing.json()
+        client.cookies.update(browser.cookies)
+        assert client.get(prefix + "/api/tasks").status_code == 200
+        assert client.post(prefix + "/api/nodes", json={}).status_code == 403
+        client.headers["X-Link42-CSRF"] = "1"
+        assert client.post(prefix + "/api/nodes", json={}).status_code == 422
+
+
+@pytest.mark.parametrize(("root", "path"), [("/ap", "/api/nodes"), ("/controller", "/api/nodes"), ("/x", "/x/api/nodes")])
+def test_root_path_respects_segment_boundary_and_stripped_prefix(browser, root, path):
+    from fastapi.testclient import TestClient
+
+    with TestClient(browser.app, base_url="https://testserver", root_path=root) as client:
+        response = client.get(path)
+        assert response.status_code == 401
+        assert response.headers["cache-control"] == "no-store"

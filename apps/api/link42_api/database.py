@@ -13,6 +13,7 @@ from sqlalchemy import Connection, create_engine, event, text
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
 from .config import settings
+from .file_paths import sync_directory
 from .migrations import migrate, sqlite_connection
 from .storage_migration import protect_sqlite_sensitive_values
 
@@ -133,6 +134,8 @@ def sqlite_database_path() -> Path | None:
 
     if engine.dialect.name != "sqlite":
         return None
+    if str(engine.url.query.get("uri", "false")).lower() not in {"0", "false", "off", "no"}:
+        raise RuntimeError("use an ordinary SQLite file path; native SQLite URI mode is unsupported")
     database = engine.url.database
     if not database:
         return None
@@ -177,14 +180,12 @@ def backup_sqlite_database_for_upgrade() -> Path | None:
         with closing(sqlite3.connect(temporary_path)) as snapshot:
             if snapshot.execute("PRAGMA quick_check(1)").fetchone() != ("ok",):
                 raise RuntimeError("SQLite upgrade backup integrity check failed")
+            if snapshot.execute("PRAGMA foreign_key_check").fetchone():
+                raise RuntimeError("SQLite upgrade backup foreign key check failed")
         with temporary_path.open("rb") as backup:
             os.fsync(backup.fileno())
         temporary_path.replace(backup_path)
-        directory = os.open(backup_path.parent, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
+        sync_directory(backup_path.parent)
         logger.info("升级备份已完成敏感字段迁移 count=%s", protected_count)
         return backup_path
     finally:

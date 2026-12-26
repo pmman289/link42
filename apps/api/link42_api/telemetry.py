@@ -12,6 +12,7 @@ import threading
 import time
 import traceback
 
+from starlette._utils import get_route_path
 from fastapi import FastAPI
 from pydantic import BaseModel
 from sqlalchemy.exc import IntegrityError, OperationalError, SQLAlchemyError, TimeoutError as PoolTimeout
@@ -137,7 +138,7 @@ def _failure_response(scope: Scope, exc: Exception) -> Response:
         status, code, detail = 500, "internal_error", "request failed"
     body = (
         {"error": {"code": code, "message": detail}}
-        if scope["path"].startswith("/third-party-api/")
+        if get_route_path(scope).startswith("/third-party-api/")
         else {"detail": detail}
     )
     return add_security_headers(Request(scope), JSONResponse(body, status_code=status, headers=headers))

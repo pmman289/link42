@@ -28,11 +28,12 @@ from ..system_settings import (
     SETTING_CONTROLLER_URL,
     SETTING_SITE_LOGO_URL,
     SETTING_SITE_TITLE,
+    admin_credentials,
     admin_username,
     get_setting,
     set_setting,
 )
-from ..web_sessions import clear_web_session
+from ..web_sessions import clear_web_session, lock_web_session
 
 router = APIRouter(tags=["站点设置"])
 
@@ -154,10 +155,20 @@ def get_controller_settings(db: Session = Depends(get_db)) -> schemas.Controller
     )
 
 
-@router.patch("/api/settings", response_model=schemas.ControllerSettingsRead)
+@router.patch("/api/settings", response_model=schemas.ControllerSettingsRead, name="update_controller_settings")
+def save_settings(
+    payload: schemas.ControllerSettingsUpdate, request: Request, db: Session = Depends(get_db),
+) -> schemas.ControllerSettingsRead:
+    """保存主控访问地址和管理员凭据。"""
+
+    return update_controller_settings(payload, db, request=request)
+
+
 def update_controller_settings(
     payload: schemas.ControllerSettingsUpdate,
     db: Session = Depends(get_db),
+    *,
+    request: Request | None = None,
 ) -> schemas.ControllerSettingsRead:
     """保存主控访问地址和管理员凭据。"""
 
@@ -167,13 +178,18 @@ def update_controller_settings(
     username = payload.username.strip()
     if not username:
         raise HTTPException(status_code=400, detail="username is required")
+    password_hash = hash_password(payload.new_password) if payload.new_password else None
+    # 与登录按相同顺序锁定凭据和会话，拒绝旧页面延迟到达的账户变更。
+    admin_credentials(db, lock=True)
+    if request is not None:
+        lock_web_session(request, db)
     set_setting(db, SETTING_CONTROLLER_URL, controller_url)
     set_setting(db, SETTING_ADMIN_USERNAME, username)
     set_setting(db, SETTING_SITE_TITLE, payload.site_title.strip() or DEFAULT_SITE_TITLE)
     if payload.site_logo_url is not None:
         set_setting(db, SETTING_SITE_LOGO_URL, payload.site_logo_url.strip() or DEFAULT_SITE_LOGO_URL)
-    if payload.new_password:
-        set_setting(db, SETTING_ADMIN_PASSWORD_HASH, hash_password(payload.new_password))
+    if password_hash:
+        set_setting(db, SETTING_ADMIN_PASSWORD_HASH, password_hash)
         set_setting(db, SETTING_ADMIN_INITIAL_PASSWORD_PENDING, "")
         clear_web_session(db)
     db.commit()

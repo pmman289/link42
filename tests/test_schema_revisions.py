@@ -213,3 +213,94 @@ def test_legacy_generated_identifiers_avoid_existing_suffixes(runtime):
         assert [row[0] for row in db.execute("SELECT token_prefix FROM integration_api_keys ORDER BY id")] == [
             "edge", "edge-2-1", "edge-2", "legacy-4-1", "legacy-4",
         ]
+
+
+@pytest.mark.parametrize("ddl", [
+    "CREATE TABLE nodes(id INTEGER PRIMARY KEY, name TEXT)",
+    "CREATE TABLE system_settings(key TEXT PRIMARY KEY, value TEXT)",
+    "CREATE TABLE agent_tasks(id INTEGER PRIMARY KEY, payload JSON)",
+    "CREATE TABLE connections(id INTEGER PRIMARY KEY, name TEXT)",
+    "CREATE TABLE system_settings(key TEXT PRIMARY KEY, value TEXT); "
+    "INSERT INTO system_settings VALUES('controller_version','0.6.34'); "
+    "CREATE TABLE nodes(id INTEGER PRIMARY KEY,name TEXT)",
+])
+def test_shared_table_names_are_not_proof_of_link42_ownership(runtime, monkeypatch, ddl):
+    with closing(sqlite3.connect(runtime)) as db, db:
+        db.executescript(ddl)
+    backup = runtime.with_name(runtime.stem + database.UPGRADE_BACKUP_SUFFIX)
+    backup.write_bytes(b"known-good")
+    original = runtime.read_bytes()
+    monkeypatch.setattr(startup, "load_master_key", lambda: pytest.fail("must not initialize master key"))
+    with pytest.raises(RuntimeError, match="recognized Link42"):
+        main.on_startup()
+    assert not (runtime.parent.parent / "private").exists()
+    assert runtime.read_bytes() == original and backup.read_bytes() == b"known-good"
+
+
+@pytest.mark.parametrize("version", ["0.7.1-rc1", "beta", "9" * 300 + ".1.0"])
+def test_unrecognized_version_cannot_be_silently_downgraded(runtime, version):
+    _seed_legacy(runtime)
+    with closing(sqlite3.connect(runtime)) as db, db:
+        db.execute("UPDATE system_settings SET value=? WHERE key='controller_version'", (version,))
+    before = runtime.read_bytes()
+    with pytest.raises(RuntimeError, match="unknown controller version"):
+        main.on_startup()
+    assert runtime.read_bytes() == before and not runtime.with_name(runtime.stem + database.UPGRADE_BACKUP_SUFFIX).exists()
+
+
+def test_broken_foreign_key_cannot_replace_previous_good_snapshot(runtime):
+    with closing(sqlite3.connect(runtime)) as db, db:
+        db.execute("CREATE TABLE nodes(id INTEGER PRIMARY KEY, name TEXT)")
+        db.execute("CREATE TABLE wg_interfaces(id INTEGER PRIMARY KEY, node_id INTEGER REFERENCES nodes(id), name TEXT)")
+        db.execute("INSERT INTO wg_interfaces VALUES(7, 500, 'missing-owner')")
+    backup = runtime.with_name(runtime.stem + database.UPGRADE_BACKUP_SUFFIX)
+    backup.write_bytes(b"good")
+    original = runtime.read_bytes()
+    for action in (main.on_startup, database.backup_sqlite_database_for_upgrade):
+        with pytest.raises(RuntimeError, match="foreign key check"):
+            action()
+        assert backup.read_bytes() == b"good" and runtime.read_bytes() == original
+
+
+@pytest.mark.parametrize(("key", "value"), [
+    ("admin_username", "orphan"), ("admin_session_hash", "orphan"),
+    ("admin_password_hash", ""), ("admin_password_hash", "not-a-valid-hash"),
+    ("admin_password_hash", "$argon2id$v=19$m=1024,t=2,p=2$$"),
+])
+def test_damaged_credentials_do_not_replace_previous_backup_or_create_a_new_password(runtime, key, value):
+    _seed_legacy(runtime)
+    with closing(sqlite3.connect(runtime)) as db, db:
+        db.execute("INSERT INTO system_settings VALUES(?, ?)", (key, value))
+    backup = runtime.with_name(runtime.stem + database.UPGRADE_BACKUP_SUFFIX)
+    backup.write_bytes(b"good")
+    source = runtime.read_bytes()
+    with pytest.raises(RuntimeError, match="incomplete administrator credentials"):
+        main.on_startup()
+    assert backup.read_bytes() == b"good" and source == runtime.read_bytes()
+    assert not (runtime.parent.parent / "private").exists()
+
+
+def test_reject_native_uri_before_opening_or_migrating_the_wrong_database(runtime, monkeypatch):
+    uri_engine = create_engine(f"sqlite:///file:{runtime.parent}/secondary.db?mode=rwc&uri=true")
+    monkeypatch.setattr(database, "engine", uri_engine)
+    try:
+        with pytest.raises(RuntimeError, match="SQLite URI mode"):
+            main.on_startup()
+        assert not list(runtime.parent.iterdir())
+    finally:
+        uri_engine.dispose()
+
+
+def test_incomplete_publication_keeps_credentials_uncommitted(runtime, monkeypatch):
+    observed = []
+
+    def fail_sync(path):
+        observed.append(path)
+        raise OSError("directory sync failed")
+
+    monkeypatch.setattr(main, "sync_directory", fail_sync)
+    with pytest.raises(OSError, match="directory sync failed"):
+        main.on_startup()
+    assert observed == [runtime.parent.parent / "private"]
+    with closing(sqlite3.connect(runtime)) as db:
+        assert not db.execute("SELECT * FROM system_settings WHERE key='admin_password_hash'").fetchall()

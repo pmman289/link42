@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from starlette._utils import get_route_path
 from fastapi import Request, Response
 from fastapi.exception_handlers import http_exception_handler
 from fastapi.exceptions import RequestValidationError
@@ -20,7 +21,7 @@ async def http_error_handler(request: Request, exc: Exception) -> Response:
 
     if not isinstance(exc, HTTPException):
         raise exc
-    if not looking_glass_path(request.url.path):
+    if not looking_glass_path(get_route_path(request.scope)):
         return await http_exception_handler(request, exc)
     code, message = {
         400: ("invalid_request", "请求参数无效"),
@@ -62,7 +63,7 @@ async def looking_glass_validation_error_handler(request: Request, exc: Exceptio
 
     if not isinstance(exc, RequestValidationError):
         raise exc
-    if looking_glass_path(request.url.path):
+    if looking_glass_path(get_route_path(request.scope)):
         return JSONResponse(
             status_code=400,
             content={"error": {"code": "invalid_request", "message": "请求参数无效"}},

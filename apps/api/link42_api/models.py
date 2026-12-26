@@ -22,9 +22,11 @@ class NodeIPv4Address(Base):
 class TimestampMixin:
     """为业务表提供统一的创建和更新时间字段。"""
 
-    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    # 旧 SQLite 表用 ALTER ADD COLUMN 补时间字段，不能依赖建表时的服务端默认值。
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=func.now(), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
         DateTime,
+        default=func.now(),
         server_default=func.now(),
         onupdate=func.now(),
     )

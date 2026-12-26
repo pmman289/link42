@@ -21,8 +21,8 @@ from ..config import settings
 from ..database import get_db
 from ..system_settings import (
     SETTING_ADMIN_PASSWORD_HASH,
+    admin_credentials,
     admin_username,
-    get_setting,
     set_setting,
 )
 from ..web_access import request_is_secure, request_source_ip
@@ -129,12 +129,15 @@ def clear_web_session_cookie(response: Response) -> None:
 def login(payload: schemas.LoginRequest, db: Session = Depends(get_db)) -> schemas.LoginResult:
     """验证单用户凭据、迁移旧密码哈希并签发新会话。"""
 
-    password_hash = get_setting(db, SETTING_ADMIN_PASSWORD_HASH)
-    username = admin_username(db)
+    username, password_hash = admin_credentials(db)
     if payload.username != username or not password_hash or not verify_password(payload.password, password_hash):
         raise HTTPException(status_code=401, detail="invalid username or password")
-    if password_hash_needs_update(password_hash):
-        set_setting(db, SETTING_ADMIN_PASSWORD_HASH, hash_password(payload.password))
+    updated_hash = hash_password(payload.password) if password_hash_needs_update(password_hash) else None
+    # 慢速校验期间允许其他请求改密，签发会话前必须以最新凭据为准。
+    if admin_credentials(db, lock=True) != (username, password_hash):
+        raise HTTPException(status_code=401, detail="invalid username or password")
+    if updated_hash:
+        set_setting(db, SETTING_ADMIN_PASSWORD_HASH, updated_hash)
     token = generate_token("l42web")
     now = time.time()
     set_setting(db, SETTING_ADMIN_SESSION_HASH, hash_token(token))

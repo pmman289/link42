@@ -6,6 +6,7 @@ import ipaddress
 import re
 from functools import lru_cache
 
+from starlette._utils import get_route_path
 from fastapi import HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
@@ -176,7 +177,8 @@ async def require_api_authentication(request: Request, call_next):
 
     if request.method == "OPTIONS":
         return add_security_headers(request, await call_next(request))
-    if request.url.path.startswith("/api/") and not is_api_auth_exempt(request.url.path):
+    path = get_route_path(request.scope)
+    if path.startswith("/api/") and not is_api_auth_exempt(path):
         if (
             request.method not in {"GET", "HEAD", "OPTIONS"}
             and request_uses_cookie_session(request)
@@ -207,6 +209,7 @@ def add_security_headers(request: Request, response: Response) -> Response:
     )
     if request_is_secure(request):
         response.headers.setdefault("Strict-Transport-Security", "max-age=31536000")
-    if request.url.path == "/api" or request.url.path.startswith(("/api/", LOOKING_GLASS_API_PREFIX)):
+    path = get_route_path(request.scope)
+    if path == "/api" or path.startswith(("/api/", LOOKING_GLASS_API_PREFIX)):
         response.headers["Cache-Control"] = "no-store"
     return response

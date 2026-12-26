@@ -15,6 +15,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from sqlalchemy.types import JSON, Text, TypeDecorator
 
 from .config import Settings, settings
+from .file_paths import sync_directory
 
 
 ENCRYPTED_PREFIX = "l42enc:v1:"
@@ -74,9 +75,10 @@ def create_master_key_file(path: Path) -> bytes:
         try:
             os.link(temporary, path)
         except FileExistsError:
-            return read_master_key_file(path)
+            key = read_master_key_file(path)
     finally:
         temporary.unlink(missing_ok=True)
+    sync_directory(path.parent)
     return key
 
 

@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import re
 import secrets
 
-from argon2 import PasswordHasher
+from argon2 import PasswordHasher, extract_parameters
 from argon2.exceptions import InvalidHashError, VerificationError, VerifyMismatchError
 
 
@@ -33,6 +34,26 @@ def hash_password(password: str) -> str:
     return PASSWORD_HASHER.hash(password)
 
 
+def recognized_password_hash(value: object) -> bool:
+    """在迁移前检查凭据的存储格式。实际登录仍由对应的验证函数校验。"""
+
+    if not isinstance(value, str):
+        return False
+    if re.fullmatch(r"[0-9A-Fa-f]{64}", value):
+        return True
+    if not value.startswith("$argon2") or not value.isascii():
+        return False
+    try:
+        parameters = extract_parameters(value)
+    except InvalidHashError:
+        return False
+    return (
+        parameters.salt_len >= 8 and parameters.hash_len >= 4
+        and min(parameters.memory_cost, parameters.time_cost, parameters.parallelism) > 0
+        and all(re.fullmatch(r"[a-zA-Z0-9+/]+", part) for part in value.rsplit("$", 2)[1:])
+    )
+
+
 def verify_password(password: str, password_hash: str) -> bool:
     """验证管理员密码，并兼容升级前的 SHA-256 哈希。"""
 
@@ -42,7 +63,7 @@ def verify_password(password: str, password_hash: str) -> bool:
         except (InvalidHashError, VerificationError, VerifyMismatchError):
             return False
     if len(password_hash) == 64 and all(character in "0123456789abcdef" for character in password_hash.lower()):
-        return verify_token(password, password_hash)
+        return verify_token(password, password_hash.lower())
     return False
 
 
