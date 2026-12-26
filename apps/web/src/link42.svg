@@ -8,9 +8,8 @@
     </linearGradient>
   </defs>
   <g stroke-width="7" stroke-linecap="round">
-    <path d="m13 16 8.5-8.5a10.6 10.6 0 0 1 15 15L31 28" stroke="url(#a)"/>
-    <path d="m31 28-8.5 8.5a10.6 10.6 0 0 1-15-15L13 16" stroke="url(#b)"/>
+    <path d="m19 10 2.5-2.5a10.6 10.6 0 0 1 15 15L33 26" stroke="url(#a)"/>
+    <path d="m25 34-2.5 2.5a10.6 10.6 0 0 1-15-15L11 18" stroke="url(#b)"/>
     <path d="m16 28 12-12" stroke="url(#a)"/>
   </g>
-  <path d="m9.3 19.7 7.4-7.4M27.3 31.7l7.4-7.4" stroke="#fff" stroke-width="2.4"/>
 </svg>

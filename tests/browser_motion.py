@@ -74,3 +74,37 @@ def test_dense_hub_map(panel):
     check_layout(page, "hub-fullscreen", 1366, 840)
     page.keyboard.press("Escape")
     expect(page.get_by_role("dialog")).to_have_count(0)
+
+
+@pytest.mark.parametrize("panel", ["empty"], indirect=True)
+def test_globe_animation_and_static_fallback(panel):
+    page = panel
+    page.set_viewport_size({"width": 1024, "height": 768})
+    page.emulate_media(reduced_motion="no-preference")
+    page.get_by_role("button", name="operator 的账户菜单").click()
+    page.get_by_role("button", name="退出登录").click()
+    layer = page.locator(".networkGlobe canvas:last-child")
+    expect(layer).to_be_visible()
+    page.wait_for_function("document.querySelector('.networkGlobe canvas').width > 300")
+
+    def changes():
+        return layer.evaluate("""async canvas => {
+            const ctx = canvas.getContext('2d')
+            const read = () => ctx.getImageData(
+                canvas.width / 2 - 70, canvas.height / 2 - 70, 140, 140
+            ).data
+            const first = read()
+            if (!first.some(n => n > 0)) throw Error('empty map')
+            for (let i = 0; i < 8; i++) await new Promise(requestAnimationFrame)
+            return read().some((n, i) => first[i] !== n)
+        }""")
+
+    assert changes()
+    page.get_by_role("button", name="暂停动效").click()
+    expect(page.get_by_role("button", name="开启动效")).to_be_visible()
+    assert not changes()
+    page.get_by_role("button", name="开启动效").click()
+    assert changes()
+    page.emulate_media(reduced_motion="reduce")
+    expect(page.locator(".motionButton")).to_have_count(0)
+    assert not changes()

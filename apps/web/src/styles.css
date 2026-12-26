@@ -43,7 +43,7 @@ button {
 }
 button:where(:enabled:hover) { background: var(--accent-hover); }
 button:disabled { cursor: not-allowed; opacity: .55; }
-button:where(.addNode, .loginSubmit, [type=submit]):not(.secondary, .danger) {
+button:where(.addNode, .loginSubmit, [type=submit]):not(.secondary, .danger, .toolButton) {
   box-shadow: inset 0 1px rgb(255 255 255 / 18%), 0 3px 8px rgb(66 61 211 / 16%);
 }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }

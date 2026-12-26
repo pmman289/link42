@@ -1,9 +1,10 @@
 import { lazy, Suspense, useState, type FormEvent } from "react";
-import { ArrowRight, ChevronDown, CircleAlert, Eye, EyeOff, KeyRound, LoaderCircle, UserRound } from "lucide-react";
+import { ArrowRight, ChevronDown, CircleAlert, Eye, EyeOff, LockKeyhole, LoaderCircle, UserRound } from "lucide-react";
 import { Brand, ThemeButton, type Branding, type ThemeControl } from "./ConsoleHeader";
+import { MotionButton } from "./Motion";
 import { AsyncPanel } from "./AsyncPanel";
 
-const NetworkTerrain = lazy(() => import("./NetworkTerrain"));
+const NetworkGlobe = lazy(() => import("./NetworkGlobe"));
 
 type Props = ThemeControl & {
   branding: Branding;
@@ -19,11 +20,17 @@ export default function LoginScreen({ branding, username, pending, error, clearE
   const [capsLock, setCapsLock] = useState(false);
   return (
     <main className="loginPage">
+      <section className="loginArtwork" aria-label={branding.title}>
+        <AsyncPanel name="示意图"><Suspense fallback={null}><NetworkGlobe /></Suspense></AsyncPanel>
+        <Brand branding={branding} />
+        <div className="artworkCaption">
+          <strong>点对点网络管理</strong>
+          <span>WireGuard<i />GRE</span>
+        </div>
+        <MotionButton />
+      </section>
       <section className="loginMain" aria-labelledby="login-title">
-        <header className="loginHeader">
-          <Brand branding={branding} />
-          <ThemeButton theme={theme} toggleTheme={toggleTheme} />
-        </header>
+        <ThemeButton theme={theme} toggleTheme={toggleTheme} />
         <div className="loginPanel">
           <h1 id="login-title">登录控制台</h1>
           <p>使用主控账号管理节点与点对点链路</p>
@@ -36,7 +43,7 @@ export default function LoginScreen({ branding, username, pending, error, clearE
             </div>
             <label htmlFor="login-pass">密码</label>
             <div className="loginInput">
-              <KeyRound size={17} />
+              <LockKeyhole size={17} />
               <input id="login-pass" name="password" type={visible ? "text" : "password"}
                 autoComplete="current-password" required placeholder="输入密码" aria-describedby={error ? "login-error" : undefined}
                 onKeyUp={(event) => setCapsLock(event.getModifierState("CapsLock"))} onBlur={() => setCapsLock(false)} />
@@ -56,11 +63,7 @@ export default function LoginScreen({ branding, username, pending, error, clearE
             <p>首次启动后，请在主控的配置目录中查看 <code>initial-admin-password</code> 文件。修改密码后文件会自动删除。</p>
           </details>
         </div>
-        <div className="loginFoot"><span>WireGuard</span><i />GRE</div>
       </section>
-      <aside className="loginArtwork" aria-hidden="true">
-        <AsyncPanel name="示意图"><Suspense fallback={null}><NetworkTerrain /></Suspense></AsyncPanel>
-      </aside>
     </main>
   );
 }

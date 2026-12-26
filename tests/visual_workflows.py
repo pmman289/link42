@@ -147,7 +147,7 @@ def test_login_help_keyboard_and_small_screens(panel):
     account.click()
     page.get_by_role("button", name="退出登录").click()
     page.locator(".loginPanel").wait_for()
-    page.locator(".networkTerrain canvas").wait_for(state="attached")
+    page.locator(".networkGlobe canvas:last-child").wait_for(state="attached")
     for size in [(1440, 920), (1024, 768), (851, 660), (850, 768), (390, 844), (320, 568), (568, 320)]:
         check_layout(page, "login", *size)
     page.locator(".loginHelp summary").press("Enter")
