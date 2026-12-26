@@ -94,3 +94,26 @@ def test_invalid_monitor_host_rejected_in_both_directions(host):
 def test_monitor_patch_disallows_explicit_nulls(key):
     with pytest.raises(ValidationError):
         schemas.LinkMonitorUpdate.model_validate({key: None})
+
+
+@pytest.mark.parametrize("limit", [0, 1, 2, 3, 4, 5])
+def test_batch_uses_latest_ids_and_tracks_loss_independently_of_latency(db, monitor, limit):
+    from link42_api.monitoring import recent_samples, summarize_samples
+
+    moment = utc_now() - timedelta(seconds=1)
+    for success, latency in [(True, 15), (False, 999), (True, 20), (True, 0), (True, None)]:
+        db.add(models.LinkMonitorSample(
+            monitor_id=monitor.id, checked_at=moment, success=success, latency_ms=latency,
+        ))
+    db.commit()
+    batch = load_monitor_summaries(db, interface_ids=[monitor.interface_id], limit=limit)
+    summary = batch.interfaces[monitor.interface_id]
+    assert summary == summarize_samples(monitor, recent_samples(db, monitor.id, timedelta(hours=1), limit))
+    assert summary.sample_count == limit
+    assert summary.last_latency_ms is None
+    if limit == 5:
+        assert summary.packet_loss == 0.2
+        assert summary.jitter_ms == 12.5
+        assert summary.avg_latency_ms == pytest.approx(35 / 3)
+        assert (summary.min_latency_ms, summary.max_latency_ms) == (0, 20)
+        assert summary.last_checked_at == moment

@@ -4,16 +4,17 @@ from __future__ import annotations
 
 import logging
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from itertools import groupby
+from itertools import groupby, pairwise
+from operator import itemgetter
 from typing import Any, Protocol
 
 from fastapi import HTTPException
 from link42_common.agent_protocol import AGENT_MONITOR_BATCH_LIMIT
 from link42_common.time import utc_now
-from sqlalchemy import ColumnElement, delete, func, or_, select, tuple_, update
+from sqlalchemy import ColumnElement, delete, or_, select, tuple_, update
 from sqlalchemy.orm import Session
 
 from . import models, schemas
@@ -91,8 +92,25 @@ def summarize_samples(
 ) -> schemas.LinkMonitorSummary:
     """在已按时间和 ID 正序排列的同一组样本上计算丢包、延迟和抖动。"""
 
-    sample_count = len(samples)
-    if not samples:
+    return _summarize_metrics(monitor, ((item.checked_at, item.success, item.latency_ms) for item in samples))
+
+
+def _summarize_metrics(
+    monitor: models.LinkMonitor, metrics: Iterable[tuple[datetime, bool, float | None]],
+) -> schemas.LinkMonitorSummary:
+    """单遍处理结果。探测成功但未记录时延时，仍计入成功数。"""
+
+    latencies: list[float] = []
+    sample_count = lost = 0
+    last_checked = monitor.last_checked_at
+    last_latency = None
+    for last_checked, success, latency in metrics:
+        sample_count += 1
+        lost += not success
+        last_latency = float(latency) if success and latency is not None else None
+        if last_latency is not None:
+            latencies.append(last_latency)
+    if not sample_count:
         return schemas.LinkMonitorSummary(
             monitor_id=monitor.id,
             target_host=monitor.target_host,
@@ -102,18 +120,15 @@ def summarize_samples(
             sample_count=0,
             last_checked_at=monitor.last_checked_at,
         )
-    latencies = [float(sample.latency_ms) for sample in samples if sample.success and sample.latency_ms is not None]
-    packet_loss = sum(not sample.success for sample in samples) / sample_count
+    packet_loss = lost / sample_count
     avg_latency = sum(latencies) / len(latencies) if latencies else None
     min_latency = min(latencies) if latencies else None
     max_latency = max(latencies) if latencies else None
     jitter = (
-        sum(abs(current - previous) for previous, current in zip(latencies, latencies[1:])) / (len(latencies) - 1)
+        sum(abs(current - previous) for previous, current in pairwise(latencies)) / (len(latencies) - 1)
         if len(latencies) > 1
         else 0.0 if latencies else None
     )
-    last_sample = samples[-1]
-    last_latency = float(last_sample.latency_ms) if last_sample.success and last_sample.latency_ms is not None else None
     latency_penalty = min((avg_latency or 0) / 20, 20)
     jitter_penalty = min((jitter or 0) / 5, 20)
     stability = max(0, min(100, round(100 - packet_loss * 100 - latency_penalty - jitter_penalty)))
@@ -129,7 +144,7 @@ def summarize_samples(
         stability_score=stability,
         status=monitor_status(last_latency, packet_loss, stability, sample_count),
         sample_count=sample_count,
-        last_checked_at=last_sample.checked_at,
+        last_checked_at=last_checked,
     )
 
 
@@ -181,35 +196,37 @@ class MonitorSummaries:
 def _summarize_batch(
     db: Session, monitors: dict[int, models.LinkMonitor], now: datetime, limit: int,
 ) -> dict[int, schemas.LinkMonitorSummary]:
-    """用窗口序号对每个目标独立截取样本，流式读取统计所需的列。"""
+    """一次查询取每个目标的最新样本，逐个目标计算，不在内存中构造样本对象。"""
 
-    sample = models.LinkMonitorSample
-    ranked = (
-        select(
-            sample.monitor_id, sample.checked_at, sample.success, sample.latency_ms,
-            func.row_number().over(
-                partition_by=sample.monitor_id,
-                order_by=(sample.checked_at.desc(), sample.id.desc()),
-            ).label("position"),
-        )
-        .join(models.LinkMonitor, models.LinkMonitor.id == sample.monitor_id)
+    monitor, sample = models.LinkMonitor, models.LinkMonitorSample
+    # 先沿 (monitor_id, checked_at, rowid) 索引倒序取有限的 ID。高频目标也只读取
+    # 上限以内的记录，省去对整个时间窗排名。外层恢复详情页使用的正序。
+    latest_ids = (
+        select(sample.id)
         .where(
-            sample.monitor_id.in_(monitors),
+            sample.monitor_id == monitor.id,
             sample.checked_at.between(now - MONITOR_SUMMARY_WINDOW, now),
             _current_target_sample(),
         )
-        .subquery()
+        .order_by(sample.checked_at.desc(), sample.id.desc())
+        .limit(max(0, limit))
+        .correlate(monitor)
     )
     query = (
-        select(ranked.c.monitor_id, ranked.c.checked_at, ranked.c.success, ranked.c.latency_ms)
-        .where(ranked.c.position <= limit)
-        .order_by(ranked.c.monitor_id, ranked.c.position.desc())
+        select(monitor.id, sample.checked_at, sample.success, sample.latency_ms)
+        .select_from(monitor)
+        .join(sample, sample.id.in_(latest_ids))
+        .where(monitor.id.in_(monitors))
+        .order_by(monitor.id, sample.checked_at, sample.id)
         .execution_options(yield_per=1000)
     )
-    return {
-        monitor_id: summarize_samples(monitors[monitor_id], list(rows))
-        for monitor_id, rows in groupby(db.execute(query), key=lambda row: row.monitor_id)
-    }
+    with db.connection().execute(query) as results:
+        return {
+            monitor_id: _summarize_metrics(
+                monitors[monitor_id], ((checked, success, latency) for _, checked, success, latency in rows),
+            )
+            for monitor_id, rows in groupby(results, key=itemgetter(0))
+        }
 
 
 def load_monitor_summaries(
