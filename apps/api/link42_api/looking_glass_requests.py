@@ -79,9 +79,10 @@ def create_looking_glass_query_task(
             reusable_query.status == "succeeded"
             and reusable_query.created_at >= now - LOOKING_GLASS_CACHE_WINDOW
         ):
-            db.commit()
             set_query_headers(response, LOOKING_GLASS_API_PREFIX, reusable_query.public_id)
-            return looking_glass_query_read(reusable_query)
+            view = looking_glass_query_read(reusable_query)
+            db.commit()
+            return view
         db.flush()
     expire_overdue_pending_agent_tasks(db, node_id=node_id, now=now)
     expire_stale_running_agent_tasks(db, node_id=node_id, now=now)
@@ -134,16 +135,17 @@ def create_looking_glass_query_task(
         if reusable_query is None:
             raise
         refresh_looking_glass_query_from_task(reusable_query, now=now)
-        db.commit()
         set_query_headers(response, LOOKING_GLASS_API_PREFIX, reusable_query.public_id)
-        return looking_glass_query_read(reusable_query)
-    db.commit()
-    db.refresh(query_record)
+        view = looking_glass_query_read(reusable_query)
+        db.commit()
+        return view
+    view = looking_glass_query_read(query_record)
     set_query_headers(response, LOOKING_GLASS_API_PREFIX, query_record.public_id)
+    db.commit()
     logger.info(
         "创建 Looking Glass 查询 query_id=%s node_id=%s operation=%s",
-        query_record.public_id,
+        view.query_id,
         node_id,
         operation,
     )
-    return looking_glass_query_read(query_record)
+    return view

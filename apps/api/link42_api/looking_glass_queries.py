@@ -10,6 +10,7 @@ from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
 from . import models
+from .looking_glass_permissions import bound_query_task
 
 
 def find_reusable_query(
@@ -53,10 +54,17 @@ def _mark_query_timeout(query: models.LookingGlassQuery, now: datetime) -> None:
 def refresh_looking_glass_query_from_task(query: models.LookingGlassQuery, now: datetime | None = None) -> None:
     """只投影状态，不直接写任务。截止时间根据完成时刻判定，迟到结果不能重开已结束查询。"""
 
+    now = now or utc_now()
+    task = bound_query_task(query)
+    if task is None and query.agent_task_id is not None:
+        # 保护错误关联的原任务，阻止投影和缓存复用。保留数据库原始结果供管理员排查。
+        query.status = "failed"
+        query.error_code = "query_task_mismatch"
+        query.error_message = "查询任务关联无效，请重新提交"
+        query.finished_at = query.finished_at or now
+        return
     if query.status not in {"queued", "running"}:
         return
-    now = now or utc_now()
-    task = query.agent_task
     finished_at = task.finished_at if task is not None else None
     if task is not None:
         query.started_at = query.started_at or task.started_at

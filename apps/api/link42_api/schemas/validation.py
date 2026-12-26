@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 from typing import Annotated, Any, TypeVar
 from urllib.parse import urlparse
 
+from link42_common.diagnostic_targets import valid_ipv6_zone as valid_ipv6_zone
 from pydantic import BeforeValidator, Field
 from pydantic.json_schema import SkipJsonSchema
 
@@ -207,16 +208,6 @@ def _validate_gre_interface_name(value: str) -> str:
     if cleaned.startswith("-") or not re.fullmatch(r"[A-Za-z0-9_-]+", cleaned, flags=re.ASCII):
         raise ValueError("interface name contains unsupported characters")
     return cleaned
-
-
-def valid_ipv6_zone(value: str) -> bool:
-    """IPv6 区域标识限定为本地接口名称。"""
-
-    return (
-        not value.startswith("-")
-        and value not in {".", ".."}
-        and re.fullmatch(r"[A-Za-z0-9_.-]{1,15}", value, flags=re.ASCII) is not None
-    )
 
 
 def _validate_gre_outer_address(value: str) -> str:

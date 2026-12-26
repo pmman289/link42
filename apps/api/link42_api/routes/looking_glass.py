@@ -26,7 +26,7 @@ from ..looking_glass_access import (
     require_looking_glass_api_key,
     require_looking_glass_scope,
 )
-from ..looking_glass_permissions import authorize_query
+from ..looking_glass_permissions import authorize_query, bound_query_task
 from ..looking_glass_queries import refresh_looking_glass_query_from_task
 from ..looking_glass_requests import create_looking_glass_query_task
 from ..looking_glass_views import (
@@ -303,7 +303,7 @@ def get_looking_glass_query(
         query_record.status = "expired"
         db.commit()
         raise api_error(410, "result_expired", "查询结果已过期")
-    task = query_record.agent_task
+    task = bound_query_task(query_record)
     if task is not None and task.status in {"pending", "running"}:
         deadline = task.deadline_at if task.status == "pending" else query_record.deadline_at
         if deadline and deadline <= now:
@@ -314,6 +314,6 @@ def get_looking_glass_query(
                 db.refresh(task)
                 db.refresh(query_record)
     refresh_looking_glass_query_from_task(query_record, now=now)
+    response = looking_glass_query_read(query_record)
     db.commit()
-    db.refresh(query_record)
-    return looking_glass_query_read(query_record)
+    return response

@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 
 from fastapi import HTTPException
+from link42_common.connection_types import TASK_REQUIREMENTS
 from link42_common.time import utc_now
 from sqlalchemy import and_, select, tuple_, update
 from sqlalchemy.orm import Session
@@ -17,6 +18,22 @@ LOOKING_GLASS_NODE_READ_SCOPE = "looking_glass.nodes.read"
 LOOKING_GLASS_BIRD_ROUTE_SCOPE = "looking_glass.bird.route"
 _ACTIVE_QUERIES = ("queued", "running")
 _ACTIVE_TASKS = ("pending", "running")
+_QUERY_ACTIONS = {
+    action.removeprefix("looking_glass."): action
+    for action in TASK_REQUIREMENTS if action and action.startswith("looking_glass.")
+}
+
+
+def bound_query_task(query: models.LookingGlassQuery) -> models.AgentTask | None:
+    """旧库可能保留失效的任务编号。引用必须与授权查询属于同一节点、队列和动作。"""
+
+    task = query.agent_task
+    if (
+        task is None or query.agent_task_id != task.id or query.node_id != task.node_id
+        or task.queue != "query" or _QUERY_ACTIONS.get(query.operation) != task.type
+    ):
+        return None
+    return task
 
 
 def key_active(key: models.IntegrationApiKey | None, now: datetime) -> bool:
@@ -67,7 +84,10 @@ def _cancel(db: Session, now: datetime, *, token_id: int | None = None, task_ids
     task, query = models.AgentTask, models.LookingGlassQuery
     if token_id is not None:
         owned = query.api_key_id == token_id
-        matches = tuple_(task.node_id, task.id).in_(select(query.node_id, query.agent_task_id).where(owned))
+        matches = tuple_(task.node_id, task.id, task.type).in_(
+            select(query.node_id, query.agent_task_id, "looking_glass." + query.operation)
+            .where(owned, query.operation.in_(_QUERY_ACTIONS.keys()))
+        )
     elif task_ids:
         matches = task.id.in_(task_ids)
         owned = tuple_(query.node_id, query.agent_task_id).in_(
@@ -106,6 +126,7 @@ def cancel_unauthorized_queries(db: Session, task_ids: set[int], now: datetime) 
         select(task.id, key)
         .outerjoin(query, and_(
             query.agent_task_id == task.id, query.node_id == task.node_id, query.status.in_(_ACTIVE_QUERIES),
+            tuple_(query.operation, task.type).in_(list(_QUERY_ACTIONS.items())),
         ))
         .outerjoin(key, key.id == query.api_key_id)
         .where(task.id.in_(task_ids), task.queue == "query", task.status.in_(_ACTIVE_TASKS))

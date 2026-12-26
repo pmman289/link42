@@ -134,6 +134,6 @@ def looking_glass_query_read(query: models.LookingGlassQuery) -> schemas.Looking
         finished_at=query.finished_at,
         deadline_at=query.deadline_at,
         expires_at=query.expires_at,
-        result=query.result,
+        result=None if query.error_code == "query_task_mismatch" else query.result,
         error=error,
     )

@@ -170,3 +170,96 @@ def test_lg_and_account_errors_do_not_echo_input_or_allow_caching(browser):
         assert response.status_code == 422
         assert response.headers["cache-control"] == "no-store"
         assert marker not in response.text
+
+
+@pytest.mark.parametrize("mutation", ["kind", "node", "queue", "control"])
+@pytest.mark.parametrize("state", ["running", "succeeded", "cached"])
+def test_invalid_query_task_binding_never_exposes_another_result_or_times_out_its_task(db, key, mutation, state):
+    original = submit(db, key)
+    task = original.agent_task
+    now = utc_now()
+    task.status = "running" if state == "running" else "succeeded"
+    task.started_at = now
+    task.result = {"stdout": "private unrelated output"}
+    if state == "cached":
+        original.status = "succeeded"
+        original.result = task.result
+    if state == "running":
+        original.deadline_at = now - timedelta(seconds=1)
+    if mutation == "kind":
+        task.type = "looking_glass.traceroute"
+    elif mutation == "node":
+        db.add(models.Node(id=2, name="other", agent_token_hash="unused"))
+        task.node_id = 2
+    else:
+        task.queue = "control"
+        if mutation == "control":
+            task.type = "wireguard.apply_config"
+    db.commit()
+    before = task.status
+    if state == "cached":
+        assert submit(db, key).id != original.id
+    response = looking_glass.get_looking_glass_query(original.public_id, key, db)
+    assert response.status == "failed" and response.error.code == "query_task_mismatch"
+    assert response.result is None
+    assert "private unrelated output" not in response.model_dump_json()
+    assert task.status == before and task.result == {"stdout": "private unrelated output"}
+    if state != "cached":
+        assert submit(db, key).id != original.id
+
+
+def test_wrong_operation_cannot_be_dispatched_or_cancelled_as_an_authorized_query(db, key):
+    query = submit(db, key)
+    task = query.agent_task
+    task.type = "looking_glass.traceroute"
+    db.commit()
+    integrations.revoke_looking_glass_token(key.id, db)
+    assert task.status == "pending"
+    assert query.status == "cancelled"
+    assert poll(db) == []
+
+
+@pytest.mark.parametrize("zone", ["eth0", "eth0 extra", "-q", "..", "eth0\nnext", "a" * 16, ""])
+def test_bird_route_lookup_does_not_accept_a_zone_on_either_side(monkeypatch, zone):
+    from link42_agent import looking_glass as diagnostics
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("unexpected command or binary lookup")
+
+    monkeypatch.setattr(diagnostics, "birdc_binary", unexpected)
+    monkeypatch.setattr(diagnostics, "run_fixed_command", unexpected)
+    address = f"fe80::1%{zone}"
+    with pytest.raises(ValidationError):
+        schemas.LookingGlassRouteLookupRequest(ip=address)
+    with pytest.raises(ValueError):
+        diagnostics.execute_bird_route_lookup({"ip": address})
+
+
+@pytest.mark.parametrize("zone", ["-dev", "lan/1", "..", "bad name", "v" * 16, ""])
+def test_ping_and_traceroute_validate_zones_before_executing(monkeypatch, zone):
+    from link42_agent import looking_glass as diagnostics
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("unexpected command or binary lookup")
+
+    monkeypatch.setattr(diagnostics, "required_binary", unexpected)
+    monkeypatch.setattr(diagnostics, "run_fixed_command", unexpected)
+    for model, execute in (
+        (schemas.LookingGlassPingRequest, diagnostics.execute_ping),
+        (schemas.LookingGlassTracerouteRequest, diagnostics.execute_traceroute),
+    ):
+        address = f"fe80::1%{zone}"
+        with pytest.raises(ValidationError):
+            model(target=address)
+        with pytest.raises(ValueError):
+            execute({"target": address})
+
+
+def test_diagnostics_preserve_valid_zones_and_normalize_global_addresses():
+    from link42_agent import looking_glass as diagnostics
+
+    scoped = "fe80::1%br-lan.9"
+    assert diagnostics.normalized_target(scoped) == schemas.LookingGlassPingRequest(target=scoped).target == scoped
+    assert schemas.LookingGlassTracerouteRequest(target=scoped).target == scoped
+    assert schemas.LookingGlassRouteLookupRequest(ip="2001:0DB8::1").ip == "2001:db8::1"
+    assert diagnostics.normalized_ip("2001:0DB8::1") == "2001:db8::1"

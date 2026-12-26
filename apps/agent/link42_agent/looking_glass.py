@@ -1,12 +1,17 @@
 from __future__ import annotations
 
-import ipaddress
 import math
-import re
 import shutil
 import subprocess
 import time
 from typing import Any
+
+from link42_common.diagnostic_targets import (
+    normalize_bgp_asn as normalized_bgp_asn,
+    normalize_bird_protocol_name as normalized_protocol_name,
+    normalize_looking_glass_target as normalized_target,
+    normalize_route_address as normalized_ip,
+)
 
 from .commands import MAX_COMMAND_OUTPUT_BYTES, run_bounded_command
 
@@ -15,58 +20,6 @@ DEFAULT_BIRD_COMMAND_TIMEOUT_SECONDS = 8.0
 DEFAULT_PING_COMMAND_TIMEOUT_SECONDS = 12.0
 DEFAULT_TRACEROUTE_COMMAND_TIMEOUT_SECONDS = 20.0
 DEFAULT_OUTPUT_LIMIT_BYTES = MAX_COMMAND_OUTPUT_BYTES
-TARGET_HOSTNAME_RE = re.compile(
-    r"^(?=.{1,253}\.?$)(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)*"
-    r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.?$"
-)
-PROTOCOL_NAME_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.:-]{0,63}$")
-MIN_BGP_ASN = 1
-MAX_BGP_ASN = 4294967295
-
-
-def normalized_ip(value: object) -> str:
-    """校验并规范化 Looking Glass 查询目标 IP。"""
-
-    try:
-        return str(ipaddress.ip_address(str(value or "").strip()))
-    except ValueError as exc:
-        raise ValueError("ip must be a valid IPv4 or IPv6 address") from exc
-
-
-def normalized_target(value: object) -> str:
-    """校验并规范化 ping/traceroute 目标，允许 IP 或普通域名。"""
-
-    text = str(value or "").strip()
-    if not text:
-        raise ValueError("target is required")
-    try:
-        return str(ipaddress.ip_address(text))
-    except ValueError:
-        pass
-    if TARGET_HOSTNAME_RE.fullmatch(text) and ".." not in text:
-        return text.rstrip(".").lower()
-    raise ValueError("target must be a valid IP address or hostname")
-
-
-def normalized_protocol_name(value: object) -> str:
-    """校验 BIRD 协议名称，避免空白和命令控制字符进入 birdc 参数。"""
-
-    name = str(value or "").strip()
-    if PROTOCOL_NAME_RE.fullmatch(name):
-        return name
-    raise ValueError("protocol_name must use 1-64 characters: letters, numbers, _, ., :, -")
-
-
-def normalized_bgp_asn(value: object) -> int:
-    """校验并规范化 BGP ASN，只允许 1 到 4294967295 的整数。"""
-
-    text = str(value or "").strip()
-    if not re.fullmatch(r"\d+", text):
-        raise ValueError("asn must be an integer between 1 and 4294967295")
-    parsed = int(text)
-    if MIN_BGP_ASN <= parsed <= MAX_BGP_ASN:
-        return parsed
-    raise ValueError("asn must be an integer between 1 and 4294967295")
 
 
 def positive_float(value: object, default: float) -> float:

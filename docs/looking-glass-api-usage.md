@@ -154,7 +154,7 @@ looking_glass.bird.route
 }
 ```
 
-`ip` 必须是合法 IPv4 或 IPv6 字面量。
+`ip` 必须是合法 IPv4 或 IPv6 字面量。BIRD 只查询地址，不接受 `%eth0` 这类作用域后缀。
 
 请求示例
 
@@ -246,7 +246,7 @@ looking_glass.bird.route
 }
 ```
 
-- `target`  必填，IP 或普通域名。
+- `target` 必填，可以是 IP 或普通域名。IPv6 链路本地地址可带节点的接口名，例如 `fe80::1%br-lan`。
 - `count`  可选，1 到 10，默认 4。
 - `per_probe_timeout_seconds`  可选，1 到 10，默认 2。
 
@@ -323,7 +323,7 @@ looking_glass.bird.route
 }
 ```
 
-- `target`  必填，IP 或普通域名。
+- `target` 必填，可以是 IP 或普通域名。IPv6 链路本地地址可带节点的接口名，例如 `fe80::1%br-lan`。
 - `max_hops`  可选，1 到 64，默认 30。
 - `wait_seconds`  可选，1 到 10，默认 3。
 - `queries`  可选，1 到 5，默认 3。
@@ -433,6 +433,8 @@ curl -H "Authorization: Bearer <API_TOKEN>" \
   }
 }
 ```
+
+旧记录关联的任务与查询节点、队列或操作不符时，结果标记为 `failed`，返回 `query_task_mismatch`，不会展示其他任务的内容。请重新提交查询。
 
 HTTP 200 表示读取成功。应根据正文中的 `status` 判断查询是否成功。失败时先处理 `error.code` 和 `error.message`。`result` 可能为空，也可能保留裁剪后的原始输出。展示时作为纯文本处理，并提示用户 `truncated=true` 代表输出不完整。
 
