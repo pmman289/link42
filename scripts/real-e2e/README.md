@@ -1,122 +1,48 @@
-# Link42 真实端到端测试工具
+# Link42 隔离实验工具
 
-These helpers create a disposable real-machine controller plus two real agents.
-They are intended for middleware, WireGuard, and uninstall regression testing
-where dry-run tests are not enough.
+这些脚本会启动真实主控和 Agent，可能改变 Linux 接口、WireGuard 配置和 systemd 服务。仅在已授权、可以整体丢弃的实验环境中使用。禁止指向生产系统、个人工作机或共用服务。项目的产物测试遵循根目录的隔离测试要求。需要 Hyper-V SYSTEM broker 时，由它接收规范产物路径并管理隔离环境。没有对应测试环境时只做静态检查。
 
-Default topology used by the current test bench:
+| 入口 | 用途 | 实际影响 |
+| --- | --- | --- |
+| `scripts/smoke-real-local.sh` | 单机验证两个节点的配置、应用、连通性、停止和删除 | 启动临时主控与两个本地 Agent，使用两条 `l42smoke` 接口，退出时清理本轮资源 |
+| `scripts/real-e2e/up.sh` | 双机验证真实 Agent 和数据面 | 启动主控和本地 Agent，向指定实验机传递受版本管理的 Python 源文件，启动远端 Agent |
+| `scripts/real-e2e/status.sh` | 检查双机实验 | 核对进程归属，读取节点和最近 30 条任务的状态，不输出原始命令行、任务结果或令牌 |
+| `scripts/real-e2e/down.sh` | 结束双机实验 | 校验本轮目录、清理清单和进程身份，停止双方实验进程，清理已声明的接口和本轮文件 |
 
-```text
-controller: local machine
-local agent: local machine
-remote agent: ssh vpstest
-local endpoint: 192.168.123.20
-remote endpoint: 172.20.177.22
-```
+## 使用前
 
-## Configure
+- 脚本只接受环境配置。`--help` 显示使用说明，其他命令行参数均会被拒绝。不要用 `--dry-run` 启动真实实验。
+- 单机实验需要 root、Bash、项目 Python 环境、Uvicorn、curl、GNU coreutils、GNU grep、WireGuard 工具、ping、ip 和 systemd。默认使用项目 `.venv` 中的 Python 与 Uvicorn，可通过 `PYTHON_BIN`、`UVICORN_BIN` 指定其绝对路径。
+- 双机实验另需 Git、GNU tar 及 SSH。远端需要 Python 3、POSIX sh、tar、GNU coreutils、GNU grep 和相应系统工具。预先通过可信渠道核对实验机 SSH 主机密钥。脚本要求批处理和严格的主机密钥验证，禁用 Agent 及端口转发。运行账户需要足够的实验接口和服务管理权限。
+- 四个入口都要求调用环境显式设置 `LINK42_LAB_ISOLATED=1`。这个变量仅表明实验环境已经准备好，无法自行提供隔离或替代授权。不要把它写进长期生效的 Shell 配置。单机测试不需要外网。双机测试只使用已批准的实验网络。
+- 使用干净的检出目录。在同时验证页面时先构建 `apps/web`。实验主控从本轮空目录启动，使用独立 SQLite 数据库、初始密码文件与主密钥。主控、Agent 和实验日志均可能接触敏感数据。不要分享运行目录、打开 Shell 跟踪或将私有实验配置提交到仓库。
+- 每台实验机同一时间只进行一轮实验。不要把单机或双机接口与其他应用共用。实验期间不要手动替换接口配置或变更 SSH 别名目标。
 
-Copy the example and adjust addresses, SSH host, and cleanup hints:
+## 单机冒烟
 
-```bash
-cp scripts/real-e2e/env.example /tmp/link42-real-e2e.env
-$EDITOR /tmp/link42-real-e2e.env
-```
+默认主控绑定 `127.0.0.1:18042`，两个节点入口取回环地址，接口名为 `l42smokea` 和 `l42smokeb`。可用 `LINK42_SMOKE_IFACE_A` 和 `LINK42_SMOKE_IFACE_B` 指定不同名称，均须以 `l42smoke` 起始且总长不超过 15 个字符。地址需为独立的私有 `/32` 或 `/128`，两侧 UDP 端口不得相同。使用 `LINK42_SMOKE_RUN_DIR` 可改用新的运行目录。
 
-Important cleanup fields:
+脚本在分配接口前检查冲突。若已有同名接口、配置、备份或启用记录，将中止并保留原有资产。失败时先查看错误类型，清理不完整时保留实验目录供检查。
 
-```text
-LINK42_REAL_LOCAL_WG_IFACES
-LINK42_REAL_REMOTE_WG_IFACES
-LINK42_REAL_LOCAL_MIMIC_IFACES
-LINK42_REAL_REMOTE_MIMIC_IFACES
-LINK42_REAL_PURGE_MIMIC
-```
+## 双机配置
 
-Set the interface lists before running tests that create real WireGuard or
-mimic services. The cleanup script only removes interfaces and mimic configs
-listed there, plus Link42 udp2raw assets/services created by the agent.
+以 [env.example](env.example) 为模板，在项目外建立一份仅当前实验账户可读写的普通文件，权限为 `0600`。将该文件的绝对路径设为 `LINK42_REAL_ENV_FILE`，或直接在调用环境中提供同名配置。脚本不会自动加载共享临时目录中的文件。每行写一个 `KEY=value`，值可整体加单引号或双引号，不展开变量、命令或转义序列。环境变量优先。
 
-## Start
+| 配置 | 约束 |
+| --- | --- |
+| `LINK42_REAL_LOCAL_ENDPOINT`、`LINK42_REAL_REMOTE_ENDPOINT` | 两台实验节点的实际入口，均需明确填写 |
+| `LINK42_REAL_REMOTE_SSH` | 已核对身份的专用实验机 SSH 目标，没有默认机器 |
+| `LINK42_REAL_HOST`、`LINK42_REAL_PORT` | 默认仅监听 `127.0.0.1:8016`。使用隔离网络的指定地址或已受控的反向代理，让远端 Agent 访问本轮主控 |
+| `LINK42_REAL_LOCAL_AGENT_URL`、`LINK42_REAL_REMOTE_AGENT_URL` | 本地可留空，远端必填。只包含协议、主机和可选端口，禁止在地址中携带用户名、密码或查询参数。跨机优先使用经过验证的 HTTPS |
+| `LINK42_REAL_RUN_DIR` | 两台实验机上均未占用的规范绝对路径，父目录需已存在。默认 `/tmp/link42-real-e2e` |
+| `LINK42_REAL_DB` | 运行目录的直接子文件，扩展名为 `.db`、`.sqlite` 或 `.sqlite3`，默认 `link42.db` |
+| `LINK42_REAL_LOCAL_WG_IFACES`、`LINK42_REAL_REMOTE_WG_IFACES` | 启动前声明空格分隔的实验接口名，需以 `l42` 开头并至少再有一个字符，最长 15 个字符 |
+| `LINK42_REAL_LOCAL_MIMIC_IFACES`、`LINK42_REAL_REMOTE_MIMIC_IFACES` | 启动前声明专用绑定网卡，原有 mimic 配置、服务或实例目录会导致启动被拒绝 |
 
-Build the web app when UI testing needs the controller to serve the latest
-frontend:
+通过隔离测试环境按顺序调用 `up.sh`、`status.sh`、`down.sh`，每次使用同一份配置和相同的实验账户。脚本使用新的 `0700` 目录，保存本轮身份与清理目标。`state.env` 权限为 `0600`，含临时会话令牌。检查与清理只读取必要字段，不执行状态文件。用浏览器重新登录后，原会话可能失效，此时状态查询会报告失败，清理仍可依据本轮身份完成。
 
-```bash
-npm run build --prefix apps/web
-```
+## 失败与清理
 
-Bring up the disposable controller and both agents:
+启动失败会尝试停止本轮本地进程并保留私有日志。若目录已建成，使用相同配置调用 `down.sh` 结束尚在运行的远端进程和清理本轮文件。发现目标变化、PID 已复用、非本轮标记、符号链接或 SSH 失败时，脚本会拒绝相关清理操作。遇到这类问题先核对实验身份和原配置，勿通过伪造标记、手动强杀进程或放宽权限绕过检查。
 
-```bash
-scripts/real-e2e/up.sh
-```
-
-The script writes state, logs, and a temp SQLite database under:
-
-```text
-/tmp/link42-real-e2e
-```
-
-The run directory is marked and kept mode `0700`; `state.env` contains tokens
-and is kept mode `0600`. The scripts refuse to reuse or remove a non-empty
-directory without the Link42 marker.
-
-It also prints the controller URL and node ids. The remote agent is started from
-a tarball of the current `apps/agent` and `packages` directories, so it tests
-the current working tree.
-
-## Inspect
-
-```bash
-scripts/real-e2e/status.sh
-```
-
-This prints controller/agent processes, node status/capabilities, and recent
-agent tasks from the temp SQLite database.
-
-Useful manual checks during middleware testing:
-
-```bash
-systemctl is-active mimic@enp3s0.service
-ssh vpstest 'systemctl is-active mimic@enp1s0.service'
-
-wg show <local-test-interface>
-ssh vpstest 'wg show <remote-test-interface>'
-
-find /etc/link42/middleware -maxdepth 4 -type f -ls
-ssh vpstest 'find /etc/link42/middleware -maxdepth 4 -type f -ls'
-```
-
-## Browser Tests
-
-Use the persistent Playwright runner:
-
-```bash
-scripts/e2e/run-playwright.sh /tmp/link42-my-test.js
-```
-
-Point scripts at the controller printed by `up.sh`, normally:
-
-```text
-http://127.0.0.1:8016/
-```
-
-## Cleanup
-
-```bash
-scripts/real-e2e/down.sh
-```
-
-Cleanup stops the temp controller/agents, removes configured test WireGuard
-interfaces/configs, removes configured mimic service configs, removes Link42
-udp2raw assets/services, and deletes the run directory.
-
-If the test installed mimic packages and you want the machines back to the
-pre-test state:
-
-```bash
-LINK42_REAL_PURGE_MIMIC=1 scripts/real-e2e/down.sh
-```
-
-Do not put production interface names into the cleanup lists.
+只清理启动前声明且当时未占用的接口和测试配置。脚本保留系统共享的 udp2raw 服务、二进制、模板和已安装的软件包，停用旧的 `LINK42_REAL_PURGE_MIMIC=1` 选项。涉及系统组件安装、卸载的测试结束后，由隔离环境按其生命周期回收整机。请勿让新版清理脚本接管旧版运行目录。

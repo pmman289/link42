@@ -33,16 +33,14 @@ def test_controller_compose_exposes_forwarded_proxy_configuration():
 
 def shell(script, code, tmp_path, **overrides):
     env = {
-        key: value for key, value in os.environ.items()
-        if not key.startswith("LINK42_")
-    }
-    env.update({
-        "LINK42_REAL_ENV_FILE": str(tmp_path / "absent.env"),
+        "PATH": os.defpath,
+        "HOME": str(tmp_path),
+        "LANG": "C.UTF-8",
         "LINK42_REAL_RUN_DIR": str(tmp_path / "real-run"),
         "LINK42_SMOKE_RUN_DIR": str(tmp_path / "smoke-run"),
         "PYTHON_BIN": sys.executable,
         **{key: str(value) for key, value in overrides.items()},
-    })
+    }
     return subprocess.run(
         ["bash", "-c", 'source "$1"\n' + code, "test-shell", str(ROOT / script)],
         env=env, capture_output=True, text=True, timeout=10,
@@ -126,7 +124,7 @@ def test_remote_agent_script_preserves_shell_metacharacters(tmp_path):
     python.chmod(0o700)
     run = subprocess.run(
         ["sh", str(script)], capture_output=True, text=True, timeout=5,
-        env={**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}"},
+        env={"PATH": f"{bin_dir}:{os.defpath}", "HOME": str(tmp_path)},
     )
     assert run.returncode == 0, run.stderr
     data = json.loads(run.stdout)
@@ -150,7 +148,7 @@ def test_e2e_state_round_trips_quoted_values_with_private_permissions(tmp_path):
     assert stat.S_IMODE((run_dir / "state.env").stat().st_mode) == 0o600
 
 
-@pytest.mark.parametrize("pid", ["0", "1", "-1", "-123", "123 456", "abc"])
+@pytest.mark.parametrize("pid", ["0", "1", "01", "-1", "-123", "123 456", "abc", "4294967295"])
 @pytest.mark.runs_artifact
 def test_cleanup_rejects_process_groups_and_invalid_pids(tmp_path, pid):
     marked_run(tmp_path)
@@ -164,7 +162,7 @@ def test_cleanup_rejects_process_groups_and_invalid_pids(tmp_path, pid):
     assert "unexpected kill" not in result.stdout
 
 
-@pytest.mark.parametrize("iface", ["*", "../../bad", "-bad", ".", "..", "wg0@other"])
+@pytest.mark.parametrize("iface", ["*", "../../bad", "-bad", ".", "..", "wg0@other", "wg0", "eth0"])
 @pytest.mark.runs_artifact
 def test_cleanup_rejects_invalid_interface_lists_before_host_commands(tmp_path, iface):
     marked_run(tmp_path)
@@ -205,7 +203,7 @@ def test_e2e_bootstrap_uses_isolated_password_file_and_valid_default_database(tm
         "config = Path(os.environ['LINK42_CONFIG_DIR'])\n"
         "config.mkdir(parents=True)\n"
         "(config / 'initial-admin-password').write_text('username=pmman\\npassword=file-password\\n')\n"
-        "Path(os.environ['TEST_CAPTURED']).write_text(json.dumps(dict(os.environ)))\n"
+        "Path(os.environ['TEST_CAPTURED']).write_text(json.dumps({**os.environ, '_cwd': os.getcwd()}))\n"
         "print('Controller started; no password in logs')\n"
     )
     fake_uvicorn.chmod(0o700)
@@ -222,7 +220,9 @@ wait_for_api() {
 }
 curl() {
   "$PYTHON_BIN" -c 'import json,sys
-assert json.loads(sys.argv[-1]) == {"username":"pmman","password":"file-password"}
+assert sys.argv[-2:] == ["--data-binary","@-"]
+assert all("file-password" not in arg for arg in sys.argv)
+assert json.load(sys.stdin) == {"username":"pmman","password":"file-password"}
 print(json.dumps({"token":"login-ok"}))' "$@"
 }
 api() { [[ "$WEB_TOKEN" == "login-ok" ]] || return 24; return 23; }
@@ -232,6 +232,8 @@ main
         script, code, tmp_path, UVICORN_BIN=fake_uvicorn, TEST_CAPTURED=captured,
         LINK42_REAL_LOCAL_ENDPOINT="192.0.2.1", LINK42_REAL_REMOTE_ENDPOINT="192.0.2.2",
         LINK42_REAL_REMOTE_AGENT_URL="http://controller.example",
+        LINK42_REAL_REMOTE_SSH="test-lab.invalid", LINK42_LAB_ISOLATED=1,
+        LINK42_AGENT_TOKEN="test-only-inherited-node", LINK42_MASTER_KEY="test-only-inherited-key",
     )
     assert result.returncode == 23, result.stderr
     controller_env = json.loads(captured.read_text())
@@ -239,6 +241,9 @@ main
     assert controller_env["LINK42_DATABASE_URL"] == f"sqlite:///{run_dir}/link42.db"
     assert controller_env["LINK42_CONFIG_DIR"] == str(run_dir / "controller-config")
     assert controller_env["LINK42_MASTER_KEY_FILE"] == str(run_dir / "controller-config/master.key")
+    assert controller_env["_cwd"] == str(run_dir)
+    assert "LINK42_AGENT_TOKEN" not in controller_env
+    assert "LINK42_MASTER_KEY" not in controller_env
     assert stat.S_IMODE(run_dir.stat().st_mode) == 0o700
 
 
@@ -281,3 +286,189 @@ def test_test_controller_payloads_escape_json_values(tmp_path, script):
     assert login == {"username": "pmman", "password": value}
     assert node["name"] == node["hostname"] == value
     assert node["endpoint_ips"] == [value]
+
+
+@pytest.mark.runs_artifact
+@pytest.mark.parametrize("script", [
+    "scripts/smoke-real-local.sh", "scripts/real-e2e/up.sh",
+    "scripts/real-e2e/down.sh", "scripts/real-e2e/status.sh",
+])
+def test_lab_requires_explicit_isolation_before_operations(tmp_path, script):
+    result = shell(
+        script, """
+lab_ssh() { echo unexpected; return 1; }
+create_lab_run() { echo unexpected; return 1; }
+open_real_run() { echo unexpected; return 1; }
+main
+""", tmp_path,
+    )
+    assert result.returncode != 0
+    assert "LINK42_LAB_ISOLATED=1" in result.stderr
+    assert "unexpected" not in result.stdout
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.runs_artifact
+def test_lab_env_reads_only_literal_fields_and_respects_environment(tmp_path):
+    marker = tmp_path / "unexpected"
+    value = f"$(touch {marker})"
+    config = tmp_path / "lab.env"
+    config.write_text(f'LINK42_REAL_LOCAL_NODE_NAME="{value}"\nLINK42_REAL_PORT=8001\n')
+    config.chmod(0o600)
+    result = shell(
+        "scripts/real-e2e/up.sh", 'printf "%s\\n%s" "$LOCAL_NODE_NAME" "$PORT"', tmp_path,
+        LINK42_REAL_ENV_FILE=config, LINK42_REAL_PORT="8002",
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == [value, "8002"]
+    assert not marker.exists()
+
+    config.write_text(f"touch {marker}\n")
+    rejected = shell("scripts/real-e2e/up.sh", ":", tmp_path, LINK42_REAL_ENV_FILE=config)
+    assert rejected.returncode != 0
+    assert not marker.exists()
+
+
+@pytest.mark.runs_artifact
+@pytest.mark.parametrize("kind", ["symlink", "public", "hardlink", "missing"])
+def test_lab_env_rejects_unsafe_private_files(tmp_path, kind):
+    config = tmp_path / "lab.env"
+    real = tmp_path / "other.env"
+    real.write_text("LINK42_REAL_PORT=8010\n")
+    real.chmod(0o600)
+    if kind == "symlink":
+        config.symlink_to(real)
+    elif kind == "hardlink":
+        config.hardlink_to(real)
+    elif kind == "public":
+        config.write_text(real.read_text())
+        config.chmod(0o644)
+    result = shell("scripts/real-e2e/up.sh", ":", tmp_path, LINK42_REAL_ENV_FILE=config)
+    assert result.returncode != 0
+    assert "0600" in result.stderr
+
+
+@pytest.mark.runs_artifact
+@pytest.mark.parametrize("destination", ["", "-example", "lab echo", "lab\naddress", "lab;true"])
+def test_real_lab_rejects_invalid_ssh_destination(tmp_path, destination):
+    result = shell(
+        "scripts/real-e2e/up.sh", "validate_real_lab", tmp_path,
+        LINK42_LAB_ISOLATED=1, LINK42_REAL_REMOTE_SSH=destination,
+    )
+    assert result.returncode != 0
+    assert "LINK42_REAL_REMOTE_SSH" in result.stderr
+
+
+@pytest.mark.runs_artifact
+def test_lab_start_preserves_existing_marked_directory(tmp_path):
+    directory = marked_run(tmp_path)
+    sentinel = directory / "link42.db"
+    sentinel.write_bytes(b"preexisting data")
+    directory.chmod(0o750)
+    result = shell(
+        "scripts/real-e2e/up.sh", "require_lab; create_lab_run", tmp_path,
+        LINK42_LAB_ISOLATED=1, UVICORN_BIN=sys.executable,
+    )
+    assert result.returncode != 0
+    assert sentinel.read_bytes() == b"preexisting data"
+    assert stat.S_IMODE(directory.stat().st_mode) == 0o750
+
+
+@pytest.mark.runs_artifact
+@pytest.mark.parametrize("foreign_file", [False, True])
+def test_lab_removes_only_its_own_controller_artifacts(tmp_path, foreign_file):
+    result = shell(
+        "scripts/smoke-real-local.sh", r'''
+require_lab
+create_lab_run
+mkdir -p "$RUN_DIR/controller-config/branding"
+touch "$DB_PATH" "$RUN_DIR/.link42.db.startup.lock" "$RUN_DIR/controller-config/master.key"
+touch "$RUN_DIR/controller-config/branding/.logo.lock" "$RUN_DIR/controller-config/branding/logo.webp"
+if [[ "$TEST_FOREIGN_FILE" == 1 ]]; then touch "$RUN_DIR/user-snapshot"; fi
+remove_lab_files
+''', tmp_path, LINK42_LAB_ISOLATED=1, UVICORN_BIN=sys.executable, TEST_FOREIGN_FILE=int(foreign_file),
+    )
+    directory = tmp_path / "smoke-run"
+    if foreign_file:
+        assert result.returncode != 0
+        assert (directory / "user-snapshot").exists()
+        assert (directory / "link42.db").exists()
+        assert (directory / "controller-config/master.key").exists()
+    else:
+        assert result.returncode == 0, result.stderr
+        assert not directory.exists()
+
+
+@pytest.mark.runs_artifact
+def test_lab_detects_change_of_cleanup_targets_before_any_side_effect(tmp_path):
+    result = shell(
+        "scripts/real-e2e/down.sh", r'''
+validate_real_lab
+create_lab_run
+lab_targets > "$RUN_DIR/targets"
+lab_ssh() { echo unexpected; return 1; }
+stop_recorded_pid() { echo unexpected; return 1; }
+cleanup_local_iface() { echo unexpected; return 1; }
+LOCAL_WG_IFACES=l42extra
+main
+''', tmp_path, LINK42_LAB_ISOLATED=1, LINK42_REAL_REMOTE_SSH="lab.invalid", UVICORN_BIN=sys.executable,
+    )
+    assert result.returncode != 0
+    assert "cleanup targets changed" in result.stderr
+    assert "unexpected" not in result.stdout
+    assert (tmp_path / "real-run" / "targets").is_file()
+
+
+@pytest.mark.runs_artifact
+def test_lab_rejects_stale_pid_even_if_the_number_is_valid(tmp_path):
+    result = shell(
+        "scripts/real-e2e/down.sh", r'''
+lab_owns_pid() { return 1; }
+kill() { echo unexpected; }
+stop_pid "$$" controller
+''', tmp_path,
+    )
+    assert result.returncode != 0
+    assert "outside this lab run" in result.stderr
+    assert "unexpected" not in result.stdout
+
+
+@pytest.mark.runs_artifact
+def test_lab_auth_and_body_reach_curl_over_private_streams(tmp_path):
+    result = shell(
+        "scripts/smoke-real-local.sh", r'''
+curl() {
+  "$PYTHON_BIN" -c 'import sys
+args = sys.argv[1:]
+assert args[0] == "-q" and "--noproxy" in args
+assert all("sample-secret" not in arg for arg in args)
+assert args[args.index("--data-binary")+1] == "@-"
+header = args[args.index("-H")+1]
+assert header.startswith("@/")
+with open(header[1:]) as stream:
+    assert stream.read() == "authorization: Bearer sample-secret-header\n"
+assert sys.stdin.read() == "sample-secret-body"
+print("ok")' "$@"
+}
+WEB_TOKEN="sample-secret-header"
+api POST /api/test "sample-secret-body"
+''', tmp_path,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "ok"
+    assert "sample-secret" not in result.stderr
+
+
+@pytest.mark.runs_artifact
+def test_smoke_wireguard_json_reads_key_material_from_standard_input(tmp_path):
+    result = shell(
+        "scripts/smoke-real-local.sh", r'''
+printf %s "$TEST_VALUE" | config_json l42smokea 10.42.10.1/32 51881
+printf %s "$TEST_VALUE" | peer_json node-b public 127.0.10.2 51882 10.42.10.2/32
+''', tmp_path, TEST_VALUE="sample-key+/",
+    )
+    assert result.returncode == 0, result.stderr
+    config, peer = map(json.loads, result.stdout.splitlines())
+    assert config["private_key"] == peer["preshared_key"] == "sample-key+/"
+    assert config["name"] == "l42smokea"
+    assert peer["endpoint_port"] == 51882

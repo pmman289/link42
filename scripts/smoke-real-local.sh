@@ -1,16 +1,19 @@
 #!/usr/bin/env bash
-set -euo pipefail
+set +x +a
+set -euf -o pipefail
 umask 077
 
-# 在本机搭建真实 Link42 主控 + 两个 Agent + 两条本机 WireGuard 接口的冒烟测试。
-# 只操作 l42smoke* 前缀接口和配置文件；会使用真实 /etc/wireguard 和 wg-quick。
-
+# 在一次性 Linux 实验机内验证主控、两个 Agent 和两条专用 WireGuard 接口。
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-PYTHON_BIN="${PYTHON_BIN:-"$ROOT_DIR/.venv/bin/python"}"
-UVICORN_BIN="${UVICORN_BIN:-"$ROOT_DIR/.venv/bin/uvicorn"}"
+# shellcheck source=scripts/real-e2e/lab.sh
+source "$ROOT_DIR/scripts/real-e2e/lab.sh"
+# shellcheck source=scripts/real-e2e/cleanup.sh
+source "$LAB_DIR/cleanup.sh"
+
 HOST="${LINK42_SMOKE_HOST:-127.0.0.1}"
 PORT="${LINK42_SMOKE_PORT:-18042}"
 BASE_URL="http://$HOST:$PORT"
+if [[ "$HOST" == *:* ]]; then BASE_URL="http://[$HOST]:$PORT"; fi
 RUN_DIR="${LINK42_SMOKE_RUN_DIR:-/tmp/link42-real-smoke}"
 DB_PATH="${LINK42_SMOKE_DB:-$RUN_DIR/link42.db}"
 RUN_MARKER="$RUN_DIR/.link42-real-smoke"
@@ -23,293 +26,150 @@ PORT_A="${LINK42_SMOKE_PORT_A:-51881}"
 PORT_B="${LINK42_SMOKE_PORT_B:-51882}"
 ADDR_A="${LINK42_SMOKE_ADDR_A:-10.42.10.1/32}"
 ADDR_B="${LINK42_SMOKE_ADDR_B:-10.42.10.2/32}"
-PING_A="${ADDR_A%%/*}"
-PING_B="${ADDR_B%%/*}"
-PIDS=()
+INTERFACES_RESERVED=0
 
-# 这些值会拼入 /etc/wireguard 路径和 systemd 实例名，只接受合法接口名。
 validate_iface_name() {
-  local iface="$1"
-  [[ "$iface" =~ ^l42smoke[A-Za-z0-9_-]{0,7}$ ]] || {
-    echo "invalid smoke interface name: $iface" >&2
-    exit 1
-  }
+  [[ "$1" =~ ^l42smoke[A-Za-z0-9_-]{0,7}$ ]] || fail "invalid smoke interface name"
 }
 
-# 检查冒烟测试依赖命令。
-require_command() {
-  if ! command -v "$1" >/dev/null 2>&1; then
-    echo "missing required command: $1" >&2
-    exit 1
-  fi
+validate_smoke_lab() {
+  require_lab
+  [[ "$(id -u)" == 0 ]] || fail "local smoke requires root in an isolated lab"
+  require curl
+  require wg
+  require wg-quick
+  require ip
+  require ping
+  require systemctl
+  validate_iface_name "$IFACE_A"
+  validate_iface_name "$IFACE_B"
+  [[ "$IFACE_A" != "$IFACE_B" ]] || fail "smoke interfaces must be distinct"
+  [[ "$WG_DIR" == /* && "$WG_DIR" != / && "$WG_DIR" == "$(realpath -m -- "$WG_DIR")" ]] ||
+    fail "expected an absolute WireGuard directory without symlinks"
+  "$PYTHON_BIN" - "$HOST" "$NODE_A_ENDPOINT" "$NODE_B_ENDPOINT" "$ADDR_A" "$ADDR_B" "$PORT_A" "$PORT_B" <<'PY'
+from ipaddress import ip_address, ip_interface
+import sys
+
+try:
+    loopback = [ip_address(value) for value in sys.argv[1:4]]
+    addresses = [ip_interface(value) for value in sys.argv[4:6]]
+    ports = [int(value) for value in sys.argv[6:8]]
+except ValueError:
+    raise SystemExit("invalid smoke address or port")
+if any(not addr.is_loopback or "%" in str(addr) for addr in loopback):
+    raise SystemExit("smoke controller and endpoints must use loopback addresses")
+if any(not addr.ip.is_private or addr.ip.is_unspecified or addr.ip.is_multicast or
+       addr.ip.is_loopback or addr.ip.is_link_local or addr.ip.is_reserved or
+       addr.network.num_addresses != 1 or "%" in str(addr) for addr in addresses):
+    raise SystemExit("use individual private smoke addresses with /32 or /128 prefixes")
+if addresses[0] == addresses[1] or ports[0] == ports[1] or not all(1 <= port <= 65535 for port in ports):
+    raise SystemExit("use separate tunnel addresses and valid, distinct UDP ports")
+PY
 }
 
-# 清理冒烟测试使用的 WireGuard 接口。
 cleanup_interface() {
-  local iface="$1"
-  wg-quick down "$iface" >/dev/null 2>&1 || true
-  ip link delete "$iface" >/dev/null 2>&1 || true
-  systemctl disable --now "wg-quick@$iface.service" >/dev/null 2>&1 || true
-  rm -f "$WG_DIR/$iface.conf"
-  rm -f "$WG_DIR/$iface.conf".link42-backup-*
+  validate_iface_name "$1"
+  lab_clean_wg "$1" "$WG_DIR"
 }
 
-# 清理冒烟测试启动的进程和临时资源。
 cleanup() {
-  set +e
-  for pid in "${PIDS[@]}"; do
-    kill "$pid" >/dev/null 2>&1 || true
-  done
-  sleep 1
-  for pid in "${PIDS[@]}"; do
-    kill -9 "$pid" >/dev/null 2>&1 || true
-  done
-  cleanup_interface "$IFACE_A"
-  cleanup_interface "$IFACE_B"
-  if [[ -f "$RUN_MARKER" && ! -L "$RUN_MARKER" ]]; then
-    rm -rf "$RUN_DIR"
+  local result="$?" failed=0
+  lab_owned_run || fail "refusing to clean an unowned smoke run"
+  stop_recorded_pid "$RUN_DIR/agent-a.pid" agent-a || failed=1
+  stop_recorded_pid "$RUN_DIR/agent-b.pid" agent-b || failed=1
+  stop_recorded_pid "$RUN_DIR/controller.pid" controller || failed=1
+  ((failed == 0)) || fail "smoke process cleanup incomplete, preserving run directory"
+  if ((INTERFACES_RESERVED)); then
+    cleanup_interface "$IFACE_A" || failed=1
+    cleanup_interface "$IFACE_B" || failed=1
   fi
-  rm -f "$DB_PATH"
+  ((failed == 0)) || fail "smoke interface cleanup incomplete, preserving run directory"
+  remove_lab_files || fail "smoke file cleanup incomplete"
+  return "$result"
 }
 
-# JSON values are encoded as data, including quotes, backslashes and newlines.
-login_json() {
-  "$PYTHON_BIN" -c 'import json,sys; print(json.dumps({"username":"pmman", "password":sys.argv[1]}))' "$1"
-}
-
-node_json() {
-  "$PYTHON_BIN" -c 'import json,sys; name,endpoint=sys.argv[1:]; print(json.dumps({"name":name, "hostname":name, "management_ip":endpoint, "public_ip":endpoint, "endpoint_ips":[endpoint]}))' "$1" "$2"
-}
-
-# 从 JSON 标准输入中读取指定字段。
-json_get() {
-  "$PYTHON_BIN" -c 'import json,sys; data=json.load(sys.stdin); path=sys.argv[1].split("."); value=data
-for key in path:
-    value = value[int(key)] if isinstance(value, list) else value[key]
-print(value)' "$1"
-}
-
-# 以已登录 token 调用测试主控 API。
-api() {
-  local method="$1"
-  local path="$2"
-  local body="${3:-}"
-  if [[ -n "$body" ]]; then
-    curl -fsS -X "$method" "$BASE_URL$path" \
-      -H "authorization: Bearer $WEB_TOKEN" \
-      -H "content-type: application/json" \
-      -d "$body"
-  else
-    curl -fsS -X "$method" "$BASE_URL$path" \
-      -H "authorization: Bearer $WEB_TOKEN"
-  fi
-}
-
-# 等待测试主控健康检查通过。
-wait_for_api() {
-  for _ in $(seq 1 80); do
-    if curl -fsS "$BASE_URL/api/health" >/dev/null 2>&1; then
-      return 0
-    fi
-    sleep 0.25
-  done
-  echo "API did not become healthy" >&2
-  tail -120 "$RUN_DIR/api.log" >&2 || true
-  return 1
-}
-
-# 等待指定类型任务成功达到目标数量。
 wait_for_task_type() {
-  local task_type="$1"
-  local expected_count="$2"
-  for _ in $(seq 1 120); do
-    local count
+  local task_type="$1" expected_count="$2" count attempt
+  for ((attempt=0; attempt<120; attempt++)); do
     count="$("$PYTHON_BIN" - "$DB_PATH" "$task_type" <<'PY'
+from pathlib import Path
 import sqlite3
 import sys
 
-db_path, task_type = sys.argv[1], sys.argv[2]
-conn = sqlite3.connect(db_path)
+conn = sqlite3.connect(Path(sys.argv[1]).as_uri() + "?mode=ro", uri=True)
 print(conn.execute(
     "select count(*) from agent_tasks where type = ? and status = 'succeeded'",
-    (task_type,),
+    (sys.argv[2],),
 ).fetchone()[0])
 PY
 )"
-    if [[ "$count" -ge "$expected_count" ]]; then
-      return 0
-    fi
+    if [[ "$count" -ge "$expected_count" ]]; then return 0; fi
     sleep 0.5
   done
-  echo "timed out waiting for $expected_count succeeded $task_type tasks" >&2
-  "$PYTHON_BIN" - "$DB_PATH" <<'PY' >&2
-import sqlite3
-import sys
-
-conn = sqlite3.connect(sys.argv[1])
-for row in conn.execute("select id, node_id, type, status, result from agent_tasks order by id"):
-    print(row)
-PY
-  return 1
+  fail "timed out waiting for $expected_count succeeded $task_type tasks"
 }
 
-# 等待指定数量的测试节点上线。
-wait_for_node_count_online() {
-  for _ in $(seq 1 80); do
-    local online
-    online="$(api GET /api/nodes | "$PYTHON_BIN" -c 'import json,sys; print(sum(1 for n in json.load(sys.stdin) if n["status"] == "online"))')"
-    if [[ "$online" -ge 2 ]]; then
-      return 0
-    fi
-    sleep 0.5
-  done
-  echo "timed out waiting for two online nodes" >&2
-  api GET /api/nodes >&2 || true
-  return 1
+# 私钥与预共享密钥走标准输入，不出现在 Python 或 curl 的参数中。
+config_json() {
+  "$PYTHON_BIN" -c 'import json,sys
+print(json.dumps({
+    "name": sys.argv[1], "tunnel_ips": [sys.argv[2]], "listen_port": int(sys.argv[3]),
+    "private_key": sys.stdin.read(), "mtu": 1420, "table_name": None,
+}))' "$1" "$2" "$3"
 }
 
-# 创建冒烟测试使用的一对 WireGuard 配置。
+peer_json() {
+  "$PYTHON_BIN" -c 'import json,sys
+print(json.dumps({
+    "name": sys.argv[1], "public_key": sys.argv[2], "preshared_key": sys.stdin.read(),
+    "endpoint_host": sys.argv[3], "endpoint_port": int(sys.argv[4]),
+    "allowed_ips": [sys.argv[5]], "persistent_keepalive": 1,
+}))' "$1" "$2" "$3" "$4" "$5"
+}
+
 create_config_pair() {
-  local private_a public_a private_b public_b psk
+  local private_a public_a private_b public_b psk payload
   private_a="$(wg genkey)"
   public_a="$(printf '%s' "$private_a" | wg pubkey)"
   private_b="$(wg genkey)"
   public_b="$(printf '%s' "$private_b" | wg pubkey)"
   psk="$(wg genpsk)"
 
-  local config_a config_b iface_a_id iface_b_id
-  config_a="$(api POST /api/nodes/"$NODE_A_ID"/wireguard/configs "$(
-    "$PYTHON_BIN" -c 'import json,sys; print(json.dumps({
-      "name": sys.argv[1],
-      "tunnel_ips": [sys.argv[2]],
-      "listen_port": int(sys.argv[3]),
-      "private_key": sys.argv[4],
-      "mtu": 1420,
-      "table_name": None,
-    }))' "$IFACE_A" "$ADDR_A" "$PORT_A" "$private_a"
-  )")"
-  iface_a_id="$(printf '%s' "$config_a" | json_get id)"
-  config_b="$(api POST /api/nodes/"$NODE_B_ID"/wireguard/configs "$(
-    "$PYTHON_BIN" -c 'import json,sys; print(json.dumps({
-      "name": sys.argv[1],
-      "tunnel_ips": [sys.argv[2]],
-      "listen_port": int(sys.argv[3]),
-      "private_key": sys.argv[4],
-      "mtu": 1420,
-      "table_name": None,
-    }))' "$IFACE_B" "$ADDR_B" "$PORT_B" "$private_b"
-  )")"
-  iface_b_id="$(printf '%s' "$config_b" | json_get id)"
+  payload="$(printf '%s' "$private_a" | config_json "$IFACE_A" "$ADDR_A" "$PORT_A")"
+  IFACE_A_ID="$(api POST "/api/nodes/$NODE_A_ID/wireguard/configs" "$payload" | json_get id)"
+  payload="$(printf '%s' "$private_b" | config_json "$IFACE_B" "$ADDR_B" "$PORT_B")"
+  IFACE_B_ID="$(api POST "/api/nodes/$NODE_B_ID/wireguard/configs" "$payload" | json_get id)"
 
-  api PUT /api/wireguard/configs/"$iface_a_id"/peer "$(
-    "$PYTHON_BIN" -c 'import json,sys; print(json.dumps({
-      "name": "node-b",
-      "public_key": sys.argv[1],
-      "preshared_key": sys.argv[2],
-      "endpoint_host": sys.argv[3],
-      "endpoint_port": int(sys.argv[4]),
-      "allowed_ips": [sys.argv[5]],
-      "persistent_keepalive": 1,
-    }))' "$public_b" "$psk" "$NODE_B_ENDPOINT" "$PORT_B" "$ADDR_B"
-  )" >/dev/null
-  api PUT /api/wireguard/configs/"$iface_b_id"/peer "$(
-    "$PYTHON_BIN" -c 'import json,sys; print(json.dumps({
-      "name": "node-a",
-      "public_key": sys.argv[1],
-      "preshared_key": sys.argv[2],
-      "endpoint_host": sys.argv[3],
-      "endpoint_port": int(sys.argv[4]),
-      "allowed_ips": [sys.argv[5]],
-      "persistent_keepalive": 1,
-    }))' "$public_a" "$psk" "$NODE_A_ENDPOINT" "$PORT_A" "$ADDR_A"
-  )" >/dev/null
-
-  IFACE_A_ID="$iface_a_id"
-  IFACE_B_ID="$iface_b_id"
+  payload="$(printf '%s' "$psk" | peer_json node-b "$public_b" "$NODE_B_ENDPOINT" "$PORT_B" "$ADDR_B")"
+  api PUT "/api/wireguard/configs/$IFACE_A_ID/peer" "$payload" >/dev/null
+  payload="$(printf '%s' "$psk" | peer_json node-a "$public_a" "$NODE_A_ENDPOINT" "$PORT_A" "$ADDR_A")"
+  api PUT "/api/wireguard/configs/$IFACE_B_ID/peer" "$payload" >/dev/null
 }
 
-# 生成并确认指定接口的部署计划。
 confirm_plan() {
-  local iface_id="$1"
-  local plan plan_id
-  plan="$(api POST /api/wireguard/configs/"$iface_id"/plan-apply)"
-  plan_id="$(printf '%s' "$plan" | json_get id)"
-  api POST /api/change-plans/"$plan_id"/confirm >/dev/null
+  local plan_id
+  plan_id="$(api POST "/api/wireguard/configs/$1/plan-apply" | json_get id)"
+  api POST "/api/change-plans/$plan_id/confirm" >/dev/null
 }
 
-# 请求停止指定测试接口。
-stop_iface() {
-  api POST /api/wireguard/configs/"$1"/stop >/dev/null || true
+start_smoke_agent() {
+  local role="$1" node_id="$2" token="$3"
+  LINK42_LAB_PROCESS="$RUN_ID:$role" \
+    LINK42_SERVER_URL="$BASE_URL" LINK42_NODE_ID="$node_id" LINK42_AGENT_TOKEN="$token" \
+    PYTHONPATH="$ROOT_DIR/apps/agent:$ROOT_DIR/packages" \
+    LINK42_WIREGUARD_DIR="$WG_DIR" LINK42_AGENT_DRY_RUN=0 LINK42_POLL_INTERVAL=5 \
+    "$PYTHON_BIN" -m link42_agent.main > "$RUN_DIR/$role.log" 2>&1 &
+  printf '%s\n' "$!" > "$RUN_DIR/$role.pid"
 }
 
-# 删除指定测试接口记录。
-delete_iface() {
-  api DELETE /api/wireguard/configs/"$1" >/dev/null || true
-}
-
-# 执行脚本主流程。
 main() {
-  if [[ "$(id -u)" != "0" ]]; then
-    echo "real local smoke test must run as root because wg-quick changes host networking" >&2
-    exit 1
-  fi
-  require_command curl
-  require_command wg
-  require_command wg-quick
-  require_command ip
-  require_command systemctl
-  require_command realpath
-  validate_iface_name "$IFACE_A"
-  validate_iface_name "$IFACE_B"
-
-  mkdir -p "$RUN_DIR"
-  [[ ! -L "$RUN_DIR" ]] || {
-    echo "smoke run directory must not be a symbolic link: $RUN_DIR" >&2
-    exit 1
-  }
-  chmod 0700 "$RUN_DIR"
-  if [[ -e "$RUN_MARKER" && ( ! -f "$RUN_MARKER" || -L "$RUN_MARKER" ) ]]; then
-    echo "unsafe smoke run directory marker: $RUN_MARKER" >&2
-    exit 1
-  fi
-  if [[ ! -f "$RUN_MARKER" ]]; then
-    if [[ -n "$(find "$RUN_DIR" -mindepth 1 -maxdepth 1 -print -quit)" ]]; then
-      echo "refusing to reuse non-empty unmarked smoke run directory: $RUN_DIR" >&2
-      exit 1
-    fi
-    printf 'Link42 real smoke run directory\n' > "$RUN_MARKER"
-    chmod 0600 "$RUN_MARKER"
-  fi
-  local run_root db_root
-  run_root="$(realpath -m "$RUN_DIR")"
-  db_root="$(realpath -m "$DB_PATH")"
-  if [[ "$db_root" != "$run_root"/* ]]; then
-    echo "smoke database path must stay inside run directory: $DB_PATH" >&2
-    exit 1
-  fi
-  rm -f "$DB_PATH" "$RUN_DIR"/*.log
+  lab_arguments "$@"
+  validate_smoke_lab
+  create_lab_run
   trap cleanup EXIT
-
-  cleanup_interface "$IFACE_A"
-  cleanup_interface "$IFACE_B"
-
-  LINK42_DATABASE_URL="sqlite:///$DB_PATH" \
-    LINK42_CONFIG_DIR="$RUN_DIR/controller-config" \
-    LINK42_MASTER_KEY_FILE="$RUN_DIR/controller-config/master.key" \
-    LINK42_WEB_DIST_DIR="$ROOT_DIR/apps/web/dist" \
-    PYTHONPATH="$ROOT_DIR/apps/api:$ROOT_DIR/packages" \
-    "$UVICORN_BIN" link42_api.main:app --host "$HOST" --port "$PORT" --proxy-headers --timeout-keep-alive 65 --no-access-log \
-    > "$RUN_DIR/api.log" 2>&1 &
-  PIDS+=("$!")
+  start_controller
   wait_for_api
-
-  local password
-  password="$(sed -n 's/^password=//p' "$RUN_DIR/controller-config/initial-admin-password")"
-  [[ -n "$password" ]] || { echo "initial password file is empty" >&2; return 1; }
-  WEB_TOKEN="$(curl -fsS -X POST "$BASE_URL/api/auth/login" \
-    -H "content-type: application/json" \
-    --data-binary "$(login_json "$password")" | json_get token)"
-
+  lab_login
   local node_a node_b token_a token_b
   node_a="$(api POST /api/nodes "$(node_json smoke-node-a "$NODE_A_ENDPOINT")")"
   node_b="$(api POST /api/nodes "$(node_json smoke-node-b "$NODE_B_ENDPOINT")")"
@@ -318,34 +178,29 @@ main() {
   token_a="$(printf '%s' "$node_a" | json_get agent_token)"
   token_b="$(printf '%s' "$node_b" | json_get agent_token)"
 
-  LINK42_SERVER_URL="$BASE_URL" LINK42_NODE_ID="$NODE_A_ID" LINK42_AGENT_TOKEN="$token_a" \
-    PYTHONPATH="$ROOT_DIR/apps/agent:$ROOT_DIR/packages" \
-    LINK42_WIREGUARD_DIR="$WG_DIR" LINK42_AGENT_DRY_RUN=0 LINK42_POLL_INTERVAL=1 \
-    "$PYTHON_BIN" -m link42_agent.main > "$RUN_DIR/agent-a.log" 2>&1 &
-  PIDS+=("$!")
-  LINK42_SERVER_URL="$BASE_URL" LINK42_NODE_ID="$NODE_B_ID" LINK42_AGENT_TOKEN="$token_b" \
-    PYTHONPATH="$ROOT_DIR/apps/agent:$ROOT_DIR/packages" \
-    LINK42_WIREGUARD_DIR="$WG_DIR" LINK42_AGENT_DRY_RUN=0 LINK42_POLL_INTERVAL=1 \
-    "$PYTHON_BIN" -m link42_agent.main > "$RUN_DIR/agent-b.log" 2>&1 &
-  PIDS+=("$!")
-
-  wait_for_node_count_online
+  lab_unused_wg "$IFACE_A" "$WG_DIR"
+  lab_unused_wg "$IFACE_B" "$WG_DIR"
+  start_smoke_agent agent-a "$NODE_A_ID" "$token_a"
+  start_smoke_agent agent-b "$NODE_B_ID" "$token_b"
+  wait_for_nodes_online
   create_config_pair
+  INTERFACES_RESERVED=1
   confirm_plan "$IFACE_A_ID"
   confirm_plan "$IFACE_B_ID"
   wait_for_task_type wireguard.apply_config 2
 
-  ping -c 1 -W 2 "$PING_A" >/dev/null
-  ping -c 1 -W 2 "$PING_B" >/dev/null
+  ping -c 1 -W 2 "${ADDR_A%%/*}" >/dev/null
+  ping -c 1 -W 2 "${ADDR_B%%/*}" >/dev/null
 
-  stop_iface "$IFACE_A_ID"
-  stop_iface "$IFACE_B_ID"
+  api POST "/api/wireguard/configs/$IFACE_A_ID/stop" >/dev/null
+  api POST "/api/wireguard/configs/$IFACE_B_ID/stop" >/dev/null
   wait_for_task_type wireguard.stop_interface 2
-
-  delete_iface "$IFACE_A_ID"
-  delete_iface "$IFACE_B_ID"
+  api DELETE "/api/wireguard/configs/$IFACE_A_ID" >/dev/null
+  api DELETE "/api/wireguard/configs/$IFACE_B_ID" >/dev/null
   wait_for_task_type wireguard.delete_config 2
 
+  trap - EXIT
+  cleanup
   echo "real local smoke test passed: nodes=$NODE_A_ID,$NODE_B_ID interfaces=$IFACE_A,$IFACE_B"
 }
 
