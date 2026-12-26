@@ -25,7 +25,7 @@ def confirm(browser, path):
     return ref
 
 
-def prepare(browser, *, compatible=True):
+def prepare(browser, *, compatible=True, stopped=False):
     agent = register(browser, capabilities=[WIREGUARD_SAFE_RENAME] if compatible else [])
     item = browser.post("/api/nodes/1/wireguard/configs", json={
         "name": "wg0", "tunnel_ips": ["10.0.0.1/32"], "private_key": "test-private",
@@ -35,8 +35,24 @@ def prepare(browser, *, compatible=True):
     confirm(browser, path)
     task, = poll(browser, agent)
     report(browser, agent, task, "succeeded")
+    if stopped:
+        browser.post(f"{path}/stop").raise_for_status()
+        stop, = poll(browser, agent)
+        report(browser, agent, stop, "succeeded")
+        assert browser.get(path).json()["runtime_status"] == "stopped"
     browser.patch(path, json={"name": "wg1", "mtu": 1400}).raise_for_status()
     return agent, path, confirm(browser, path)
+
+
+def test_manual_start_cannot_target_the_old_name_after_confirmation(browser):
+    agent, path, _ = prepare(browser, stopped=True)
+    assert browser.post(f"{path}/start").status_code == 409
+    task, = poll(browser, agent)
+    assert task["type"] == WIREGUARD_TASKS.apply_config
+    assert browser.post(f"{path}/start").status_code == 409
+    report(browser, agent, task, "succeeded", rename_cleanup={"confirmed": True, "previous_interface_name": "wg0"})
+    assert browser.get(path).json()["runtime_status"] == "running"
+    assert not poll(browser, agent)
 
 
 @pytest.mark.parametrize("outcome", ["success", "failed", "wrong", "missing"])

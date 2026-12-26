@@ -37,6 +37,7 @@ from ..wireguard_tasks import (
     cancel_draft_interface_change_plans,
     cancel_pending_interface_deployment_tasks,
     enqueue_interface_task_once,
+    has_active_interface_task,
     queue_interface_stop,
     require_stopped_for_delete,
 )
@@ -236,11 +237,14 @@ def start_interface(interface_id: PathId, db: Session = Depends(get_db)) -> mode
     node = require_online_node(db, interface.node_id)
     require_individual_config(interface)
     require_not_stopping(db, interface)
+    driver = connection_driver_for_interface(interface)
+    if has_active_interface_task(db, interface_id, driver.tasks.apply_config):
+        # 部署负责启动。此时按旧部署名排队会在改名完成后重新拉起已删除的设备。
+        raise HTTPException(status_code=409, detail="a deployment is already active for this interface")
     if not interface.deployed_config and not node_uses_openwrt_uci(node):
         raise HTTPException(status_code=400, detail="wireguard config must be deployed before start")
     if interface.runtime_status in ["running", "starting"]:
         return interface
-    driver = connection_driver_for_interface(interface)
     if enqueue_interface_task_once(db, interface, driver.tasks.start, {"interface_name": active_interface_name(interface)}):
         interface.runtime_status = "starting"
     db.commit()
