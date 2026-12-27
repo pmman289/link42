@@ -107,7 +107,9 @@ def test_globe_animation_and_static_fallback(panel):
     page.get_by_role("button", name="退出登录").click()
     layer = page.locator(".networkGlobe canvas:last-child")
     expect(layer).to_be_visible()
-    page.wait_for_function("document.querySelector('.networkGlobe canvas').width > 300")
+    # 首次测量时由 ResizeObserver 写入尺寸。等待属性出现，避免 WebKit 在严格 CSP 下执行字符串。
+    width = page.locator(".networkGlobe canvas:first-child[width]").get_attribute("width")
+    assert int(width or 0) > 300
 
     def changes():
         return layer.evaluate("""async canvas => {
