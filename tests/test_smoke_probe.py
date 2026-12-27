@@ -61,18 +61,21 @@ verify_peer_traffic l42smokea peer $'peer\t1000\t2000'
     assert (result.returncode == 0) == valid, result.stderr
 
 
-@pytest.mark.parametrize("failure", ["add", "move", "ping", "none"])
+@pytest.mark.parametrize("failure", ["add", "move", "ping", "reverse_ping", "none"])
 def test_probe_only_returns_devices_and_namespaces_it_claimed(tmp_path, failure):
+    actions = tmp_path / "cleanup.log"
     result = shell(
         SMOKE, r'''
+# 探测失败时 EXIT 陷阱可能继承 ping 的 >/dev/null。独立记录清理动作及顺序。
+exec 3>"$ACTIONS"
 ip() {
   case "$*" in
     "netns add l42-run") [[ "$FAILURE" != add ]] ;;
     "link set dev l42smokeb netns l42-run") [[ "$FAILURE" != move ]] ;;
-    "-n l42-run link set dev l42smokeb netns $$") echo restored ;;
-    "netns del l42-run") echo released ;;
+    "-n l42-run link set dev l42smokeb netns $$") echo restored >&3 ;;
+    "netns del l42-run") echo released >&3 ;;
     "netns exec l42-run wg show l42smokeb transfer") printf 'peer-a\t1\t1\n' ;;
-    "netns exec l42-run ping "*) echo reply >&2 ;;
+    "netns exec l42-run ping "*) [[ "$FAILURE" != reverse_ping ]] ;;
     *) return 0 ;;
   esac
 }
@@ -84,8 +87,8 @@ PUBLIC_A=peer-a
 PUBLIC_B=peer-b
 trap restore_probe_namespace EXIT
 probe_tunnel
-''', tmp_path, FAILURE=failure,
+''', tmp_path, FAILURE=failure, ACTIONS=actions,
     )
     assert (result.returncode == 0) == (failure == "none"), result.stderr
     expected = {"add": [], "move": ["released"]}.get(failure, ["restored", "released"])
-    assert result.stdout.splitlines() == expected
+    assert actions.read_text().splitlines() == expected
