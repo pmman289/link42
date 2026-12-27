@@ -121,6 +121,7 @@ npm run build --prefix apps/web
 | `browser_workflows.py`、`browser_web_forms.py` | 首个节点、令牌与安装命令分离、退役、连接与监测、手动部署、导入确认、并发编辑和退出登录 |
 | `browser_plugins.py` | IPv6 及 ICMP 中间层、扫描与主动登记端口、BIRD 草稿和校验 |
 | `browser_accessibility.py`、`visual_workflows.py` | 本地 axe-core 扫描、键盘导航、明暗主题、任务中心、320 至 1920 像素宽度下的越界检查 |
+| `browser_motion.py` | 登录地球绘制与暂停、流光连续位移、减少动态效果、键盘聚焦、混合链路状态、19 个节点的标签避让、全屏切换与离屏暂停 |
 
 如需留图，在循环中为每个引擎单独设置 `LINK42_SCREENSHOTS`，指向本轮的私有空目录。视觉和插件用例会将选定页面保存为 PNG。自动越界和 axe-core 检查无法判断所有视觉问题和辅助技术体验。改动相关页面时，用合成数据补做以下检查。
 

@@ -170,3 +170,29 @@ def test_mixed_route_states_and_keyboard_navigation(panel):
     expect(page.locator(".linkRow")).to_have_count(2)
     expect(page.locator(".linkRow[data-tone=critical]")).to_have_count(1)
     expect(page.locator(".linkRow[data-tone=warning]")).to_have_count(1)
+
+
+@pytest.mark.parametrize("panel", ["empty"], indirect=True)
+def test_hidden_map_stops_and_resumes_without_pausing_fullscreen(network):
+    page = network
+    page.set_viewport_size({"width": 1366, "height": 840})
+    page.emulate_media(reduced_motion="no-preference")
+    workspace = page.locator(".workspaceContent")
+    head = workspace.locator(".signalHead").first
+    expect(head).to_have_css("animation-play-state", "running")
+
+    # 弹窗覆盖的背景图和当前全屏图共用动效偏好，但各自判断可见性。
+    page.get_by_role("button", name="全屏", exact=True).click()
+    dialog = page.get_by_role("dialog")
+    expect(dialog.locator(".signalHead").first).to_have_css("animation-play-state", "running")
+    expect(head).to_have_css("animation-play-state", "paused")
+    page.keyboard.press("Escape")
+    expect(dialog).to_have_count(0)
+    expect(head).to_have_css("animation-play-state", "running")
+
+    page.set_viewport_size({"width": 1366, "height": 375})
+    workspace.evaluate("el => el.scrollTop = el.scrollHeight")
+    expect(workspace.locator(".topologyCanvas")).not_to_be_in_viewport()
+    expect(head).to_have_css("animation-play-state", "paused")
+    workspace.evaluate("el => el.scrollTop = 0")
+    expect(head).to_have_css("animation-play-state", "running")
