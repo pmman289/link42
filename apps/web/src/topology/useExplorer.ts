@@ -21,6 +21,7 @@ export function useExplorer(topology: TopologyResponse, username: string) {
     ?? (preferRegionGrouping(orderedNodes) ? "region" : "network"), [chosenGrouping, orderedNodes]);
   const [groupKey, setGroupKey] = useState("");
   const [metrics, setMetrics] = useState(true);
+  const [geographic, setGeographic] = useState(true);
   const storage = "link42.topology.groups.v1." + username;
   const [labels, setLabels] = useState(() => readLabels(storage));
   const [transient, setTransient] = useState(false);
@@ -81,7 +82,7 @@ export function useExplorer(topology: TopologyResponse, username: string) {
   }
   return {
     graph, mode, show, focus, lock, trace, direct, anchor, group, groupBy, groupKey,
-    labels, saveLabels, transient, metrics, setMetrics,
+    labels, saveLabels, transient, metrics, setMetrics, geographic, setGeographic,
     selectedNode, selectedPair: focus ? selectedPair : undefined, selectedTunnel: focus ? selectedTunnel : undefined,
     back: visited.length > 1 ? () => setVisited((current) => current.slice(0, -1)) : undefined,
   };

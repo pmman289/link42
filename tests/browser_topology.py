@@ -59,7 +59,7 @@ def test_wide_and_mobile_fullscreen(multi):
     dialog = page.get_by_role("dialog")
     expect(dialog.locator('[data-scale="normal"]')).to_have_count(1)
     expect(dialog.locator(".topologyEdgeLabel.critical")).to_contain_text("100.0%")
-    expect(dialog.locator('.topologyEdgeLabel.warning[data-link-id="nodes-6-7"]')).to_have_text("1/2 不可达")
+    expect(dialog.locator('.topologyEdgeLabel.warning[data-link-id="nodes-6-7"]')).to_contain_text("1/2 不可达")
     assert dialog.evaluate("""el => {
         const bounds = el.querySelector('.topologyPlane').getBoundingClientRect()
         const rects = Array.from(el.querySelectorAll('.topologyFlowNode,.topologyEdgeLabel'), item =>
@@ -75,7 +75,11 @@ def test_wide_and_mobile_fullscreen(multi):
     shot(dialog, "panorama-focus")
     dialog.get_by_role("button", name="取消锁定").click()
     page.set_viewport_size({"width": 390, "height": 844})
-    dialog.locator(".zoomGroups .clusterNode", has_text="日本").click()
+    expect(dialog.locator(".topologyNode .nodeText small:visible")).to_have_count(19)
+    expect(dialog.locator(".react-flow__edge")).to_have_count(26)
+    expect(dialog.locator(".topologyEdgeLabel.healthy").first).to_contain_text("ms")
+    dialog.locator('[data-mode="groups"]').click()
+    dialog.locator(".clusterNode", has_text="日本").click()
     grouping = dialog.get_by_label("拓扑分组方式")
     expect(grouping).to_have_value("region")
     expect(dialog.locator(".clusterMembers button")).to_have_count(2)
@@ -89,11 +93,88 @@ def test_wide_and_mobile_fullscreen(multi):
     expect(dialog.locator(".topologyNode.related")).to_have_count(2)
     shot(dialog, "mobile-tunnel")
     dialog.get_by_role("button", name="取消锁定").click()
-    expect(dialog.locator(".zoomGroups")).to_be_visible()
-    expect(dialog.locator(".zoomGroups .clusterNode", has_text="东京")).to_have_count(1)
-    dialog.get_by_role("button", name="展开全部节点").click()
+    expect(dialog.locator(".topologyNode .nodeText small:visible")).to_have_count(19)
+    dialog.locator('[data-mode="groups"]').click()
+    expect(dialog.locator(".clusterNode", has_text="东京")).to_have_count(1)
+    dialog.locator('[data-mode="all"]').click()
     expect(dialog.locator(".topologyNode").first).to_be_visible()
     expect(dialog.locator(".react-flow__edge")).to_have_count(26)
+
+
+def test_geographic_layout_preserves_nodes_addresses_and_delay(multi):
+    page = multi
+    # 四个已知大区和一个未识别的旧值。另含一个长 IPv6 和一组正反向并行隧道。
+    regions = ["家庭", "  Shanghai ", "长沙市", "广州", "重庆", "Tokyo", "东京", "香港", "HK", "欧洲",
+               "香港", "香港", "香港", "香港", "香港", "欧洲", "香港", "欧洲", "欧洲"]
+    addresses = [f"203.0.113.{i + 100}" for i in range(len(regions))]
+    addresses[2] = "2001:0db8:1234:5678:abcd:ef01:9876:0001"
+    addresses[4] = "2001:db8:42::15"
+    with main.SessionLocal.begin() as db:
+        for i, (region, address) in enumerate(zip(regions, addresses), 1):
+            item = db.get(main.models.Node, i)
+            item.region, item.topology_endpoint = region, address
+    page.reload()
+    root = page.locator(".topologyPanel")
+    layout = root.get_by_label("全网布局")
+    expect(layout).to_have_value("geo")
+    expect(root.locator(".geoArea")).to_have_count(5)
+
+    def check_graph(view):
+        expect(view.locator(".topologyNode .nodeText small:visible")).to_have_count(19)
+        expect(view.locator(".react-flow__edge")).to_have_count(26)
+        expect(view.locator(".topologyEdgeLabel")).to_have_count(26)
+        expect(view.locator(".topologyEdgeLabel", has_text="ms")).to_have_count(25)
+        expect(view.locator(".topologyEdgeLabel.critical")).to_have_count(1)
+        pair = view.locator('[data-link-id="nodes-6-7"]')
+        expect(pair).to_contain_text("1/2 不可达")
+        expect(pair).to_contain_text("ms")
+        assert view.evaluate("""(el, addresses) => {
+          const bounds = el.querySelector('.topologyPlane').getBoundingClientRect()
+          const cards = [...el.querySelectorAll('.topologyFlowNode')]
+          if (!cards.every(n => {
+            const ip = n.querySelector('small')
+            return ip.textContent === addresses[Number(n.dataset.id) - 1] &&
+              ip.scrollWidth <= ip.clientWidth + 1 && ip.scrollHeight <= ip.clientHeight + 1
+          })) return false
+          const boxes = [...el.querySelectorAll('.topologyFlowNode,.topologyEdgeLabel,.geoHeading')]
+              .map(n => n.getBoundingClientRect())
+          return boxes.every((a, i) => a.left >= bounds.left && a.right <= bounds.right &&
+              a.top >= bounds.top && a.bottom <= bounds.bottom && boxes.slice(i+1).every(b =>
+              a.right <= b.left + 1 || a.left >= b.right - 1 || a.bottom <= b.top + 1 || a.top >= b.bottom - 1))
+        }""", addresses)
+
+    check_graph(root)
+    zone = {key: root.locator(f'.geoArea[data-region="{key}"]').bounding_box() for key in ["欧洲", "内地", "香港", "日本"]}
+    assert zone["欧洲"]["x"] + zone["欧洲"]["width"] <= zone["内地"]["x"] < zone["日本"]["x"]
+    assert zone["内地"]["y"] + zone["内地"]["height"] <= zone["香港"]["y"]
+    shot(root, "geo-overview")
+    zoom_out = root.get_by_role("button", name="缩小", exact=True)
+    for _ in range(10):
+        if zoom_out.is_disabled():
+            break
+        zoom_out.click()
+    expect(zoom_out).to_be_disabled()
+    check_graph(root)
+    layout.select_option("network")
+    expect(root.locator(".geoArea")).to_have_count(0)
+    expect(root.locator(".topologyNode .nodeText small:visible")).to_have_count(19)
+    page.get_by_role("button", name="全屏", exact=True).click()
+    dialog = page.get_by_role("dialog")
+    expect(dialog.get_by_label("全网布局")).to_have_value("network")
+    dialog.get_by_label("全网布局").select_option("geo")
+    expect(dialog.locator(".geoArea")).to_have_count(5)
+    check_graph(dialog)
+    page.set_viewport_size({"width": 390, "height": 844})
+    expect(dialog.locator(".topologyCanvas")).to_have_attribute("data-compact", "true")
+    expect(dialog.locator(".topologyNode .nodeText small:visible")).to_have_count(19)
+    expect(dialog.locator(".react-flow__edge")).to_have_count(26)
+    assert dialog.locator(".topologyNode small").evaluate_all(
+        "ips => ips.every(ip => ip.scrollWidth <= ip.clientWidth + 1 && ip.scrollHeight <= ip.clientHeight + 1)"
+    )
+    with main.SessionLocal() as db:
+        for i, region in enumerate(regions, 1):
+            item = db.get(main.models.Node, i)
+            assert item.region == region and item.topology_x is None and item.topology_y is None
 
 
 def test_focus_peer_and_fault_location(multi):
@@ -232,18 +313,28 @@ def test_zoom_levels_and_drag(multi):
     root = page.locator(".topologyPanel")
     zoom_in = root.get_by_role("button", name="放大", exact=True)
     zoom_out = root.get_by_role("button", name="缩小", exact=True)
-    for _ in range(8):
-        if root.locator('[data-scale="groups"]').count():
+    expect(root.get_by_label("全网布局")).to_have_value("geo")
+    expect(root.locator(".geoArea")).to_have_count(4)
+    expect(root.locator(".topologyNode .nodeText small:visible")).to_have_count(19)
+    expect(root.locator(".topologyEdgeLabel.healthy").first).to_contain_text("ms")
+    for _ in range(12):
+        if zoom_out.is_disabled():
             break
         zoom_out.click()
-    expect(root.locator(".zoomGroups .clusterNode").first).to_be_visible()
-    expect(root.locator(".topologyNode").first).to_be_hidden()
-    shot(root, "zoom-groups")
-    zoom_in.click()
+    expect(zoom_out).to_be_disabled()
+    assert int(root.get_by_label("缩放比例").inner_text().rstrip("%")) < 50
     expect(root.locator('[data-scale="brief"]')).to_have_count(1)
+    expect(root.locator(".react-flow__edge")).to_have_count(26)
+    expect(root.locator(".topologyNode .nodeText small:visible")).to_have_count(19)
+    expect(root.locator(".topologyEdgeLabel.healthy").first).to_contain_text("ms")
+    shot(root, "zoom-minimum")
+    metrics = root.get_by_role("button", name="显示链路指标")
+    expect(metrics).to_have_attribute("aria-pressed", "true")
+    metrics.click()
     expect(root.locator(".topologyEdgeLabel.healthy")).to_have_count(0)
-    expect(root.locator(".nodeText small").first).to_be_hidden()
-    for _ in range(7):
+    metrics.click()
+    expect(root.locator(".topologyEdgeLabel.healthy").first).to_contain_text("ms")
+    for _ in range(12):
         if root.locator('[data-scale="detail"]').count():
             break
         zoom_in.click()
@@ -322,7 +413,7 @@ def test_large_hub_and_matrix_pages(panel):
     expect(root.locator(".topologyNode.related")).to_have_count(2)
     page.keyboard.press("Escape")
     expect(root.locator(".selectedBar")).to_have_count(0)
-    expect(root.locator(".zoomGroups")).to_be_visible()
+    expect(root.locator(".topologyNode .nodeText small:visible")).to_have_count(48)
 
 
 def test_dense_grid_keeps_neighbors_in_frame(panel):
@@ -336,10 +427,8 @@ def test_dense_grid_keeps_neighbors_in_frame(panel):
         sample_links(db, nodes, samples=1, endpoints=endpoints)
     page.reload()
     root = page.locator(".topologyPanel")
-    expect(root.locator(".zoomGroups")).to_be_visible()
+    expect(root.locator(".topologyNode .nodeText small:visible")).to_have_count(96)
     expect(root.locator(".topologyTitle")).to_contain_text("384 条链路")
-    expect(root.locator(".react-flow__edge")).to_have_count(0)
-    root.get_by_role("button", name="展开全部节点").click()
     expect(root.locator(".react-flow__edge")).to_have_count(384)
     root.get_by_label("定位节点").select_option("1")
     expect(root.locator(".topologyNode.related")).to_have_count(9)

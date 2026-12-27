@@ -3,43 +3,43 @@ import {
 } from "react";
 import { Eye, EyeOff, Hand, Minus, Plus, Scan } from "lucide-react";
 import {
-  getNodesBounds, getViewportForBounds, Handle, Position, ReactFlow, useReactFlow, useStore,
+  getNodesBounds, getViewportForBounds, Handle, Position, ReactFlow, useReactFlow, useStore, ViewportPortal,
   type EdgeTypes, type Node as FlowNode, type NodeProps, type OnNodeDrag, type Viewport,
 } from "@xyflow/react";
 import { MotionButton } from "./Motion";
 import { HighlightedFeatures, NetworkEdge, type Highlight } from "./NetworkEdge";
 import { WorldGrid } from "./artwork/WorldGrid";
 import { NodeIcon } from "./NodeDirectory";
-import { regionDescription } from "./regions";
-import { COMPACT_HEIGHT, COMPACT_WIDTH, layoutTopology, NODE_HEIGHT, NODE_WIDTH } from "./topologyLayout";
+import { regionDescription, regionOptionName } from "./regions";
+import { COMPACT_HEIGHT, COMPACT_WIDTH, planTopology, NODE_HEIGHT, NODE_WIDTH } from "./topologyLayout";
+import { areaHeadings, labelScale } from "./topologyLabels";
 import { endpoint, type Graph } from "./topology/graph";
 import { needsGrid } from "./topology/arrange";
+import type { GeoArea } from "./topology/geography";
 import { MapBar } from "./topology/Controls";
-import { groupNames } from "./topology/groups";
-import { ZoomGroups } from "./topology/GroupMap";
 import { drawNetwork, routeNetwork, type Wire } from "./topology/lines";
 import type { Explorer, ExplorerProps } from "./topology/useExplorer";
 import type { TopologyNode } from "./types";
 
-type MapNode = FlowNode<{ item: TopologyNode; degree: number; brief: boolean }>;
+type MapNode = FlowNode<{ item: TopologyNode; degree: number; name: string }>;
 
 function NetworkNode({ id, data }: NodeProps<MapNode>) {
   const highlight = useContext(HighlightedFeatures);
   const node = data.item;
   const address = endpoint(node);
   const related = highlight?.related.has(id);
-  // 简图省去装饰分隔符，窄卡片优先保留机房名称和末尾编号。
-  const name = data.brief ? node.name.replace(/\s*[·•]\s*/g, "") : node.name;
+  const { name } = data;
   const chars = Array.from(name);
   return (
-    <div className={`topologyNode${related ? " related" : ""}${highlight?.active === id ? " chosen" : ""}`}>
+    <div data-ip={address.length > 15 ? "wide" : address.length > 13 ? "long" : "normal"}
+      className={`topologyNode${related ? " related" : ""}${highlight?.active === id ? " chosen" : ""}`}>
       <Handle id="center" type="source" position={Position.Top} className="topologyCenterHandle" isConnectable={false} />
       <Handle id="center" type="target" position={Position.Top} className="topologyCenterHandle" isConnectable={false} />
       <NodeIcon node={node} />
       <span className="nodeText">
         <strong title={node.name}>{chars.length > 4
           ? <><span>{chars.slice(0, -2).join("")}</span>{chars.slice(-2).join("")}</>
-          : name}</strong>
+          : name}</strong>{" "}
         <small title={address}>{address}</small>
       </span>
       {data.degree >= 5 && <span className="mapDegree" data-degree={data.degree} aria-hidden="true" title={`${data.degree} 个直连节点`} />}
@@ -49,35 +49,50 @@ function NetworkNode({ id, data }: NodeProps<MapNode>) {
 
 const nodeTypes = { network: NetworkNode };
 const edgeTypes = { network: NetworkEdge } satisfies EdgeTypes;
-const minZoom = .12;
+const fitPadding = { top: "22px", bottom: "67px", x: "4%" } as const;
+const zoomFloor = .02;
 
 function cameraOptions() {
   return { duration: document.documentElement.dataset.motion === "on" ? 340 : 0 };
 }
 
-function MapTools({ nodes, layoutKey, explorer, grouped, onScale }: {
+function MapTools({ nodes, areas, layoutKey, explorer, onScale }: {
   nodes: FlowNode[];
+  areas: GeoArea[];
   layoutKey: string;
   explorer: Explorer;
-  grouped: boolean;
   onScale: (zoom: number) => void;
 }) {
-  const { zoomIn, zoomOut, zoomTo, setViewport, viewportInitialized, getViewport } = useReactFlow();
+  const { zoomIn, zoomOut, setViewport, viewportInitialized, getViewport } = useReactFlow();
   const zoom = useStore((state) => state.transform[2]);
   const width = useStore((state) => state.width);
   const height = useStore((state) => state.height);
+  const setMinZoom = useStore((state) => state.setMinZoom);
+  const whole = useMemo(() => {
+    const bounds = getNodesBounds(nodes);
+    for (const area of areas) {
+      const x = Math.min(bounds.x, area.x), y = Math.min(bounds.y, area.y);
+      bounds.width = Math.max(bounds.x + bounds.width, area.x + area.width) - x;
+      bounds.height = Math.max(bounds.y + bounds.height, area.y + area.height) - y;
+      bounds.x = x;
+      bounds.y = y;
+    }
+    return getViewportForBounds(bounds, width, height, zoomFloor, 1.08, fitPadding);
+  }, [nodes, areas, width, height]);
+  // 小画布和大图仍能完整适配。普通规模的图不必缩到字迹消失。
+  const minZoom = Math.max(zoomFloor, Math.min(.45, whole.zoom * .9));
+  useLayoutEffect(() => { setMinZoom(minZoom); }, [setMinZoom, minZoom]);
   const lastFit = useRef("");
   const previous = useRef<Viewport | null>(null);
   const lastFocus = useRef("");
   const { focus, selectedPair, metrics, setMetrics, graph } = explorer;
   const target = focus?.locate ? focus.id : "";
   const fit = useCallback((animate = false, chosen = nodes) => {
-    const padding = { top: "22px", bottom: "67px", x: "4%" } as const;
-    const viewport = getViewportForBounds(getNodesBounds(chosen), width, height, minZoom,
-      chosen === nodes ? 1.08 : 1.18, padding);
+    const viewport = chosen === nodes ? whole
+      : getViewportForBounds(getNodesBounds(chosen), width, height, minZoom, 1.18, fitPadding);
     if (!animate) onScale(viewport.zoom);
     void setViewport(viewport, animate ? cameraOptions() : undefined);
-  }, [nodes, width, height, setViewport, onScale]);
+  }, [nodes, whole, minZoom, width, height, setViewport, onScale]);
 
   useLayoutEffect(() => {
     if (lastFit.current) onScale(zoom);
@@ -107,14 +122,14 @@ function MapTools({ nodes, layoutKey, explorer, grouped, onScale }: {
 
   return (
     <div className="mapTools nodrag nopan" aria-label="拓扑视图控制" role="group">
-      <button type="button" aria-label="缩小" title="缩小" onClick={() => void zoomOut(cameraOptions())} disabled={grouped || zoom <= minZoom}><Minus size={15} /></button>
+      <button type="button" aria-label="缩小" title="缩小" onClick={() => void zoomOut(cameraOptions())} disabled={zoom <= minZoom + .0001}><Minus size={15} /></button>
       <output aria-label="缩放比例">{Math.round(zoom * 100)}%</output>
-      <button type="button" aria-label="放大" title="放大" onClick={() => void (grouped ? zoomTo(.55, cameraOptions()) : zoomIn(cameraOptions()))}
+      <button type="button" aria-label="放大" title="放大" onClick={() => void zoomIn(cameraOptions())}
         disabled={zoom >= 2}><Plus size={15} /></button>
       <i />
       <button type="button" aria-label="适应画布" title="适应画布" onClick={() => fit(true)}><Scan size={16} /></button>
       <i />
-      <button type="button" aria-pressed={metrics} aria-label="显示链路指标" disabled={grouped}
+      <button type="button" aria-pressed={metrics} aria-label="显示链路指标"
         title={metrics ? "隐藏链路指标" : "显示链路指标"} onClick={() => setMetrics(!metrics)}>
         {metrics ? <Eye size={16} /> : <EyeOff size={16} />}
       </button>
@@ -167,18 +182,15 @@ export default function TopologyCanvas(props: CanvasProps) {
   const [hovered, setHovered] = useState<string | null>(null);
   const [focused, setFocused] = useState<string | null>(null);
   const [zoom, setZoom] = useState<number | null>(null);
-  const [expanded, setExpanded] = useState(false);
   const compact = portrait && graph.nodes.length > 2;
-  const grouped = zoom !== null && zoom < .5 && !focus && !expanded && graph.nodes.length > 2;
   const brief = zoom !== null && zoom < .8;
   const split = zoom !== null && zoom > 1.2;
   const onScale = useCallback((value: number) => {
     const percent = Math.round(value * 100);
-    if (percent >= 50) setExpanded(false);
     root.current?.style.setProperty("--map-zoom", String(value));
-    root.current?.style.setProperty("--label-scale", String(Math.max(1, 1 / value)));
+    root.current?.style.setProperty("--label-scale", String(labelScale(value)));
     // 缩放期间仅在跨越显示档位时重排标签，平移完全不触发图计算。
-    setZoom(percent > 120 ? 1.3 : Math.floor(percent / 10) / 10);
+    setZoom(percent > 120 ? 1.3 : Math.floor(percent / 5) / 20);
   }, []);
   useLayoutEffect(() => {
     const element = root.current!;
@@ -193,30 +205,34 @@ export default function TopologyCanvas(props: CanvasProps) {
     return () => { observer.disconnect(); visibility.disconnect(); };
   }, []);
 
-  const layoutKey = `${resetVersion}:${portrait}:${graph.structure}`;
+  const regions = useMemo(() => JSON.stringify(graph.nodes.map((node) => regionOptionName(node.region ?? ""))), [graph.nodes]);
+  const layoutKey = `${resetVersion}:${portrait}:${graph.structure}:${explorer.geographic ? regions : "network"}`;
   const pins = graph.nodes.map((node) => `${node.topology_x},${node.topology_y}`).join(";");
   // 新监测样本不改变几何结构。保留一次排布的结果，拖动时仅替换草稿坐标。
-  const positions = useMemo(() => layoutTopology(graph.nodes, graph.pairs, portrait), [layoutKey, pins]);
+  const { positions, areas, canFit } = useMemo(() => planTopology(graph.nodes, graph.pairs, portrait, explorer.geographic),
+    [layoutKey, pins, regions]);
   const nodes = useMemo<MapNode[]>(() => graph.nodes.map((node) => {
     const degree = graph.adjacent.get(node.id)!.size;
+    // 紧凑卡片去掉装饰分隔符，屏幕阅读器与可见名称保持一致。
+    const name = brief ? node.name.replace(/\s*[·•]\s*/g, "") || node.name : node.name;
     return {
       id: String(node.id), type: "network", position: topologyDraftPositions[node.id] ?? positions[node.id],
-      data: { item: node, degree, brief },
+      data: { item: node, degree, name },
       width: compact ? COMPACT_WIDTH : NODE_WIDTH, height: compact ? COMPACT_HEIGHT : NODE_HEIGHT,
-      ariaLabel: `${node.name} ${endpoint(node)}，${node.status === "online" ? "在线" : "未在线"}，${regionDescription(node)}，${degree} 个直连节点。空格锁定，Enter 打开详情。`,
+      ariaLabel: `${name} ${endpoint(node)}，${node.status === "online" ? "在线" : "未在线"}，${regionDescription(node)}，${degree} 个直连节点。空格锁定，Enter 打开详情。`,
       ariaRole: "button", draggable: true,
       className: node.status === "online" ? "topologyFlowNode online" : "topologyFlowNode",
     };
   }), [graph.nodes, positions, topologyDraftPositions, compact, brief]);
   const routesKey = split ? JSON.stringify(graph.pairs.map((pair) => pair.links.map((link) => link.id).sort())) : "";
-  // 大图默认可能直接进分组，等待首次适配完成后再决定是否需要逐条规划路径。
-  const visible = zoom !== null && !grouped;
+  const visible = zoom !== null;
   // 大图的多条半透明背景线叠在同一通道上仍会变成实线。锁定时只画该节点或节点对的连线。
   const isolate = needsGrid(nodes.length, graph.pairs.length) ? focus?.id : undefined;
-  const geometry = useMemo(() => visible ? routeNetwork(nodes, graph.pairs, split, isolate) : null,
-    [positions, topologyDraftPositions, routesKey, split, visible, isolate]);
-  const edges = useMemo(() => geometry && zoom !== null ? drawNetwork(graph, geometry, zoom, compact, metrics, selectedTunnel) : [],
-    [graph, geometry, zoom, compact, metrics, selectedTunnel]);
+  const geometry = useMemo(() => visible ? routeNetwork(nodes, graph.pairs, split, isolate, !!areas.length) : null,
+    [positions, topologyDraftPositions, routesKey, split, visible, isolate, areas]);
+  const headings = useMemo(() => areaHeadings(areas, geometry?.routes ?? [], zoom ?? 1), [areas, geometry, zoom]);
+  const edges = useMemo(() => geometry && zoom !== null ? drawNetwork(graph, geometry, zoom, compact, metrics, selectedTunnel, headings) : [],
+    [graph, geometry, zoom, compact, metrics, selectedTunnel, headings]);
   const active = focus?.id ?? hovered ?? focused;
   const display = useMemo(() => describe(graph, edges, active, focus?.tunnelId), [graph, edges, active, focus?.tunnelId]);
   function clear() {
@@ -250,14 +266,15 @@ export default function TopologyCanvas(props: CanvasProps) {
     } else selectWire(id, event.key === " ");
   }
   useEffect(() => {
-    if (focus || grouped) { setHovered(null); setFocused(null); }
-  }, [focus, grouped]);
+    if (focus) { setHovered(null); setFocused(null); }
+  }, [focus]);
 
   return (
     <div ref={root} className={`topologyCanvas${fullscreen ? " topologyCanvasFullscreen" : ""}`}
       data-dense={graph.nodes.length > 4} data-many={graph.nodes.length > 12} data-highlight={!!display}
-      data-compact={compact} data-scale={grouped ? "groups" : brief ? "brief" : split ? "detail" : "normal"}>
-      <MapBar {...props} grouped={grouped} reveal={() => setExpanded(true)} />
+      data-layout={canFit && explorer.geographic ? "geo" : "network"}
+      data-compact={compact} data-scale={brief ? "brief" : split ? "detail" : "normal"}>
+      <MapBar {...props} canFit={canFit} />
       <div className="topologyPlane"
         onPointerOver={(event) => { if (!focus && event.pointerType !== "touch") setHovered(featureId(event.target)); }}
         onPointerLeave={() => setHovered(null)}
@@ -277,21 +294,28 @@ export default function TopologyCanvas(props: CanvasProps) {
         <HighlightedFeatures.Provider value={display?.highlight ?? null}>
           <ReactFlow
             colorMode={theme} nodes={nodes} edges={edges} edgeTypes={edgeTypes} nodeTypes={nodeTypes}
-            minZoom={minZoom} maxZoom={2} zoomOnScroll={fullscreen} preventScrolling={fullscreen}
+            minZoom={zoomFloor} maxZoom={2} zoomOnScroll={fullscreen} preventScrolling={fullscreen}
             zoomOnDoubleClick={false} panOnDrag={fullscreen || !portrait} nodeDragThreshold={4}
-            selectNodesOnDrag={false} nodesConnectable={false} nodesFocusable={!grouped} edgesFocusable
+            selectNodesOnDrag={false} nodesConnectable={false} nodesFocusable edgesFocusable
             deleteKeyCode={null} selectionKeyCode={null} multiSelectionKeyCode={null}
             onNodeClick={(_, node) => selectNode(node.id)}
             onNodeDrag={handleTopologyNodeDrag} onNodeDragStop={handleTopologyNodeDragStop}
             onEdgeClick={(_, edge) => selectWire(edge.id)} onPaneClick={clear}
           >
-            <MapTools nodes={nodes} layoutKey={layoutKey} explorer={explorer} grouped={grouped} onScale={onScale} />
+            {!!areas.length && <ViewportPortal>
+              {areas.map(({ x, y, width, height, name, count }, index) => (
+                <div className="geoArea" key={name} data-region={name} aria-hidden="true"
+                  style={{ left: x, top: y, width, height }}>
+                  <span className="geoHeading" style={{ left: headings[index].left, top: headings[index].top }}>{name}<span>{count}</span></span>
+                </div>
+              ))}
+            </ViewportPortal>}
+            <MapTools nodes={nodes} areas={areas} layoutKey={layoutKey} explorer={explorer} onScale={onScale} />
             <span className="mapHelp">
-              {display?.hint || (grouped ? groupNames[explorer.groupBy] + "聚合" : <><Hand size={14} />单击锁定直连 · 拖动保存位置</>)}
+              {display?.hint || <><Hand size={14} />单击锁定直连 · 拖动保存位置</>}
             </span>
           </ReactFlow>
         </HighlightedFeatures.Provider>
-        {grouped && <ZoomGroups explorer={explorer} />}
       </div>
     </div>
   );

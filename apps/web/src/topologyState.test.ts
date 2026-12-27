@@ -146,7 +146,7 @@ describe("拓扑链路状态", () => {
     const edge = displayEdge([stopped]);
 
     expect(topologyEdgeTone(edge)).toBe("inactive");
-    expect(topologyEdgeReading(edge)).toEqual({ tone: "inactive", caption: "已停用", description: "已停用" });
+    expect(topologyEdgeReading(edge)).toEqual({ tone: "inactive", latency: null, caption: "已停用", description: "已停用" });
   });
 
   it("两端已关闭但仍在上报样本时保留监测摘要", () => {

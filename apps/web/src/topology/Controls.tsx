@@ -20,10 +20,9 @@ export function Status({ tone, label = toneText[tone] }: { tone: TopologyTone; l
   return <span className={`routeStatus ${tone}`}><i aria-hidden="true" />{label}</span>;
 }
 
-export function MapBar({ explorer, openTopologyNode, openTopologyEdge, grouped, reveal }: ExplorerProps & {
-  grouped: boolean; reveal: () => void;
-}) {
+export function MapBar({ explorer, openTopologyNode, openTopologyEdge, canFit }: ExplorerProps & { canFit: boolean }) {
   const { graph, selectedNode: node, selectedPair: pair, selectedTunnel: item, direct, show } = explorer;
+  const pinned = graph.nodes.filter((n) => n.topology_x != null || n.topology_y != null).length;
   const cancel = <button className="toolButton clearFocus" aria-label="取消锁定" title="取消锁定 (Esc)" type="button"
     onClick={() => show("all")}><X size={17} /></button>;
   if (node) {
@@ -67,9 +66,16 @@ export function MapBar({ explorer, openTopologyNode, openTopologyEdge, grouped, 
   }
   return <div className="topologyBar idleBar">
     <NodePicker title="定位节点" graph={graph} pick={(id) => explorer.lock(id, true)} />
-    {grouped
-      ? <button type="button" className="mapAction" onClick={reveal}>展开全部节点</button>
-      : <span className="pairCount">{graph.pairs.length} 对直连节点</span>}
+    {canFit && <select className="topologyPicker layoutPicker" aria-label="全网布局"
+      title="按地域相对方位或直连关系排布。手动固定的位置优先。"
+      value={explorer.geographic ? "geo" : "network"}
+      onChange={(event) => explorer.setGeographic(event.currentTarget.value === "geo")}>
+      <option value="geo">地域拟合</option>
+      <option value="network">按连接布局</option>
+    </select>}
+    <span className="pairCount" title={pinned ? "还原拓扑可清除手动位置" : undefined}>
+      {graph.pairs.length} 对直连节点{pinned > 0 && ` · ${pinned} 个位置已固定`}
+    </span>
     <TopologyLegend />
   </div>;
 }

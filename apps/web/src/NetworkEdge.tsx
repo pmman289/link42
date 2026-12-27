@@ -1,6 +1,7 @@
 import { createContext, useContext } from "react";
 import { EdgeLabelRenderer, type Edge as FlowEdge, type EdgeProps } from "@xyflow/react";
 import type { TopologyTone } from "./topologyState";
+import type { Position } from "./topologyLayout";
 import type { Route } from "./topology/routes";
 
 export type Highlight = { active: string; related: ReadonlySet<string> };
@@ -11,7 +12,9 @@ export type NetworkEdgeData = {
   tunnelId?: string;
   tone: TopologyTone;
   caption: string;
+  readout: string;
   ratio?: number;
+  offset?: Position;
   route: Route;
 };
 
@@ -21,8 +24,10 @@ export function NetworkEdge({ id, target, data, label }: EdgeProps<FlowEdge<Netw
   const { tone, caption, route } = data;
   const { path, point } = route;
   const related = highlight?.related.has(id);
-  const { x, y } = point(data.ratio ?? .5);
+  const anchor = point(data.ratio ?? .5);
+  const x = anchor.x + (data.offset?.x ?? 0), y = anchor.y + (data.offset?.y ?? 0);
   const className = `topologyEdge ${tone}${related ? " related" : ""}`;
+  const text = label || (highlight?.active === id ? data.readout : "");
   const live = tone === "healthy" || tone === "warning";
   const breaks = tone !== "critical" ? [] : route.length > 240 ? [.32, .68] : [.5];
   return (
@@ -30,6 +35,10 @@ export function NetworkEdge({ id, target, data, label }: EdgeProps<FlowEdge<Netw
       <g className={className}>
         <title>{caption}</title>
         <path className="react-flow__edge-path topologyEdgePath" d={path} />
+        {data.offset && <g className="labelLeader">
+          <line x1={anchor.x} y1={anchor.y} x2={x} y2={y} />
+          <circle cx={anchor.x} cy={anchor.y} r="2.5" />
+        </g>}
         {route.docked && [point(0), point(1)].map((port, index) => (
           <circle className="edgePort" key={index} cx={port.x} cy={port.y} r="3.5" />
         ))}
@@ -44,10 +53,10 @@ export function NetworkEdge({ id, target, data, label }: EdgeProps<FlowEdge<Netw
         })}
         <path className="react-flow__edge-interaction topologyEdgeInteraction" d={path} />
       </g>
-      {label && <EdgeLabelRenderer>
+      {text && <EdgeLabelRenderer>
         <div className={`topologyEdgeLabel nodrag nopan ${className}`} data-link-id={id}
           title={caption} style={{ transform: `translate(-50%, -50%) translate(${x}px, ${y}px) scale(var(--label-scale))` }}>
-          {label}
+          {text}
         </div>
       </EdgeLabelRenderer>}
     </>

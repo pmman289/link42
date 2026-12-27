@@ -160,7 +160,7 @@ export function topologyEdgeReading(edge: TopologyStateDisplayEdge) {
   if (tone === "inactive" || tone === "unknown") {
     const paused = edge.links.every(monitoringPaused);
     const state = paused ? "已暂停" : tone === "inactive" ? "已停用" : "暂无数据";
-    return { tone, caption: prefix + state, description: prefix + state };
+    return { tone, latency: null, caption: prefix + state, description: prefix + state };
   }
   const { latency, loss } = summarizeMonitors(
     topologyOperationalLinks(edge).flatMap((link) => [link.local_monitor, link.peer_monitor]),
@@ -168,7 +168,7 @@ export function topologyEdgeReading(edge: TopologyStateDisplayEdge) {
   const status = { healthy: "正常", warning: "波动", critical: "不可达" }[tone];
   const delay = latency === null ? "无延迟读数" : `延迟 ${formatLatency(latency)}`;
   return {
-    tone, caption: `${prefix}${formatLatency(latency)} / ${formatLoss(loss)}`,
+    tone, latency, caption: `${prefix}${formatLatency(latency)} / ${formatLoss(loss)}`,
     description: `${prefix}${status}，${delay}，丢包率 ${formatLoss(loss)}`,
   };
 }

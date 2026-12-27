@@ -4,6 +4,7 @@ import type { TopologyEdge, TopologyNode } from "../types";
 import { through } from "./arrange";
 import { buildGraph, pairCaption } from "./graph";
 import { groupNetwork } from "./groups";
+import { drawNetwork, routeNetwork } from "./lines";
 import { fitRegionGroups } from "./regionLayout";
 
 const nodes: TopologyNode[] = Array.from({ length: 19 }, (_, i) => ({
@@ -41,6 +42,27 @@ describe("密集拓扑", () => {
     expect(graph.adjacent.get(7)?.get(6)?.link_count).toBe(2);
     expect(graph.issues.map((item) => item.link.id)).toEqual(["pr", "fj"]);
     expect(graph.structure).toBe(buildGraph({ nodes: [...nodes].reverse(), edges: [...edges].reverse() }).structure);
+  });
+
+  it("缩放到最小时仍默认显示每对链路的真实读数，眼睛开关独立控制指标", () => {
+    const [direct, reverse] = edges.filter((e) => e.id === "fg" || e.id === "gf");
+    const items = nodes.filter((n) => n.id === 6 || n.id === 7);
+    const cards = items.map(({ id }, index) => ({
+      id: String(id), data: {}, position: { x: index * 530, y: 0 }, width: 184, height: 68,
+    }));
+    const label = (edges: TopologyEdge[], metrics = true) => {
+      const graph = buildGraph({ nodes: items, edges });
+      const geometry = routeNetwork(cards, graph.pairs, false);
+      return drawNetwork(graph, geometry, .28, false, metrics)[0].label;
+    };
+    const failed = { ...reverse, local_monitor: edges.find((e) => e.id === "pr")!.local_monitor };
+    expect(label([direct])).toBe("5ms");
+    expect(label([direct], false)).toBeUndefined();
+    expect(label([direct, reverse])).toBe("×2 5ms");
+    expect(label([direct, reverse], false)).toBe("×2");
+    expect(label([failed])).toBe("丢包 100.0%");
+    expect(label([direct, failed])).toBe("1/2 不可达 · 5ms");
+    expect(label([{ ...direct, local_monitor: null }])).toBe("暂无数据");
   });
 
   it("有可用备线时也能定位到真正断开的接口，忽略已暂停监测和无效端点", () => {

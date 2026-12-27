@@ -115,7 +115,44 @@ function rounded(via: Position[]): Route {
   return { path, length, point, samples, docked: false };
 }
 
-type Routing = { width: number; height: number; radial: boolean; offset?: number; pairCount?: number; lane?: number };
+// 地域分区容易让多条长线沿同一列卡片绕行。若主要路段重合，尝试从另一侧的空隙通过。
+function separateRoutes(
+  via: Position[], cards: Card[], rx: number, ry: number, previous: Route[],
+) {
+  const first = via[0], last = via[via.length - 1];
+  const occupied = (p: Position) => previous.some(({ samples }) =>
+    samples.some((b, i) => i > 0 && through(samples[i - 1], b, p, 11, 11)));
+  function shared(path: Position[]) {
+    let overlap = 0;
+    for (let i = 1; i < path.length; ++i) {
+      const a = path[i - 1], b = path[i], length = distance(a, b);
+      if (length < 46) continue;
+      for (const t of [.2, .4, .6, .8]) if (occupied(mix(a, b, t))) overlap += length / 4;
+    }
+    return overlap;
+  }
+  if (shared(via) < 108) return via;
+  const vertical = Math.abs(first.y - last.y) > Math.abs(first.x - last.x);
+  const span = vertical ? Math.abs(last.y - first.y) : Math.abs(last.x - first.x);
+  if (span < 150) return via;
+  const axis = vertical ? "x" : "y";
+  const gap = vertical ? rx : ry;
+  const lo = Math.min(first[axis], last[axis]), hi = Math.max(first[axis], last[axis]);
+  const low = Math.min(lo, ...cards.map((c) => c[axis])) - gap - 18;
+  const high = Math.max(hi, ...cards.map((c) => c[axis])) + gap + 18;
+  for (const extra of [18, 40, 62]) for (const value of [lo - gap - extra, hi + gap + extra]) {
+    if (value < low || value > high) continue;
+    const path = [first, { ...first, [axis]: value }, { ...last, [axis]: value }, last];
+    if (path.some((p, i) => i > 0 && cards.some((c) => through(path[i - 1], p, c, rx, ry)))) continue;
+    if (shared(path) < 70) return path;
+  }
+  return via;
+}
+
+type Routing = {
+  width: number; height: number; radial: boolean; offset?: number;
+  pairCount?: number; lane?: number; previous?: Route[];
+};
 
 export function routeLink(from: Card, to: Card, nodes: Card[], options: Routing): Route {
   const { width, height, radial, offset = 0, pairCount = 0 } = options;
@@ -136,7 +173,9 @@ export function routeLink(from: Card, to: Card, nodes: Card[], options: Routing)
     }
   }
   const lane = options.lane ?? (31 * from.id + 13 * to.id) % 17;
-  const via = detour(a, b, cards, rx, ry, lane, needsGrid(nodes.length, pairCount));
+  const path = detour(a, b, cards, rx, ry, lane, needsGrid(nodes.length, pairCount));
+  const via = path.length > 2 && options.previous?.length
+    ? separateRoutes(path, cards, rx, ry, options.previous) : path;
   // 裁到卡片边界，淡化背景节点时也不能让连线透过卡片文字。
   function dock(p: Position, next: Position, center: Position) {
     const dx = next.x - p.x, dy = next.y - p.y;

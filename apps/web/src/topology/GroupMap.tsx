@@ -2,9 +2,8 @@ import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ChevronRight } from "lucide-react";
 import { Status } from "./Controls";
 import { through } from "./arrange";
-import { groupNetwork, type Cluster, type Grouped } from "./groups";
+import type { Cluster, Grouped } from "./groups";
 import { fitRegionGroups } from "./regionLayout";
-import type { Explorer } from "./useExplorer";
 
 // 常见的两到六组优先直接画出组间关系。更多分组时改用列表，避免再次形成密集连线。
 export function GroupMap({ data, chosen, select }: {
@@ -87,12 +86,4 @@ function groupDiagram(data: Grouped, width: number) {
     positions.some((p) => p !== a && p !== b && through(a, b, p, w / 2, 44)) ||
     paths.slice(0, i).some((p) => Math.abs(p.x - x) < 44 && Math.abs(p.y - y) < 25));
   return { list, positions, paths, w, h };
-}
-
-export function ZoomGroups({ explorer }: { explorer: Explorer }) {
-  const { graph, groupBy, labels } = explorer;
-  const data = useMemo(() => groupNetwork(graph, groupBy, labels), [graph, groupBy, labels]);
-  return <div className="zoomGroups">
-    <GroupMap data={data} select={(group) => explorer.group(group.key)} />
-  </div>;
 }

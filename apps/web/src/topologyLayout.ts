@@ -1,5 +1,6 @@
 import type { TopologyEdge, TopologyNode } from "./types";
 import { arrange } from "./topology/arrange";
+import { geographicPlan, locateRegions } from "./topology/geography";
 
 export type Position = { x: number; y: number };
 type Point = [number, number];
@@ -9,7 +10,7 @@ export const NODE_HEIGHT = 68;
 export const COMPACT_WIDTH = 140;
 export const COMPACT_HEIGHT = 50;
 
-type Node = Pick<TopologyNode, "id" | "topology_x" | "topology_y">;
+type Node = Pick<TopologyNode, "id" | "topology_x" | "topology_y"> & { region?: string | null };
 type Edge = Pick<TopologyEdge, "local_node_id" | "peer_node_id">;
 
 // 多条链路汇聚在一个节点时，让外围节点沿四边排布，避免中心被推到角落、同排连线重叠。
@@ -80,8 +81,12 @@ function automaticPositions(count: number, hub: boolean, portrait: boolean): Poi
   return Array.from({ length: count }, (_, i): Point => [(i % columns) * 322, Math.floor(i / columns) * 156]);
 }
 
-/** 缺省位置由无向邻接关系决定，平行链路或周期性的状态更新不会改变排序。 */
 export function layoutTopology(nodes: Node[], edges: Edge[], portrait = false): Record<number, Position> {
+  return planTopology(nodes, edges, portrait).positions;
+}
+
+/** 优先拟合地域，缺少方位时按无向邻接关系排布。平行线路和监测刷新不改变位置。 */
+export function planTopology(nodes: Node[], edges: Edge[], portrait = false, geographic = true) {
   const adjacent = new Map(nodes.map(({ id }) => [id, new Set<number>()]));
   for (const edge of edges) {
     const { local_node_id: from, peer_node_id: to } = edge;
@@ -100,9 +105,12 @@ export function layoutTopology(nodes: Node[], edges: Edge[], portrait = false): 
   const pairCount = ordered.reduce((count, node) => count + degree(node), 0) / 2;
   const mixed = nodes.length >= 5 && pairCount > 1 && (!hub || pairCount > degree(ordered[0]) + 1);
   const index = new Map(ordered.map(({ id }, i) => [id, i]));
-  const base = mixed ? arrange(ordered.map(({ id }) =>
-    Array.from(adjacent.get(id)!, (peer) => index.get(peer)!).sort((a, b) => a - b)), width, height, portrait)
-    : automaticPositions(nodes.length, hub, portrait).map(([x, y]) => ({ x, y }));
+  const neighbors = ordered.map(({ id }) =>
+    Array.from(adjacent.get(id)!, (peer) => index.get(peer)!).sort((a, b) => a - b));
+  const locations = locateRegions(ordered);
+  const geo = geographic && locations ? geographicPlan(locations, neighbors, width, height, portrait) : null;
+  const base = geo?.positions ?? (mixed ? arrange(neighbors, width, height, portrait)
+    : automaticPositions(nodes.length, hub, portrait).map(([x, y]) => ({ x, y })));
   const slots = base.map(({ x, y }) => ({ x: 420 + x, y: 260 + y }));
   const occupied = (slot: Position) => reserved.some((pin) =>
     Math.abs(pin.x - slot.x) < width + 8 && Math.abs(pin.y - slot.y) < height + 8);
@@ -132,5 +140,14 @@ export function layoutTopology(nodes: Node[], edges: Edge[], portrait = false): 
       result[node.id] = extra;
     }
   }
-  return result;
+  // 拖动越界时只撤去成员或标题会被误标的分区，其他区域和固定点仍保留。
+  const areas = (geo?.areas ?? []).map((area) => ({ ...area, x: area.x + 420, y: area.y + 260 }))
+    .filter((area) => !reserved.length || ordered.every(({ id }, i) => {
+      const { x, y } = result[id];
+      const right = area.x + area.width, bottom = area.y + area.height;
+      const member = slots[i].x >= area.x && slots[i].x < right && slots[i].y >= area.y && slots[i].y < bottom;
+      if (member) return x >= area.x && x + width <= right && y >= area.y + 37 && y + height <= bottom;
+      return x + width <= area.x || x >= right || y + height <= area.y || y >= bottom;
+    }));
+  return { positions: result, areas, canFit: !!locations };
 }

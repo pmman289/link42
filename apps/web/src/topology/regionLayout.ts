@@ -3,7 +3,7 @@ import { cost as drawingCost } from "./arrange";
 import type { Grouped } from "./groups";
 
 // 示意图的东西、南北相对顺序，向右为东、向下为南。没有为自定义地域推测坐标。
-const anchors = new Map<string, [number, number]>([
+export const regionAnchors = new Map<string, [number, number]>([
   ["北美", [0, 2]], ["南美", [1, 8]], ["欧洲", [3, 0]], ["非洲", [3, 7]],
   ["中东", [4, 4]], ["南亚", [5, 5]], ["东南亚", [6, 6]], ["新加坡", [6, 7]],
   ["内地", [7, 3]], ["香港", [7.2, 5]], ["澳门", [7, 5]], ["台湾", [8, 4.5]],
@@ -18,7 +18,7 @@ export function fitRegionGroups(
 ): Arrangement | null {
   const { groups, crossings } = data;
   if (!width || data.by !== "region" || groups.length < 2 || groups.length > 6) return null;
-  const locations = groups.map((group) => anchors.get(group.name));
+  const locations = groups.map((group) => regionAnchors.get(group.name));
   const known = locations.filter((item) => item !== undefined);
   if (known.length < 2) return null;
   const lines = crossings.map(({ from, to }): [number, number] => [groups.indexOf(from), groups.indexOf(to)]);

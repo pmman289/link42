@@ -26,6 +26,16 @@ describe("拓扑路径", () => {
     }
   });
 
+  it("同一侧的通道已有长线时，换一侧绕过节点并保持两个真实端点", () => {
+    const cards = [start, middle, end];
+    const first = routeLink(start, end, cards, routing);
+    const alternative = routeLink(start, end, cards, { ...routing, previous: [first] });
+    expect(Math.abs(first.point(.5).y - alternative.point(.5).y)).toBeGreaterThan(11);
+    expect(alternative.point(0).x).toBe(start.x);
+    expect(alternative.point(1).x).toBe(end.x);
+    expect(alternative.samples.some((p, i) => i && through(alternative.samples[i - 1], p, middle, 92, 34))).toBe(false);
+  });
+
   it("并行隧道使用分开的路径，终点在卡片边缘", () => {
     const lines = [-8.5, 8.5].map((offset) => routeLink(start, end, [start, end], { ...routing, offset }));
     expect(lines[0].point(0)).toEqual({ x: 92, y: 8.5 });
@@ -50,8 +60,11 @@ describe("拓扑路径", () => {
   });
 
   for (const portrait of [false, true]) {
-    it(`96 节点 384 对直连在${portrait ? "窄" : "宽"}屏上沿行列之间的空隙绕过卡片`, () => {
-      const nodes = Array.from({ length: 96 }, (_, i) => ({ id: i + 1, topology_x: null, topology_y: null }));
+    it.each([false, true])(`96 节点 384 对直连在${portrait ? "窄" : "宽"}屏上沿网格通道绕过卡片（地域拟合 %s）`, (geographic) => {
+      const regions = ["欧洲", "香港", "东京", "广州", "北美", "杭州"];
+      const nodes = Array.from({ length: 96 }, (_, i) => ({
+        id: i + 1, topology_x: null, topology_y: null, region: geographic ? regions[i % regions.length] : null,
+      }));
       const pairs = nodes.flatMap(({ id }) => [1, 5, 11, 27].map((step) => ({
         local_node_id: id, peer_node_id: (id - 1 + step) % nodes.length + 1,
       })));

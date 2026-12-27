@@ -2,6 +2,9 @@ import type { Position } from "../topologyLayout";
 
 type Line = [number, number];
 
+// 密集图的行列间须容纳绕行通道和节点两侧的安全距离。
+export const gridGap = { x: 94, y: 81 };
+
 export function needsGrid(nodes: number, pairs: number) {
   return nodes > 72 || pairs > 180;
 }
@@ -172,8 +175,15 @@ function spread(original: Position[], angle: number, width: number, height: numb
   return points;
 }
 
+export type Limit = { left: number; top: number; right: number; bottom: number };
+
+function inside({ x, y }: Position, box: Limit) {
+  return box.left <= x && box.right >= x && box.top <= y && box.bottom >= y;
+}
+
 // 局部退火只重新计分受移动点影响的线段。固定种子和步数，让不同刷新得到相同的布局。
-function untangle(points: Position[], lines: Line[], width: number, height: number, seed: number, temperature = 70) {
+export function untangle(points: Position[], lines: Line[], width: number, height: number,
+  seed: number, temperature = 70, limits?: Limit[]) {
   const sample = () => (seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0) / 4294967296;
   const minX = Math.min(...points.map((p) => p.x)) - width * .6;
   const maxX = Math.max(...points.map((p) => p.x)) + width * .6;
@@ -188,11 +198,17 @@ function untangle(points: Position[], lines: Line[], width: number, height: numb
     const current = points[index];
     const heat = 1 - i / steps;
     const span = heat * 3 + .25;
-    const x = current.x + (sample() - .5) * span * width * 2;
-    const y = current.y + (sample() - .5) * span * height * 2.8;
-    if (x < minX || x > maxX || y < minY || y > maxY) continue;
-    const other = points.findIndex((p, k) => k !== index && Math.abs(p.x - x) < width + 29 && Math.abs(p.y - y) < height + 29);
-    if (other !== -1 && sample() > .15) continue;
+    let x = current.x + (sample() - .5) * span * width * 2;
+    let y = current.y + (sample() - .5) * span * height * 2.8;
+    if (limits) {
+      const { left, right, top, bottom } = limits[index];
+      x = Math.max(left, Math.min(right, Math.round(x / 8) * 8));
+      y = Math.max(top, Math.min(bottom, Math.round(y / 8) * 8));
+    } else if (x < minX || x > maxX || y < minY || y > maxY) continue;
+    const other = points.findIndex((p, k) => k !== index &&
+      Math.abs(p.x - x) < width + (limits ? 68 : 29) && Math.abs(p.y - y) < height + (limits ? 56 : 29));
+    if (other !== -1 && (sample() > .15 || (limits &&
+      (!inside(current, limits[other]) || !inside(points[other], limits[index]))))) continue;
     const moved = other === -1 ? index : -1;
     const before = cost(points, lines, width, height, moved);
     points[index] = other === -1 ? { x, y } : points[other];
@@ -234,7 +250,7 @@ export function arrange(neighbors: number[][], width: number, height: number, po
     queue.forEach((id, i) => {
       const row = Math.floor(i / columns);
       const column = row % 2 ? columns - 1 - i % columns : i % columns;
-      grid[id] = { x: column * (width + 94), y: row * (height + 81) };
+      grid[id] = { x: column * (width + gridGap.x), y: row * (height + gridGap.y) };
     });
     return grid;
   }

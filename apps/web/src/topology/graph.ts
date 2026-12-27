@@ -18,6 +18,7 @@ export type Tunnel = {
 
 export type Relationship = TopologyDisplayEdge & {
   tone: TopologyTone;
+  latency: number | null;
   caption: string;
   description: string;
   tunnels: Tunnel[];

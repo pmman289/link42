@@ -10,7 +10,7 @@ for (const [latitude, ...bounds] of land) {
 }
 const outline = bands.join("");
 
-// 仅作底纹。自动布局和用户拖动的位置均与真实经纬度无关。
+// 仅作底纹。地域拟合保持相对方位，不使用这张底图的投影比例。
 export function WorldGrid() {
   return (
     <svg className="worldGrid" viewBox="-180 -84 360 146" aria-hidden="true" preserveAspectRatio="xMidYMid meet">
