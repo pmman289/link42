@@ -8,8 +8,12 @@ Link42 帮助维护 DN42、家庭实验室和小型多机房网络的运营者�
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/link42-topology.png">
-  <img src="docs/assets/readme/link42-dashboard.png" alt="Link42 网络概览。拓扑上标出链路延迟和丢包，右下列表按状态显示受管连接。">
+  <img src="docs/assets/readme/link42-dashboard.png" alt="Link42 网络概览。拓扑标出链路延迟和丢包率，下方列表按状态显示受管连接。">
 </picture>
+
+在拓扑上悬停或用 Tab 聚焦节点，即可突出相邻线路。点击「需关注」可直接筛选波动和不可达的链路。流光只提示探测状态，方向和速度均与实际流量无关。
+
+在登录页、账户菜单或拓扑工具栏可以暂停动效。浏览器会记住选择。开启系统的「减少动态效果」后，界面自动静止。
 
 截图取自本仓库的浏览器回归环境，使用测试节点与文档地址。另见[手机深色界面](docs/assets/readme/link42-mobile.png)、[双端连接设置](docs/assets/readme/link42-icmp-link.png)和[端口台账](docs/assets/readme/link42-port-inventory.png)。
 

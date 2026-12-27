@@ -26,7 +26,9 @@ flowchart LR
 
 主控保存管理员密码哈希和令牌摘要。运行时仍需取回的 WireGuard 密钥、部署快照和任务敏感字段由[存储层](../apps/api/link42_api/secret_store.py)使用主密钥保护。主控能向节点下发影响网络与服务的配置。尤其要复核 `wg-quick` 的启停钩子，它们可能以节点服务的权限执行命令。
 
-Web 使用 React、TypeScript 和 Vite。浏览器导航记录工作区位置，主题偏好可保存在本机。表单、一次性凭据和请求状态留在当前会话。切换节点、关闭对话框或退出后，界面忽略已过期的请求结果。支持[版本校验](../apps/api/link42_api/revisions.py)的资源在读取时返回 `X-Link42-Revision`，写入时可用 `X-Link42-If-Revision` 绑定该版本。收到 412 应重新读取并核对改动。旧客户端省略版本头时沿用兼容行为。
+Web 使用 React、TypeScript 和 Vite。浏览器导航记录工作区位置，主题和动效偏好可保存在本机。表单、一次性凭据和请求状态留在当前会话。切换节点、关闭对话框或退出后，界面忽略已过期的请求结果。支持[版本校验](../apps/api/link42_api/revisions.py)的资源在读取时返回 `X-Link42-Revision`，写入时可用 `X-Link42-If-Revision` 绑定该版本。收到 412 应重新读取并核对改动。旧客户端省略版本头时沿用兼容行为。
+
+登录页的[地球](../apps/web/src/NetworkGlobe.tsx)与拓扑底图使用随包提供的 [Natural Earth 1:110m 陆地数据](https://www.naturalearthdata.com/downloads/110m-physical-vectors/110m-land/)。地球上的连线是示意图。页面无需请求外部地图服务，也不会用节点地址推算地理位置。
 
 ## 连接与配置
 
@@ -86,6 +88,8 @@ Web 使用 React、TypeScript 和 Vite。浏览器导航记录工作区位置，
 ## 拓扑、监测与诊断
 
 - [拓扑](../apps/api/link42_api/topology.py)只为互相引用的双端 WireGuard 和有两个端点的 GRE 画边。每条边分别携带两端状态和方向性监测摘要。前端拖动时预览坐标，保存后由主控持久化。还原布局会清空自定义位置。
+- [概览统计](../apps/web/src/NetworkStats.tsx)的圆环分别显示在线节点和正常链路占比。平均延迟只计入最后一次探测成功且有延迟读数的方向，丢包率按样本数加权。小图按各方向当前读数排列，超过 16 个方向时按组取峰值。查看历史变化请打开链路监测。
+- [拓扑连线](../apps/web/src/NetworkEdge.tsx)按节点对合并。正常和波动的连线可显示流光，不可达的连线标有叉号，已停用和无样本的连线保持静止。合并后的连线超过 48 条时，只对当前高亮的连线启用流光。流光与实际带宽和流量方向无关。
 - [链路监测](../apps/api/link42_api/monitoring.py)按接口或 GRE 端点独立调度。每次最多返回 10 个到期目标。主控按归属、启用状态、目标和时间边界接收样本，按保留期清理。换址后旧目标的样本不进入新摘要。列表默认统计最近一小时，按目标取有界样本再按时间正序计算，详见[性能说明](performance.md)。
 - [节点插件](node-plugin-architecture.md)处理 BIRD 文件校验、部署和端口台账。台账扫描读取本机监听信息，需选择后才登记。数据源缺失或结果截断时不能据此认定端口空闲。
 - `GET /api/health` 检查进程响应，`GET /api/ready` 检查能否从数据库读到当前主控版本。管理员可通过 `GET /api/metrics` 查看本进程请求统计，通过 `GET /api/tasks` 分页查看任务元数据。列表不读取配置正文。排障时保留任务编号、节点与 `X-Request-ID`，勿公开任务详情中的原始数据。
