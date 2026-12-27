@@ -5,7 +5,7 @@ import { useNetwork } from "../console/useNetwork";
 import { useNotify, useOperations } from "../console/useOperations";
 import { formatTaskResultForUser } from "../errors";
 import { isNodeSelectable } from "../networkOverview";
-import { importScanUnavailableMessage, nodeSupportsWgQuickImport, nodeSystemLabel } from "../nodePlatform";
+import { importScanUnavailableMessage, nodeServiceManager, nodeSupportsWgQuickImport, nodeSystemLabel } from "../nodePlatform";
 import NodeWorkspace from "../NodeWorkspace";
 import { monitorTarget } from "../monitorTarget";
 import { pollAgentTask } from "../pollAgentTask";
@@ -86,6 +86,7 @@ export default function NodeWorkspacePanel({ node, open, back, retry }: Props) {
           : { kind: "gre", nodeId: node.id, ref: item.connection_ref })}
         onMonitor={(item, endpoint) => open({ kind: "monitor", target: monitorTarget(
           item.protocol_type, endpoint?.id ?? item.id, node.id, node.name, endpoint?.interface_name || item.name, item,
+          nodeServiceManager(node),
         ) })} />
       {candidates.error && <div className="syncIssue" role="alert">
         <span>导入候选读取失败。{candidates.error}</span>

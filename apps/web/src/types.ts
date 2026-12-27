@@ -131,6 +131,7 @@ export type MonitorDialogTarget = {
   nodeId: number;
   nodeName: string;
   subject: string;
+  serviceManager: string;
   suggestedIp?: string;
 };
 

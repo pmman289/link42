@@ -7,6 +7,7 @@ from browser_async_ui import hold
 from browser_web_forms import button, fixture_interface, write_to
 from browser_workflows import browser as browser, engine as engine, panel as panel
 from link42_api import main
+from visual_workflows import check_layout
 
 BOUND = "/api/wireguard/configs/1/link-monitor"
 ITEM = "/api/link-monitors/1"
@@ -180,3 +181,56 @@ def test_an_empty_draft_cannot_reactivate_after_a_short_lived_monitor(panel):
     button(dialog, "载入当前设置").click()
     expect(name).to_have_value("")
     expect(button(dialog, "保存监测")).to_be_enabled()
+
+
+@pytest.mark.parametrize("protocol", ["wireguard", "gre"])
+def test_peer_link_local_monitor_defaults_follow_the_direction_and_preserve_edits(panel, protocol):
+    page = panel
+    link = {
+        "peer_node_id": 2, "local_interface_name": "e1", "peer_interface_name": "w1",
+        "local_tunnel_ips": ["10.42.0.1/30", "fe80::1/64"],
+        "peer_tunnel_ips": ["10.42.0.2/30", "fe80::2/64"],
+    }
+    if protocol == "wireguard":
+        other_admin(page, "POST", "/api/nodes/1/wireguard/managed-links", {
+            **link, "local_listen_port": 51001, "peer_listen_port": 51002,
+            "local_endpoint_host": "192.0.2.1", "peer_endpoint_host": "192.0.2.2",
+        })
+        expected = "fe80::2%e1"
+    else:
+        with main.SessionLocal.begin() as db:
+            db.get(main.models.Node, 1).agent_platform = {"service_manager": "openwrt-uci"}
+        other_admin(page, "POST", "/api/nodes/1/connections/managed", {
+            **link, "local_outer_ip": "192.0.2.1", "peer_outer_ip": "192.0.2.2", "risk_accepted": True,
+        })
+        expected = "fe80::2%gre4-e1"
+
+    page.reload()
+    button(page, "杭州 192.0.2.1 在线").click()
+    if protocol == "gre":
+        page.set_viewport_size({"width": 375, "height": 812})
+    page.locator(".connectionMonitor").click()
+    dialog = page.get_by_role("dialog", name="链路监测")
+    target = dialog.locator("[name=target_host]")
+    expect(target).to_have_value(expected)
+    check_layout(page, f"monitor-{protocol}", **page.viewport_size)
+    page.keyboard.press("Escape")
+    page.reload()
+    button(page, "链路监测").click()
+    page.get_by_role("button", name="杭州 到 上海 的监测").click()
+    expect(target).to_have_value(expected)
+    with page.expect_response(lambda r: r.url.endswith("/link-monitor") and r.request.method == "POST") as saved:
+        button(dialog, "保存监测").click()
+    assert saved.value.json()["target_host"] == expected
+    expect(dialog.locator(".modalHeader")).to_contain_text(expected)
+    page.keyboard.press("Escape")
+    reverse = page.get_by_role("button", name="上海 到 杭州 的监测")
+    reverse.click()
+    expect(target).to_have_value("fe80::1%w1")
+    target.fill("10.42.0.1")
+    button(dialog, "保存监测").click()
+    expect(dialog.locator(".modalHeader")).to_contain_text("10.42.0.1")
+    page.keyboard.press("Escape")
+    reverse.click()
+    dialog.locator(".monitorSettingsToggle").click()
+    expect(target).to_have_value("10.42.0.1")

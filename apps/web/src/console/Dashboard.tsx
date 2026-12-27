@@ -6,6 +6,7 @@ import { monitorTarget } from "../monitorTarget";
 import { NetworkOverview } from "../NetworkOverview";
 import { isNodeSelectable, preferredEnd, type Direction } from "../networkOverview";
 import { NodeDirectory } from "../NodeDirectory";
+import { nodeServiceManager } from "../nodePlatform";
 import NodeWorkspacePanel from "../nodes/NodeWorkspacePanel";
 import type { NodeItem, TopologyDisplayEdge, TopologyEdge } from "../types";
 import { DialogOutlet } from "./DialogOutlet";
@@ -110,9 +111,10 @@ function Workspace({ account, theme, toggleTheme, notifications, navigation, dia
 
   function monitor(link: TopologyEdge, side: Direction) {
     const id = link[`${side}_node_id`];
-    const name = nodes.find((node) => node.id === id)?.name || `节点 #${id}`;
+    const local = nodes.find((node) => node.id === id);
     open({ kind: "monitor", target: monitorTarget(
-      link.protocol_type, link[`${side}_interface_id`], id, name, link[`${side}_interface_name`],
+      link.protocol_type, link[`${side}_interface_id`], id, local?.name || `节点 #${id}`,
+      link[`${side}_interface_name`], undefined, nodeServiceManager(local ?? null),
     ) });
   }
 

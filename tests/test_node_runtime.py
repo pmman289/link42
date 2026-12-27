@@ -11,7 +11,7 @@ from urllib import error, request
 
 import pytest
 
-from link42_agent import client as transport, controller_http, main, runtime
+from link42_agent import client as transport, controller_http, link_monitor, main, runtime
 from link42_agent.client import AgentClient, AgentConnectionError, AgentHttpError
 from link42_agent.commands import subprocess_env
 from link42_agent.config import AgentConfig, load_config_from_env
@@ -199,6 +199,25 @@ def test_monitor_poll_discards_wrong_targets_without_running_commands(client, mo
     assert "credential-fixture" not in failed["error"]
     assert len(sanitize_error("测试", 4).encode()) <= 4
     assert sanitize_error("oversized", 0) == ""
+
+
+@pytest.mark.parametrize(("binary", "target"), [("ping6", "fe80::2%wg-e1"), ("ping", "fe80::2%gre4-e1")])
+def test_monitor_preserves_local_device_from_poll_to_ping_and_report(client, monkeypatch, binary, target):
+    row = {"id": 5, "target_host": target, "timeout_seconds": 2}
+    post = Mock(side_effect=[{"monitors": [row]}, {"status": "ok"}])
+    ping = Mock(return_value={"returncode": 0, "stdout": "64 bytes from fe80::2: time=3.4 ms"})
+    monkeypatch.setattr(client, "_post_json", post)
+    monkeypatch.setattr(link_monitor.shutil, "which", lambda name: f"/bin/{name}" if name == binary else None)
+    monkeypatch.setattr(link_monitor, "run_command", ping)
+    main.run_monitors(client, client.poll_link_monitors())
+    ping.assert_called_once()
+    command = ping.call_args.args[0]
+    assert command[0] == f"/bin/{binary}" and command[-1] == target
+    path, payload = post.call_args.args
+    assert path == "/api/agent/link-monitors/result"
+    result, = payload["results"]
+    assert result["monitor_id"] == 5 and result["target_host"] == target
+    assert result["success"] and result["latency_ms"] == 3.4
 
 
 def test_closing_client_does_not_recache_inflight_connection(client, monkeypatch):

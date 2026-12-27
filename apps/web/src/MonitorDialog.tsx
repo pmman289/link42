@@ -54,7 +54,7 @@ function useMonitorData(target: MonitorDialogTarget, range: string, interval: nu
           if (signal.aborted) return;
           const item = list.find((link) => link.endpoints.some((ep) =>
             ep.node_id === target.nodeId && ep.endpoint_ref === target.key));
-          hint.current = item ? suggestedIp(item, target.key) : "";
+          hint.current = item ? suggestedIp(item, target.key, target.serviceManager) : "";
         }
         let detail = null;
         if (monitor) {
@@ -241,7 +241,7 @@ export default function MonitorDialog({ target, online, refreshInterval, pending
               <Field label="监测名称" wide hint={draft ? "留空保留原名称。" : "留空时使用接口名称生成。"}>
                 <input name="name" maxLength={80} defaultValue={draft?.name ?? ""} />
               </Field>
-              <Field label="目标 IP" hint="建议使用对端隧道 IP。">
+              <Field label="目标 IP" hint="优先探测对端链路本地地址，% 后是本端接口名。">
                 <input name="target_host" placeholder="10.42.0.2" defaultValue={draft?.target_host || hint || ""} required />
               </Field>
               <Field label="检测间隔（秒）" hint="可填 1 至 300">
