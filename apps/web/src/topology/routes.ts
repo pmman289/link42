@@ -18,12 +18,12 @@ function mix(a: Position, b: Position, t: number) {
 }
 
 // 大图的行列间有固定空隙。先试单条通道，沿途有障碍再组合起点和终点旁的两条通道。
-// 同一行上的多条长线交替从两侧绕开，位置只取决于两端编号。
+// 同一行上的多条长线交替从两侧绕开，锁定后把相邻线分到不同位置。
 function corridor(a: Position, b: Position, cards: Card[], rx: number, ry: number, seed: number) {
   const clear = (path: Position[]) => path.every((p, i) =>
     i === 0 || !cards.some((card) => through(path[i - 1], p, card, rx, ry)));
-  const gapX = rx + 30 + seed % 16;
-  const gapY = ry + 26 + seed % 10;
+  const gapX = rx + 10 + Math.floor(seed / 2) % 5 * 14;
+  const gapY = ry + 9 + Math.floor(seed / 2) % 5 * 12;
   const side = seed % 2 ? 1 : -1;
   const sx = Math.sign(b.x - a.x) || side;
   const sy = Math.sign(b.y - a.y) || side;
@@ -115,7 +115,7 @@ function rounded(via: Position[]): Route {
   return { path, length, point, samples, docked: false };
 }
 
-type Routing = { width: number; height: number; radial: boolean; offset?: number; pairCount?: number };
+type Routing = { width: number; height: number; radial: boolean; offset?: number; pairCount?: number; lane?: number };
 
 export function routeLink(from: Card, to: Card, nodes: Card[], options: Routing): Route {
   const { width, height, radial, offset = 0, pairCount = 0 } = options;
@@ -135,7 +135,8 @@ export function routeLink(from: Card, to: Card, nodes: Card[], options: Routing)
       return { path: curvePath(curve), point, samples, length: distance(curve.a, curve.d), docked: true };
     }
   }
-  const via = detour(a, b, cards, rx, ry, 31 * from.id + 13 * to.id, needsGrid(nodes.length, pairCount));
+  const lane = options.lane ?? (31 * from.id + 13 * to.id) % 17;
+  const via = detour(a, b, cards, rx, ry, lane, needsGrid(nodes.length, pairCount));
   // 裁到卡片边界，淡化背景节点时也不能让连线透过卡片文字。
   function dock(p: Position, next: Position, center: Position) {
     const dx = next.x - p.x, dy = next.y - p.y;

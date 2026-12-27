@@ -319,6 +319,45 @@ def test_large_hub_and_matrix_pages(panel):
     expect(root.locator(".zoomGroups")).to_be_visible()
 
 
+def test_dense_grid_keeps_neighbors_in_frame(panel):
+    page = panel
+    page.locator(".welcomePanel").wait_for()
+    page.set_viewport_size({"width": 1440, "height": 920})
+    page.emulate_media(reduced_motion="reduce")
+    with main.SessionLocal.begin() as db:
+        nodes = sample_nodes(db, 96)
+        endpoints = [(i, 1 + (i - 1 + step) % 96) for i in range(1, 97) for step in (1, 5, 11, 27)]
+        sample_links(db, nodes, samples=1, endpoints=endpoints)
+    page.reload()
+    root = page.locator(".topologyPanel")
+    expect(root.locator(".zoomGroups")).to_be_visible()
+    expect(root.locator(".topologyTitle")).to_contain_text("384 条链路")
+    expect(root.locator(".react-flow__edge")).to_have_count(0)
+    root.get_by_role("button", name="展开全部节点").click()
+    expect(root.locator(".react-flow__edge")).to_have_count(384)
+    root.get_by_label("定位节点").select_option("1")
+    expect(root.locator(".topologyNode.related")).to_have_count(9)
+    expect(root.locator(".react-flow__edge")).to_have_count(8)
+    expect(root.locator(".selectedBar")).to_contain_text("8 个对端 · 8 条链路")
+    shot(root, "grid-locked")
+    assert root.evaluate("""el => {
+        const area = el.querySelector('.topologyPlane').getBoundingClientRect()
+        return [...el.querySelectorAll('.topologyNode.related')].every(node => {
+            const b = node.getBoundingClientRect()
+            return b.left >= area.left && b.right <= area.right && b.top >= area.top && b.bottom <= area.bottom
+        })
+    }""")
+    root.get_by_role("button", name="只看直连").click()
+    expect(root.locator(".peerTile")).to_have_count(8)
+    root.locator('[data-mode="matrix"]').click()
+    root.get_by_label("矩阵行节点").select_option("0")
+    root.get_by_label("矩阵列节点").select_option("95")
+    expect(root.locator(".matrixSelection")).to_contain_text("杭州 ↔ node-96")
+    root.get_by_role("button", name="定位", exact=True).click()
+    expect(root.locator(".topologyNode.related")).to_have_count(2)
+    expect(root.locator(".react-flow__edge")).to_have_count(1)
+
+
 def test_viewports_and_accessibility(multi, axe_script):
     page = multi
     root = page.locator(".topologyPanel")

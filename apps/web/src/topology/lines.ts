@@ -9,7 +9,7 @@ export type Segment = { pairId: string; tunnelId?: string; route: Route };
 export type Wire = FlowEdge<NetworkEdgeData>;
 
 /** 以实际卡片中心作为坐标原点。放大后按稳定的接口 ID 顺序展开平行线。 */
-export function routeNetwork(nodes: FlowNode[], pairs: Relationship[], split: boolean) {
+export function routeNetwork(nodes: FlowNode[], pairs: Relationship[], split: boolean, isolate?: string) {
   const centers = nodes.map(({ position, id, width, height }) => ({
     id: Number(id), x: position.x + width! / 2, y: position.y + height! / 2,
   }));
@@ -17,13 +17,15 @@ export function routeNetwork(nodes: FlowNode[], pairs: Relationship[], split: bo
   const routes: Segment[] = [];
   const radial = nodes.length > 7;
   for (const pair of pairs) {
+    if (isolate && pair.id !== isolate && pair.local_node_id !== +isolate && pair.peer_node_id !== +isolate) continue;
     const a = byId.get(pair.local_node_id)!, b = byId.get(pair.peer_node_id)!;
     const separate = split && pair.link_count > 1;
     const ids = separate ? pair.links.map((link) => link.id).sort() : [undefined];
+    const lane = isolate ? routes.length : undefined;
     ids.forEach((tunnelId, index) => {
       const offset = (index - (ids.length - 1) / 2) * Math.min(17, 40 / Math.max(1, ids.length - 1));
       const route = routeLink(a, b, centers, {
-        width: nodes[0].width!, height: nodes[0].height!, radial, offset, pairCount: pairs.length,
+        width: nodes[0].width!, height: nodes[0].height!, radial, offset, pairCount: pairs.length, lane,
       });
       routes.push({ pairId: pair.id, tunnelId, route });
     });

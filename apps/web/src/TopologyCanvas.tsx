@@ -12,6 +12,7 @@ import { WorldGrid } from "./artwork/WorldGrid";
 import { NodeIcon } from "./NodeDirectory";
 import { COMPACT_HEIGHT, COMPACT_WIDTH, layoutTopology, NODE_HEIGHT, NODE_WIDTH } from "./topologyLayout";
 import { endpoint, type Graph } from "./topology/graph";
+import { needsGrid } from "./topology/arrange";
 import { MapBar } from "./topology/Controls";
 import { groupNames } from "./topology/groups";
 import { ZoomGroups } from "./topology/GroupMap";
@@ -67,7 +68,7 @@ function MapTools({ nodes, layoutKey, explorer, grouped, onScale }: {
   const lastFit = useRef("");
   const previous = useRef<Viewport | null>(null);
   const lastFocus = useRef("");
-  const { focus, selectedPair, metrics, setMetrics } = explorer;
+  const { focus, selectedPair, metrics, setMetrics, graph } = explorer;
   const target = focus?.locate ? focus.id : "";
   const fit = useCallback((animate = false, chosen = nodes) => {
     const padding = { top: "22px", bottom: "67px", x: "4%" } as const;
@@ -90,16 +91,18 @@ function MapTools({ nodes, layoutKey, explorer, grouped, onScale }: {
     }
     if (target && (target !== lastFocus.current || resized)) {
       if (!resized && !previous.current) previous.current = getViewport();
-      const ends = selectedPair ? [String(selectedPair.local_node_id), String(selectedPair.peer_node_id)] : [target];
-      fit(!resized, nodes.filter((node) => ends.includes(node.id)));
+      const ends = selectedPair
+        ? new Set([selectedPair.local_node_id, selectedPair.peer_node_id])
+        : new Set([+target, ...graph.adjacent.get(+target)!.keys()]);
+      fit(!resized, nodes.filter((node) => ends.has(+node.id)));
     } else if (resized) fit();
     else if (!focus && lastFocus.current) {
       if (previous.current) void setViewport(previous.current, cameraOptions());
       else fit(true);
       previous.current = null;
     }
-    lastFocus.current = target;
-  }, [fit, width, height, layoutKey, viewportInitialized, target, nodes, selectedPair, focus, setViewport, getViewport]);
+    if (target || !focus) lastFocus.current = target;
+  }, [fit, width, height, layoutKey, viewportInitialized, target, nodes, selectedPair, graph, focus, setViewport, getViewport]);
 
   return (
     <div className="mapTools nodrag nopan" aria-label="拓扑视图控制" role="group">
@@ -207,8 +210,10 @@ export default function TopologyCanvas(props: CanvasProps) {
   const routesKey = split ? JSON.stringify(graph.pairs.map((pair) => pair.links.map((link) => link.id).sort())) : "";
   // 大图默认可能直接进分组，等待首次适配完成后再决定是否需要逐条规划路径。
   const visible = zoom !== null && !grouped;
-  const geometry = useMemo(() => visible ? routeNetwork(nodes, graph.pairs, split) : null,
-    [positions, topologyDraftPositions, routesKey, split, visible]);
+  // 大图的多条半透明背景线叠在同一通道上仍会变成实线。锁定时只画该节点或节点对的连线。
+  const isolate = needsGrid(nodes.length, graph.pairs.length) ? focus?.id : undefined;
+  const geometry = useMemo(() => visible ? routeNetwork(nodes, graph.pairs, split, isolate) : null,
+    [positions, topologyDraftPositions, routesKey, split, visible, isolate]);
   const edges = useMemo(() => geometry && zoom !== null ? drawNetwork(graph, geometry, zoom, compact, metrics, selectedTunnel) : [],
     [graph, geometry, zoom, compact, metrics, selectedTunnel]);
   const active = focus?.id ?? hovered ?? focused;
