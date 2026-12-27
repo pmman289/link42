@@ -159,7 +159,7 @@ function PlainEndpoint({ name, defaultValue, placeholder, disabled, locked, load
     defaultValue={defaultValue}
     aria-labelledby={label?.labelId}
     aria-describedby={label?.hintId}
-    aria-label={label ? undefined : placeholder}
+    aria-label={label?.label ?? placeholder}
     readOnly={locked || loading}
     disabled={disabled}
     placeholder={loading ? "正在加载地址选项…" : placeholder}

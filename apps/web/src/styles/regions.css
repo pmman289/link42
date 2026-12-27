@@ -1,0 +1,64 @@
+.regionPicker { position: relative; min-width: 0; }
+.regionControl {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  padding: 0 4px 0 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: 9px;
+  background: var(--surface-solid);
+  color: var(--muted);
+  transition: border-color .16s, box-shadow .16s;
+}
+.regionControl:focus-within { color: var(--accent); border-color: var(--accent); box-shadow: var(--focus); }
+.regionControl:has(:disabled) { background: var(--surface-muted); }
+.regionControl input, .regionControl input:focus {
+  background: transparent;
+  border: none;
+  box-shadow: none;
+  min-height: 36px;
+  padding: 7px 4px;
+  border-radius: 0;
+}
+.regionControl .toolButton { width: 28px; flex-basis: 28px; height: 28px; color: var(--muted); }
+.regionArrow svg { transition: transform .18s var(--ease-out); }
+.regionControl[data-open=true] .regionArrow svg { transform: rotate(180deg); }
+.regionChoices {
+  position: absolute;
+  top: calc(100% + 5px);
+  inset-inline: 0;
+  z-index: 6;
+  padding: 4px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  border: 1px solid var(--border);
+  border-radius: 11px;
+  background: var(--surface-solid);
+  box-shadow: 0 12px 32px var(--shadow-strong), 0 2px 5px var(--shadow);
+}
+.regionChoices[data-above=true] { top: auto; bottom: calc(100% + 5px); }
+.regionChoices [role=option] {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 8px 10px;
+  min-height: 37px;
+  font-size: 14px;
+  border-radius: 7px;
+  cursor: pointer;
+  color: var(--text);
+}
+.regionChoices [role=option] > span { margin-right: auto; overflow-wrap: anywhere; }
+.regionChoices [role=option] small, .clusterMembers button small { color: var(--muted); font-size: 12px; }
+.regionChoices [role=option] small { flex: none; }
+.regionChoices [role=option][aria-selected=true] { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+.regionChoices [role=option][data-active=true], .regionChoices [role=option]:hover { background: var(--surface-subtle); }
+.regionChoices [role=option][data-active=true] { box-shadow: inset 0 0 0 1px var(--accent-line); }
+@media (prefers-reduced-motion: no-preference) {
+  .regionChoices { animation: fadeIn .14s var(--ease-out); }
+}
+@media (max-width: 760px) {
+  .regionChoices [role=option], .regionControl { min-height: 42px; }
+  .regionControl .toolButton { flex-basis: 34px; height: 34px; }
+}

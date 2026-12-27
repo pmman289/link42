@@ -21,7 +21,7 @@ function turn(a: Position, b: Position, c: Position) {
   return (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
 }
 
-function cost(points: Position[], lines: Line[], width: number, height: number, moved = -1) {
+export function cost(points: Position[], lines: Line[], width: number, height: number, moved = -1) {
   let value = 0;
   for (let i = 0; i < lines.length; ++i) {
     const [u, v] = lines[i];

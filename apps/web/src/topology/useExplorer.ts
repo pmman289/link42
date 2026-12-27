@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
+import { preferRegionGrouping } from "../regions";
 import type { TopologyDisplayEdge, TopologyResponse } from "../types";
 import { buildGraph, type Relationship } from "./graph";
 import { readLabels, type GroupBy, type NodeLabels } from "./groups";
@@ -15,7 +16,9 @@ export function useExplorer(topology: TopologyResponse, username: string) {
   const [mode, setMode] = useState<Mode>("all");
   const [picked, setPicked] = useState<Focus | null>(null);
   const [visited, setVisited] = useState<number[]>([]);
-  const [groupBy, setGroupBy] = useState<GroupBy>("network");
+  const [chosenGrouping, setGroupBy] = useState<GroupBy | null>(null);
+  const groupBy = useMemo<GroupBy>(() => chosenGrouping
+    ?? (preferRegionGrouping(orderedNodes) ? "region" : "network"), [chosenGrouping, orderedNodes]);
   const [groupKey, setGroupKey] = useState("");
   const [metrics, setMetrics] = useState(true);
   const storage = "link42.topology.groups.v1." + username;
@@ -70,8 +73,9 @@ export function useExplorer(topology: TopologyResponse, username: string) {
     setVisited([pair.local_node_id]);
     setPicked({ id: pair.id, tunnelId, locate: true });
   }
-  function group(key: string, by = groupBy) {
-    setGroupBy(by);
+  function group(key: string, by?: GroupBy) {
+    // 浏览组内成员不固定分组方式。只有切换下拉选项才覆盖随节点地域变化的默认值。
+    if (by) setGroupBy(by);
     setGroupKey(key);
     show("groups");
   }

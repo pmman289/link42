@@ -1,4 +1,5 @@
 import { nodeEndpointOptions } from "./nodeForms";
+import { regionKey, regionLabel, regionOptionName } from "./regions";
 import { monitoringPaused, topologySingleEdgeTone } from "./topologyState";
 import type { ConnectionEndpointItem, ConnectionItem, NodeItem, TopologyEdge, TopologyNode } from "./types";
 
@@ -13,10 +14,6 @@ export const statusNames: Record<string, string> = {
 
 export function isNodeSelectable(node: Pick<NodeItem, "status">): boolean {
   return node.status === "online";
-}
-
-export function regionName(node: Pick<NodeItem, "region">): string {
-  return node.region?.trim() || "未设置地域";
 }
 
 export function platformName(node: Pick<NodeItem, "agent_platform">): string {
@@ -42,9 +39,10 @@ export function filterNodes(nodes: NodeItem[], search: string, filter: NodeFilte
   let count = 0;
   let online = 0;
   for (const node of nodes) {
-    const region = regionName(node);
-    if (!matches(query, [
-      node.name, node.hostname, region, node.management_ip, node.public_ip, node.topology_endpoint,
+    const region = regionKey(node);
+    if (query && !matches(query, [
+      node.name, node.hostname, node.region, regionLabel(region), regionOptionName(node.region ?? ""),
+      node.management_ip, node.public_ip, node.topology_endpoint,
       ...node.endpoint_ips, ...node.internal_ipv4s,
     ])) continue;
     count++;
@@ -55,7 +53,7 @@ export function filterNodes(nodes: NodeItem[], search: string, filter: NodeFilte
     if (group) group.push(node);
     else groups.set(region, [node]);
   }
-  const sorted = Array.from(groups, ([region, items]) => ({ region, items }))
+  const sorted = Array.from(groups, ([key, items]) => ({ region: regionLabel(key), items }))
     .sort((a, b) => Number(a.region === "未设置地域") - Number(b.region === "未设置地域")
       || a.region.localeCompare(b.region, "zh-Hans-CN", { numeric: true }));
   return { groups: sorted, count, online };

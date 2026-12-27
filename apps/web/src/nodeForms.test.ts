@@ -13,6 +13,31 @@ function draft(text: string) {
   return data;
 }
 
+it("节点只保存一个地域，未改动的旧值绝不随其他字段覆盖", () => {
+  const form = draft("");
+  const old = { ...existing, region: " HK " };
+  const edit = () => nodeFormPayload(form, existing.endpoint_ips, old);
+  expect(edit()).not.toHaveProperty("region");
+  form.set("region", " HK ");
+  expect(edit()).not.toHaveProperty("region");
+  form.set("region", "东京");
+  expect(edit().region).toBe("东京");
+  expect(nodeFormPayload(form, ["router.local"]).region).toBe("东京");
+  form.set("region", "   ");
+  expect(edit().region).toBeNull();
+});
+
+it("带换行的旧地域在单行控件中仍可原样保留，新值继续校验长度", () => {
+  const savedRegion = " A\r\n" + "区".repeat(85) + " ";
+  const context = { endpointIps: ["router.local"], savedRegion };
+  const form = draft("");
+  form.set("region", " A" + "区".repeat(85) + " ");
+  expect(validateFormData(form, nodeEditFormRule, context)).toEqual([]);
+  expect(nodeFormPayload(form, existing.endpoint_ips, { ...existing, region: savedRegion })).not.toHaveProperty("region");
+  form.set("region", "区".repeat(81));
+  expect(validateFormData(form, nodeEditFormRule, context)[0].field).toBe("region");
+});
+
 it("未点击加号的入口地址也能通过校验并被保存", () => {
   const form = draft(" 2001:db8::1, example.org,2001:db8::1 ");
   for (const rule of [nodeCreateFormRule, nodeEditFormRule]) {

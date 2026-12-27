@@ -32,6 +32,13 @@ const wg: TopologyEdge = {
 };
 
 describe("节点目录", () => {
+  it("按地域自动归并，原始地名和组名都可搜索", () => {
+    const items = [node(1, { region: "广州" }), node(2, { region: " 深圳 ", status: "offline" })];
+    expect(filterNodes(items, "内地", "all")).toEqual({ count: 2, online: 1, groups: [{ region: "内地", items }] });
+    expect(filterNodes(items, "深圳", "unavailable").groups).toEqual([{ region: "内地", items: [items[1]] }]);
+    expect(filterNodes([node(3, { region: "Tokyo" })], "东京", "all").groups[0].region).toBe("日本");
+  });
+
   const nodes = [
     node(1, { name: "EDGE", endpoint_ips: ["192.0.2.5", "FD00::1"], internal_ipv4s: ["10.20.0.1/32"], region: "华南" }),
     node(2, { status: "offline", region: " 华南 " }), node(3, { status: "unknown", region: "  " }),

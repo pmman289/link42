@@ -75,7 +75,7 @@ export default function EndpointPicker({
         classNamePrefix="endpointSelect"
         aria-labelledby={fieldLabel?.labelId}
         aria-describedby={fieldLabel?.hintId}
-        aria-label={fieldLabel ? undefined : placeholder}
+        aria-label={fieldLabel?.label ?? placeholder}
         value={selectedOption}
         options={options}
         isDisabled={disabled || locked}

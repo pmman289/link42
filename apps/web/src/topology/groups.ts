@@ -1,10 +1,10 @@
-import { regionName } from "../networkOverview";
+import { regionKey, regionLabel } from "../regions";
 import type { TopologyNode } from "../types";
 import type { TopologyTone } from "../topologyState";
 import type { Graph, Relationship } from "./graph";
 
 export const groupNames = {
-  network: "按连接关系", region: "按地域", carrier: "按运营商", tag: "按自定义标签",
+  network: "按连接关系", region: "按地域", original: "按原始地域", carrier: "按运营商", tag: "按自定义标签",
 };
 export type GroupBy = keyof typeof groupNames;
 export type NodeLabels = Record<number, { carrier: string; tag: string }>;
@@ -117,12 +117,14 @@ export function groupNetwork(graph: Graph, by: GroupBy, labels: NodeLabels) {
   for (const node of graph.nodes) {
     const linked = graph.adjacent.get(node.id)!.size > 0;
     const value = by === "network" ? (linked ? String(auto!.get(node.id)) : "")
-      : by === "region" ? node.region?.trim() : labels[node.id]?.[by];
+      : by === "region" ? regionKey(node)
+      : by === "original" ? node.region?.trim() : labels[node.id]?.[by];
     const key = by + ":" + (value ?? "");
     let group = groups.get(key);
     if (!group) {
       const name = by === "network" ? (linked ? node.name + " 组" : "独立节点")
-        : by === "region" ? regionName(node) : value || (by === "carrier" ? "未设置运营商" : "未设置标签");
+        : by === "region" || by === "original" ? regionLabel(value ?? "")
+        : value || (by === "carrier" ? "未设置运营商" : "未设置标签");
       group = { key, name, members: [], inside: bundle(), outside: bundle() };
       groups.set(key, group);
     }
@@ -146,7 +148,7 @@ export function groupNetwork(graph: Graph, by: GroupBy, labels: NodeLabels) {
     crossing.set(key, line);
     crossCount += pair.link_count;
   }
-  return { groups: Array.from(groups.values()), crossings: Array.from(crossing.values()), crossCount, owners };
+  return { by, groups: Array.from(groups.values()), crossings: Array.from(crossing.values()), crossCount, owners };
 }
 
 export type Grouped = ReturnType<typeof groupNetwork>;

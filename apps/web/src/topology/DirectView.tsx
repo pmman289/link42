@@ -2,6 +2,7 @@ import { useMemo, useState } from "react";
 import { ArrowLeft, ChevronRight, Crosshair, Link2, Search } from "lucide-react";
 import { NodeIcon } from "../NodeDirectory";
 import { TopologyLegend } from "../NetworkOverview";
+import { regionKey, regionOptionName } from "../regions";
 import { endpoint, neighbor, pairCaption, toneText, type Relationship } from "./graph";
 import { NodePicker } from "./Controls";
 import type { ExplorerProps } from "./useExplorer";
@@ -23,7 +24,8 @@ export function DirectView({ explorer, openTopologyNode, openTopologyEdge }: Exp
   const keyword = query.trim().toLowerCase();
   const shown = dense && keyword ? links.filter((p) => {
     const node = peer(p);
-    return [node.name, node.region, endpoint(node), ...p.links.flatMap((l) => [l.local_interface_name, l.peer_interface_name])]
+    return [node.name, node.region, regionKey(node), regionOptionName(node.region ?? ""), endpoint(node),
+      ...p.links.flatMap((l) => [l.local_interface_name, l.peer_interface_name])]
       .some((value) => value?.toLowerCase().includes(keyword));
   }) : links;
 

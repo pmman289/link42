@@ -4,6 +4,7 @@ import type { TopologyEdge, TopologyNode } from "../types";
 import { through } from "./arrange";
 import { buildGraph, pairCaption } from "./graph";
 import { groupNetwork } from "./groups";
+import { fitRegionGroups } from "./regionLayout";
 
 const nodes: TopologyNode[] = Array.from({ length: 19 }, (_, i) => ({
   id: i + 1, name: "节点 " + (i + 1), status: "online", hostname: null, region: i < 5 ? "西" : "东",
@@ -56,7 +57,7 @@ describe("密集拓扑", () => {
   it("分组按真实隧道数统计组内、跨组和故障，所有节点只出现一次", () => {
     const graph = buildGraph({ nodes, edges });
     const labels = { 6: { carrier: "A", tag: "S" }, 7: { carrier: "B", tag: "S" } };
-    for (const by of ["network", "region", "carrier", "tag"] as const) {
+    for (const by of ["network", "region", "original", "carrier", "tag"] as const) {
       const { groups, crossings, crossCount } = groupNetwork(graph, by, labels);
       expect(groups.length).toBeGreaterThan(1);
       expect(new Set(groups.flatMap((g) => g.members))).toHaveLength(19);
@@ -71,6 +72,53 @@ describe("密集拓扑", () => {
     expect(network.groups).toHaveLength(4);
     expect(network.crossCount).toBe(7);
     expect(groupNetwork(graph, "region", {}).groups.map((g) => g.members.length).sort((a, b) => a - b)).toEqual([5, 14]);
+  });
+
+  it("19 节点按原地域自动归成 4 组，保留组内故障和并行链路，宽屏按相对方位排列", () => {
+    const regions = ["杭州", "上海", "长沙", "广州", "深圳", "东京", "大阪", "HK", "香港", "德国",
+      "Hong Kong", "香港", "香港", "香港", "香港", "英国", "香港", "法国", "德国"];
+    const graph = buildGraph({ nodes: nodes.map((node, i) => ({ ...node, region: regions[i] })), edges });
+    const original = groupNetwork(graph, "original", {});
+    expect(original.groups).toHaveLength(new Set(regions).size);
+    expect(original.owners.get(6)?.name).toBe("东京");
+    const data = groupNetwork(graph, "region", {});
+    expect(data.groups).toHaveLength(4);
+    expect(data.crossCount).toBe(8);
+    expect(data.crossings).toHaveLength(5);
+    expect(data.owners.get(6)?.inside.count).toBe(2);
+    expect(data.owners.get(18)?.inside.alarms).toBe(1);
+    expect(data.owners.get(6)?.outside.alarms).toBe(1);
+    expect(data.groups.reduce((sum, g) => sum + g.inside.count, 0)).toBe(19);
+    const slots = [{ x: 230, y: 65 }, { x: 870, y: 65 }, { x: 230, y: 203 }, { x: 870, y: 203 }];
+    const layout = fitRegionGroups(data, 1100, slots, 198, 268)!;
+    const position = (name: string) => layout.positions[data.groups.findIndex((g) => g.name === name)];
+    expect(position("欧洲").x).toBeLessThan(position("内地").x);
+    expect(position("日本").x).toBeGreaterThan(position("内地").x);
+    expect(position("香港").y).toBeGreaterThan(position("内地").y);
+    expect(fitRegionGroups(original, 1100, slots, 198, 268)).toBeNull();
+    for (const { from, to } of data.crossings) {
+      for (const other of data.groups.filter((g) => g !== from && g !== to)) {
+        expect(through(position(from.name), position(to.name), position(other.name), layout.w / 2, 41)).toBe(false);
+      }
+    }
+    expect(graph.byId.get(1)?.region).toBe("杭州");
+  });
+
+  it("不为单一地域和未识别的名称推测方位，超过六组跳过排列搜索", () => {
+    const diagram = (places: (string | null)[]) => {
+      const graph = buildGraph({ nodes: places.map((region, i) => ({ ...nodes[i], region })), edges: [] });
+      const data = groupNetwork(graph, "region", {});
+      const slots = data.groups.map((_, i) => ({ x: 100 + i % 3 * 300, y: 60 + Math.floor(i / 3) * 150 }));
+      return fitRegionGroups(data, 900, slots, 185, 270);
+    };
+    expect(diagram(["HK", "香港"])).toBeNull();
+    expect(diagram(["香港", "家庭网络", "沪日专线", null])).toBeNull();
+    const places = ["日本", "香港", "新加坡", "美国", "法国", "内地"];
+    const layout = diagram(places)!;
+    expect(layout.positions).toHaveLength(6);
+    expect(new Set(layout.positions)).toHaveLength(6);
+    expect(diagram(places)).toEqual(layout);
+    expect(diagram([...places, "韩国"])).toBeNull();
   });
 
   for (const portrait of [false, true]) {

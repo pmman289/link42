@@ -1,5 +1,6 @@
 import { useMemo, useState, type FormEvent } from "react";
 import { ArrowLeftRight, Pencil, Users } from "lucide-react";
+import { regionDescription, regionKey } from "../regions";
 import { GroupMap } from "./GroupMap";
 import { groupNames, groupNetwork, type Bundle, type GroupBy, type NodeLabels } from "./groups";
 import { pairCaption } from "./graph";
@@ -64,6 +65,7 @@ function GroupLinks({ title, bundle, explorer }: { title: string; bundle: Bundle
 export function GroupsView({ explorer }: { explorer: Explorer }) {
   const { graph, groupBy, groupKey, labels, group, transient } = explorer;
   const [editing, setEditing] = useState(false);
+  const showOriginal = groupBy === "original" || graph.nodes.some((node) => regionKey(node) !== (node.region?.trim() || ""));
   const data = useMemo(() => groupNetwork(graph, groupBy, labels), [graph, groupBy, labels]);
   const selected = data.groups.find((g) => g.key === groupKey) ?? data.groups[0];
   if (editing) return <GroupLabelEditor explorer={explorer} close={() => setEditing(false)} />;
@@ -71,10 +73,13 @@ export function GroupsView({ explorer }: { explorer: Explorer }) {
     <div className="topologyBar groupBar">
       <select className="topologyPicker" value={groupBy} aria-label="拓扑分组方式"
         onChange={(event) => group("", event.currentTarget.value as GroupBy)}>
-        {Object.entries(groupNames).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+        {Object.entries(groupNames).filter(([value]) => value !== "original" || showOriginal)
+          .map(([value, label]) => <option key={value} value={value}>{label}</option>)}
       </select>
-      <span>{data.groups.length} 组 · 组内 {graph.byLink.size - data.crossCount} 条 · 跨组 {data.crossCount} 条</span>
-      <button className="mapAction" type="button" onClick={() => setEditing(true)}><Pencil size={13} />编辑分组</button>
+      <span>{groupBy === "region" ? "自动归并 " : ""}{data.groups.length} 组 · 组内 {graph.byLink.size - data.crossCount} 条 · 跨组 {data.crossCount} 条</span>
+      <button className="mapAction" type="button" onClick={() => setEditing(true)} title="编辑运营商和自定义标签">
+        <Pencil size={13} />编辑分组标签
+      </button>
     </div>
     <div className="topologyScroll">
       {transient && <p role="status" className="groupNotice">当前浏览器无法保存分组。本次编辑仅在当前页面有效。</p>}
@@ -83,8 +88,9 @@ export function GroupsView({ explorer }: { explorer: Explorer }) {
         <h3><Users size={14} />{selected.name} <span>{selected.members.length}</span></h3>
         <div className="clusterMembers">
           {selected.members.map((node) => <button type="button" key={node.id}
-            aria-description="查看直连关系" onClick={() => explorer.direct(node.id)}>
-            {node.name}<b>{graph.adjacent.get(node.id)?.size}</b>
+            title={regionDescription(node)} aria-description="查看直连关系" onClick={() => explorer.direct(node.id)}>
+            {node.name}{groupBy === "region" && node.region?.trim() && node.region.trim() !== selected.name &&
+              <small>{node.region.trim()}</small>}<b>{graph.adjacent.get(node.id)?.size}</b>
           </button>)}
         </div>
       </div>

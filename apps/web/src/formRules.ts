@@ -1,11 +1,13 @@
 import { normalizeControllerUrl } from "./agentInstall";
 import { splitList, submittedEndpoints } from "./formValues";
+import { regionInputValue } from "./regions";
 import type { FormFieldRule, FormRule, FormValidationIssue, FormValues } from "./formValidation";
 
 type FieldValidator = NonNullable<FormFieldRule["validate"]>;
 
 export type NodeFormContext = {
   endpointIps: string[];
+  savedRegion?: string | null;
 };
 
 export type ManagedWireGuardFormContext = {
@@ -318,7 +320,9 @@ const proxyUrl: FieldValidator = (value) => {
 const nodeFields: FormFieldRule<NodeFormContext>[] = [
   field({ name: "name", label: "节点名称", required: true,
     validate: (value) => stringValue(value).length <= 80 ? null : "节点名称不能超过 80 字" }),
-  field({ name: "region", label: "区域", validate: (value) => stringValue(value).length <= 80 ? null : "区域不能超过 80 字" }),
+  field({ name: "region", label: "节点地域", validate: (value, _, context) =>
+    stringValue(value).length <= 80 || stringValue(value) === regionInputValue(context.savedRegion)
+      ? null : "节点地域不能超过 80 字" }),
   field({ name: "internal_ipv4s", label: "固定内网地址", validate: internalAddresses }),
   field({ name: "topology_endpoint", label: "拓扑展示地址",
     validate: (value) => stringValue(value).length <= 255 ? null : "拓扑展示地址最多 255 个字符" }),

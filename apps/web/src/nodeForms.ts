@@ -1,4 +1,5 @@
 import { formText, splitList, submittedEndpoints, uniqueList } from "./formValues";
+import { regionInputValue } from "./regions";
 import type { NodeCreateResult, NodeItem } from "./types";
 
 type NodeAddresses = Pick<NodeItem, "endpoint_ips" | "hostname" | "public_ip" | "management_ip">;
@@ -17,15 +18,19 @@ export function nodeEndpointOptions(node: NodeAddresses): string[] {
 }
 
 /** 不把 Agent 上报的主机名和独立管理地址当作表单修改回写。 */
-export function nodeFormPayload(form: FormData, entries: string[], existing?: NodeAddresses) {
+export function nodeFormPayload(
+  form: FormData, entries: string[], existing?: NodeAddresses & Partial<Pick<NodeItem, "region">>,
+) {
   const endpoints = submittedEndpoints(entries, formText(form, "endpoint_ip_draft"));
   const primary = endpoints[0] || null;
   const legacy = primary && primary.length <= 64 ? primary : null;
   const previous = existing?.endpoint_ips?.[0];
   const controller = existing ? "agent_controller_url" : "controller_url";
+  const region = formText(form, "region") || null;
   return {
     name: formText(form, "name"),
-    region: formText(form, "region") || null,
+    // 旧库里的空格和空字符串也可能用于精确查询，未改动时不重写它们。
+    ...(form.has("region") && region !== regionInputValue(existing?.region) ? { region } : {}),
     endpoint_ips: endpoints,
     internal_ipv4s: splitList(formText(form, "internal_ipv4s")),
     topology_endpoint: formText(form, "topology_endpoint") || primary,

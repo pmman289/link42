@@ -10,6 +10,7 @@ import { MotionButton } from "./Motion";
 import { HighlightedFeatures, NetworkEdge, type Highlight } from "./NetworkEdge";
 import { WorldGrid } from "./artwork/WorldGrid";
 import { NodeIcon } from "./NodeDirectory";
+import { regionDescription } from "./regions";
 import { COMPACT_HEIGHT, COMPACT_WIDTH, layoutTopology, NODE_HEIGHT, NODE_WIDTH } from "./topologyLayout";
 import { endpoint, type Graph } from "./topology/graph";
 import { needsGrid } from "./topology/arrange";
@@ -202,7 +203,7 @@ export default function TopologyCanvas(props: CanvasProps) {
       id: String(node.id), type: "network", position: topologyDraftPositions[node.id] ?? positions[node.id],
       data: { item: node, degree, brief },
       width: compact ? COMPACT_WIDTH : NODE_WIDTH, height: compact ? COMPACT_HEIGHT : NODE_HEIGHT,
-      ariaLabel: `${node.name} ${endpoint(node)}，${node.status === "online" ? "在线" : "未在线"}，${node.region || "未设置地域"}，${degree} 个直连节点。空格锁定，Enter 打开详情。`,
+      ariaLabel: `${node.name} ${endpoint(node)}，${node.status === "online" ? "在线" : "未在线"}，${regionDescription(node)}，${degree} 个直连节点。空格锁定，Enter 打开详情。`,
       ariaRole: "button", draggable: true,
       className: node.status === "online" ? "topologyFlowNode online" : "topologyFlowNode",
     };

@@ -11,6 +11,7 @@ import { nodeEditFormRule } from "./formRules";
 import { prepareForm } from "./formValidation";
 import { statusNames } from "./networkOverview";
 import { issuedControllerUrl, nodeEndpointOptions, nodeFormPayload } from "./nodeForms";
+import { RegionField } from "./nodes/RegionField";
 import { mimicPluginStatus, nodeServiceManager, nodeSystemLabel, workflowStatusLabel } from "./nodePlatform";
 import { AgentCredentials, AgentInstallLocationNotice } from "./NodeProvisioning";
 import type { AgentUpgradePlan, NodeCreateResult, NodeItem, Toast } from "./types";
@@ -100,7 +101,7 @@ export default function NodeSettingsDialog({
 
   function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    const values = prepareForm(event.currentTarget, nodeEditFormRule, notify, { endpointIps: endpoints });
+    const values = prepareForm(event.currentTarget, nodeEditFormRule, notify, { endpointIps: endpoints, savedRegion: node.region });
     if (!values) return;
     run("save", async () => {
       const updated = await api<NodeItem>(`/api/nodes/${node.id}`, {
@@ -158,9 +159,7 @@ export default function NodeSettingsDialog({
           <Field label="节点名称">
             <input name="name" placeholder="node-a" disabled={busy} defaultValue={node.name} required />
           </Field>
-          <Field label="节点地域">
-            <input name="region" placeholder="例如广州或家庭网络" disabled={busy} defaultValue={node.region || ""} />
-          </Field>
+          <RegionField initial={node.region} disabled={busy} />
           <Field label="入口地址" hint="其他节点通过这些地址连接本机。移除在用地址前，请先修改对应连接。" wide requiredMark>
             <EndpointListInput disabled={busy} value={endpoints} draft={draft} setDraft={setDraft} onChange={setEndpoints}
               placeholder="输入 IP 或域名，回车添加" onDuplicate={(endpoint) => notify("info", `已添加 ${endpoint}`)} />

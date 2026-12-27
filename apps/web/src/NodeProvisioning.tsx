@@ -8,6 +8,7 @@ import { nodeCreateFormRule } from "./formRules";
 import { prepareForm } from "./formValidation";
 import { formText } from "./formValues";
 import { issuedControllerUrl, nodeFormPayload } from "./nodeForms";
+import { RegionField } from "./nodes/RegionField";
 import type { NodeCreateResult, NodeItem, Toast } from "./types";
 
 type Notify = (type: Toast["type"], message: string) => void;
@@ -149,9 +150,7 @@ export function NodeCreateDialog({ controllerUrl, pending, notify, submit, onCre
             <Field label="固定内网 IPv4（/32，可多条）" hint="只在主控登记地址，节点系统仍需单独配置。" wide>
               <input name="internal_ipv4s" placeholder="10.0.0.1/32" disabled={pending} />
             </Field>
-            <Field label="节点地域" hint="用于节点筛选和地域分组，例如广州、东京或家庭网络。">
-              <input name="region" placeholder="广州" disabled={pending} maxLength={80} />
-            </Field>
+            <RegionField disabled={pending} />
             <Field label="拓扑展示地址" hint="只用于拓扑卡片。留空时显示第一个入口地址。">
               <input name="topology_endpoint" placeholder="10.10.0.1" disabled={pending} maxLength={255} />
             </Field>

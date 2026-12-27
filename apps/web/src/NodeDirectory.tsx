@@ -4,6 +4,7 @@ import { ChevronDown, MapPin, Pencil, Plus, Router, Search, Server, ServerOff, X
 import type { NodeItem } from "./types";
 import { filterNodes, isNodeSelectable, nodeLocation, platformName, statusNames, type NodeFilter } from "./networkOverview";
 import { nodeEndpointOptions } from "./nodeForms";
+import { regionKey } from "./regions";
 
 type Props = {
   nodes: NodeItem[];
@@ -111,10 +112,11 @@ export function NodeDirectory({ nodes, activeId, ready, syncIssue, onExpand, onS
                 : <><Server size={23} /><strong>还没有节点</strong><span>节点会按地域分组显示。</span></>}
             </div>
           ) : groups.map(({ region, items }) => {
-            const closed = !search.trim() && collapsed.has(region);
+            const key = regionKey(items[0]);
+            const closed = !search.trim() && collapsed.has(key);
             return (
-              <section key={region} className="nodeGroup">
-                <button type="button" className="groupToggle" aria-expanded={!closed} onClick={() => toggle(region)}
+              <section key={key} className="nodeGroup">
+                <button type="button" className="groupToggle" aria-expanded={!closed} onClick={() => toggle(key)}
                   disabled={Boolean(search.trim())}>
                   <MapPin size={13} /><span>{region}</span><small>{items.length}</small>
                   {!search.trim() && <ChevronDown size={14} />}
@@ -135,7 +137,7 @@ export function NodeDirectory({ nodes, activeId, ready, syncIssue, onExpand, onS
                             <NodeIcon node={node} />
                             <span className="nodeText">
                               <strong>{node.name}</strong>
-                              <small>{nodeLocation(node)}</small>
+                              <small>{node.region?.trim() && node.region.trim() !== key ? node.region.trim() + " · " : ""}{nodeLocation(node)}</small>
                             </span>
                             <span className={online ? "srOnly" : "offlineLabel"}>{statusNames[node.status] || node.status}</span>
                           </button>

@@ -7,9 +7,10 @@ import { NodeIcon } from "./NodeDirectory";
 import { ProtocolTag } from "./NetworkOverview";
 import {
   connectionEndpointByRole, connectionEndpointForNode, connectionPeerEndpointForNode,
-  greProtocolString, isNodeSelectable, regionName, statusLabel, statusNames,
+  greProtocolString, isNodeSelectable, statusLabel, statusNames,
 } from "./networkOverview";
 import { nodeEndpointOptions } from "./nodeForms";
+import { regionDescription } from "./regions";
 import { formatLoss, liveReading, probeReading } from "./topologyState";
 import type { ConnectionEndpointItem, ConnectionItem, ImportCandidate, NodeItem } from "./types";
 
@@ -114,7 +115,7 @@ export default function NodeWorkspace(props: Props) {
               <h2>{node.name}</h2>
               <span className={`qualityTag ${online ? "healthy" : "unknown"}`}><i />{statusNames[node.status] || node.status}</span>
             </div>
-            <span className="location"><MapPin size={13} />{regionName(node)}<i />ID {node.id}</span>
+            <span className="location"><MapPin size={13} />{regionDescription(node)}<i />ID {node.id}</span>
           </div>
           <button type="button" className="secondary" onClick={props.onEdit} title="编辑节点" aria-label="编辑节点">
             <Pencil size={15} /><span>编辑节点</span>

@@ -1,6 +1,6 @@
 import React, { createContext, useId } from "react";
 
-export const FieldLabelContext = createContext<{ labelId: string; hintId?: string } | null>(null);
+export const FieldLabelContext = createContext<{ label: string; labelId: string; hintId?: string } | null>(null);
 
 // 渲染统一表单字段，自动展示必填标记。
 export function Field({
@@ -30,7 +30,7 @@ export function Field({
         {label}
         {required && <span className="requiredMark" aria-label="必填">*</span>}
       </span>
-      <FieldLabelContext.Provider value={{ labelId, hintId }}>{children}</FieldLabelContext.Provider>
+      <FieldLabelContext.Provider value={{ label, labelId, hintId }}>{children}</FieldLabelContext.Provider>
       {hint && <small id={hintId}>{hint}</small>}
       <small id={`${fieldId}-error`} className="fieldError" hidden />
     </>
