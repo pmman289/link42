@@ -18,3 +18,10 @@
 - effective_controller_url 表示当前有效主控地址。LinkMonitorSummary.enabled 与 last_success 区分暂停、缺样本、探测失败和成功但无时延。BIRD 等变更任务在领取时失去必需能力会明确失败。
 - 文件保护适用于部署、启停和删除。OpenWrt 按 uci_ownership 区分 absent、managed、imported，核对 uci_guard_verified 和 deployed_on_uci。切换后端前须核实原配置。
 - 端口台账读取和新增条目可携带节点版本。读取台账与保存范围返回 X-Link42-Revision，提交范围时将该值置于 X-Link42-If-Revision。更新或删除单条记录则传入行级 revision。范围与用途编辑互不干扰。
+
+## Agent 批量升级
+
+- 管理员通过 `GET /api/agent-upgrades/plan` 读取预检和近期批次。提交时只接受版本、节点编号和预检标记，主控自行选择发布资产及访问地址。单次最多 200 台，`batch_size` 默认 1，上限 10。
+- `POST /api/agent-upgrades/batches` 使用 `request_id` 防重。只有当前组会进入原有协议 1 队列，任务成功调度后仍需核实重启结果和目标版本。全局最多一份活动计划。第 6 版 SQLite 表保存状态，旧任务不产生新的升级授权。
+- `GET /api/agent-upgrades/batches/{id}` 返回公开进度，`POST /api/agent-upgrades/batches/{id}/control` 携带该批次最新 `revision`。暂停只阻止后续下发，停止还会取消未领取任务。已领取任务继续收集结果。
+- `POST /api/agent-upgrades/migration` 只为符合安装器要求的选中节点生成迁移文件。文件不带节点令牌和 SSH 凭据。管理机自行连接清单中的目标，并核对原配置与版本。

@@ -74,6 +74,7 @@ python -m pytest -q -m 'not runs_artifact' -x --tb=short \
 | 双端连接与中间层 | `test_connection_paths.py`、`test_wireguard_keys.py`、`test_managed_link_lifecycle.py`、`test_middleware_instances.py` | IPv4 与 IPv6、WireGuard 与 GRE、两端角色、实例归属、任务顺序和部分失败 |
 | 监测和节点插件 | `test_monitoring.py`、`test_control_monitoring.py`、`test_port_inventory.py`、`test_bird_changes.py` | 目标切换、丢包与迟到样本、端口登记、BIRD 文件版本和回退 |
 | 节点平台和升级 | `test_agent_system.py`、`test_node_runtime*.py`、`test_openwrt_network.py`、`test_upgrade_rollback.py` | 能力门禁、凭据与文件权限、未确认回执、配置备份、失败恢复 |
+| Agent 批量升级 | `test_agent_upgrade_batches.py`、`test_upgrade_batch_http.py`、`test_upgrade_migration_export.py`、`upgrades/model.test.ts` | 预检快照、分组投递、并发重试、失败暂停、停止与恢复、重启回执、管理权限及迁移文件内容 |
 | 部署与安装 | `test_install_contract.py`、`test_release_contract.py`、`test_controller_downloads.py`、`test_lab_contract.py` | 模板、发布清单、文件摘要、下载权限和实验清理范围 |
 
 复查 OpenWrt 源码版的最低 Python 版本时，使用独立的 Python 3.9 虚拟环境，只安装 pytest 8。显式列出节点测试文件。`test_node_runtime_contract.py` 还导入主控模型和 SQLAlchemy，由 Python 3.11 及以上的主套件执行。
@@ -119,6 +120,7 @@ npm run build --prefix apps/web
 | 文件 | 复核范围 |
 | --- | --- |
 | `browser_bootstrap.py` | 从空目录初始化、错误密码、首次登录、改密、旧会话失效和重启回读 |
+| `browser_upgrade_batches.py` | 多选和确认、旧名单冲突、暂停和关闭后恢复、回执推进、停止、旧节点迁移文件下载与无障碍验证。只模拟 Agent 回执，下载物不执行。 |
 | `browser_workflows.py`、`browser_web_forms.py` | 首个节点、令牌与安装命令分离、退役、连接与监测、手动部署、导入确认、并发编辑和退出登录 |
 | `browser_plugins.py` | IPv6 及 ICMP 中间层、扫描与主动登记端口、BIRD 草稿和校验 |
 | `browser_accessibility.py`、`visual_workflows.py` | 本地 axe-core 扫描、键盘导航、明暗主题、任务中心、320 至 1920 像素宽度下的越界检查 |

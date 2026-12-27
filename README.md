@@ -90,7 +90,8 @@ docker compose -f deploy/docker-compose.yml exec controller cat /link42/config/i
 
 - 主控使用单进程和本地 SQLite。新容器按 `10001:10001` 运行，旧卷需先核对权限。systemd 模板使用 `/var/lib/link42-controller`，与节点数据分开。不要把换目录和新建空库当成已完成升级。
 - 首次打开受支持的旧库时，主控校验原主密钥，建立升级快照并按版本迁移。发现未知库、较新版本或密钥不匹配时停止启动。出现异常请保护现场，勿反复用空目录启动。
-- 复核原账号、节点、链路、历史和任务后，再分批升级节点。低于 0.7.0 的 systemd Agent 及 0.6.34 及以前的 OpenWrt Agent 升至本版时，须保留原配置、服务名与路径，使用安装器手动覆盖。发生问题时停止新版，用旧版本和升级前的整套离线副本恢复。不要让旧主控直接写新版数据库。
+- 复核原账号、节点、链路、历史和任务后，在「节点列表 → [批量升级](docs/agent-versioning-and-upgrade.md#批量升级)」预检并选择节点。主控默认一次升级 1 台，确认重启后再继续，遇到失败暂停。低于 0.7.0 的 systemd Agent 及 0.6.34 及以前的 OpenWrt Agent 升至本版时，可导出 Ansible 剧本逐台迁移，也可以使用单节点安装器。保留原配置、服务名与路径。
+- 发生问题时停止新版，用旧版本和升级前的整套离线副本恢复。不要让旧主控直接写新版数据库。恢复包含批量升级计划的快照前，请在隔离环境核对尚未完成的任务。
 
 详细步骤见[停写、校验、卷恢复与回退](docs/operations-notes.md#停写与备份)、[兼容性验证](docs/database-compatibility.md)及 [Agent 升级与回滚](docs/agent-versioning-and-upgrade.md)。
 

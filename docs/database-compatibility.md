@@ -19,10 +19,11 @@
 | --- | --- |
 | `PRAGMA integrity_check` | 仅返回 `ok` |
 | `PRAGMA foreign_key_check` | 无行 |
-| `SELECT revision, name FROM link42_schema_revisions ORDER BY revision` | 依次为 `1 legacy_schema`、`2 monitor_targets_and_tasks`、`3 legacy_timestamps`、`4 connection_cleanups` 和 `5 node_controller_url` |
+| `SELECT revision, name FROM link42_schema_revisions ORDER BY revision` | 依次为 `1 legacy_schema`、`2 monitor_targets_and_tasks`、`3 legacy_timestamps`、`4 connection_cleanups`、`5 node_controller_url` 和 `6 agent_upgrade_batches` |
 | `SELECT value FROM system_settings WHERE key='controller_version'` | `0.7.0` |
 | 旧链路的 `link_monitors.target_changed_at` | 初始为 `NULL`，保留原监测历史。更换目标后汇总按新边界计算 |
 | 任务索引 | 包含 `ix_agent_tasks_status_id` 和 `ix_agent_tasks_plan` |
+| `agent_upgrade_batches` | 从第 5 版结构首次升级时新表为空，历史单节点任务保持原状。已使用批量功能的快照需核对 `active_slot = 1` 的计划，恢复后主控会接续处理。 |
 | `nodes.agent_controller_url` | 旧节点均为 NULL，沿用主控全局地址。若部署时曾单独指定其他地址，按节点实际配置补录，避免升级指向错误的源 |
 | `connection_cleanups` | 升级后初始为空。新版同步删除的任务仅在未完成期间保留引用，历史任务不会自动重放 |
 
