@@ -16,6 +16,7 @@ import { areaHeadings, labelScale } from "./topologyLabels";
 import { endpoint, type Graph } from "./topology/graph";
 import { needsGrid } from "./topology/arrange";
 import type { GeoArea } from "./topology/geography";
+import { canvasSpacing, fitPadding } from "./topology/spacing";
 import { MapBar } from "./topology/Controls";
 import { drawNetwork, routeNetwork, type Wire } from "./topology/lines";
 import type { Explorer, ExplorerProps } from "./topology/useExplorer";
@@ -49,7 +50,6 @@ function NetworkNode({ id, data }: NodeProps<MapNode>) {
 
 const nodeTypes = { network: NetworkNode };
 const edgeTypes = { network: NetworkEdge } satisfies EdgeTypes;
-const fitPadding = { top: "22px", bottom: "67px", x: "4%" } as const;
 const zoomFloor = .02;
 
 function cameraOptions() {
@@ -178,7 +178,9 @@ export default function TopologyCanvas(props: CanvasProps) {
     handleTopologyNodeDrag, handleTopologyNodeDragStop } = props;
   const { graph, focus, selectedTunnel, metrics } = explorer;
   const root = useRef<HTMLDivElement>(null);
-  const [portrait, setPortrait] = useState(() => window.innerWidth < 630);
+  const plane = useRef<HTMLDivElement>(null);
+  const [size, setSize] = useState(() => ({ width: window.innerWidth, height: 0 }));
+  const portrait = size.width < 630;
   const [hovered, setHovered] = useState<string | null>(null);
   const [focused, setFocused] = useState<string | null>(null);
   const [zoom, setZoom] = useState<number | null>(null);
@@ -194,13 +196,17 @@ export default function TopologyCanvas(props: CanvasProps) {
   }, []);
   useLayoutEffect(() => {
     const element = root.current!;
-    const measure = () => setPortrait(element.clientWidth < 630);
+    const panel = plane.current!;
+    const measure = () => {
+      const width = panel.clientWidth, height = panel.clientHeight;
+      if (width && height) setSize((s) => s.width === width && s.height === height ? s : { width, height });
+    };
     measure();
     const observer = new ResizeObserver(measure);
     const visibility = new IntersectionObserver(([entry]) => {
       element.toggleAttribute("data-offscreen", !entry.isIntersecting);
     });
-    observer.observe(element);
+    observer.observe(panel);
     visibility.observe(element);
     return () => { observer.disconnect(); visibility.disconnect(); };
   }, []);
@@ -209,27 +215,37 @@ export default function TopologyCanvas(props: CanvasProps) {
   const layoutKey = `${resetVersion}:${portrait}:${graph.structure}:${explorer.geographic ? regions : "network"}`;
   const pins = graph.nodes.map((node) => `${node.topology_x},${node.topology_y}`).join(";");
   // 新监测样本不改变几何结构。保留一次排布的结果，拖动时仅替换草稿坐标。
-  const { positions, areas, canFit } = useMemo(() => planTopology(graph.nodes, graph.pairs, portrait, explorer.geographic),
-    [layoutKey, pins, regions]);
+  const { positions, areas: regionsOnMap, slots, canFit } = useMemo(() =>
+    planTopology(graph.nodes, graph.pairs, portrait, explorer.geographic), [layoutKey, pins, regions]);
+  const spacing = useMemo(() => canvasSpacing(slots, size, {
+    width: compact ? COMPACT_WIDTH : NODE_WIDTH, height: compact ? COMPACT_HEIGHT : NODE_HEIGHT,
+  }), [slots, size, compact]);
+  const areas = useMemo(() => {
+    const points = Object.values(positions);
+    return regionsOnMap.flatMap((area) => spacing.area(area, points) ?? []);
+  }, [regionsOnMap, positions, spacing]);
+  // 概览和全屏的间距不同，保存前还原成原有的拓扑坐标。
+  const drag = (handler: OnNodeDrag): OnNodeDrag => (event, node, moved) =>
+    handler(event, { ...node, position: spacing.restore(node.position) }, moved);
   const nodes = useMemo<MapNode[]>(() => graph.nodes.map((node) => {
     const degree = graph.adjacent.get(node.id)!.size;
     // 紧凑卡片去掉装饰分隔符，屏幕阅读器与可见名称保持一致。
     const name = brief ? node.name.replace(/\s*[·•]\s*/g, "") || node.name : node.name;
     return {
-      id: String(node.id), type: "network", position: topologyDraftPositions[node.id] ?? positions[node.id],
+      id: String(node.id), type: "network", position: spacing.project(topologyDraftPositions[node.id] ?? positions[node.id]),
       data: { item: node, degree, name },
       width: compact ? COMPACT_WIDTH : NODE_WIDTH, height: compact ? COMPACT_HEIGHT : NODE_HEIGHT,
       ariaLabel: `${name} ${endpoint(node)}，${node.status === "online" ? "在线" : "未在线"}，${regionDescription(node)}，${degree} 个直连节点。空格锁定，Enter 打开详情。`,
       ariaRole: "button", draggable: true,
       className: node.status === "online" ? "topologyFlowNode online" : "topologyFlowNode",
     };
-  }), [graph.nodes, positions, topologyDraftPositions, compact, brief]);
+  }), [graph.nodes, positions, topologyDraftPositions, spacing, compact, brief]);
   const routesKey = split ? JSON.stringify(graph.pairs.map((pair) => pair.links.map((link) => link.id).sort())) : "";
   const visible = zoom !== null;
   // 大图的多条半透明背景线叠在同一通道上仍会变成实线。锁定时只画该节点或节点对的连线。
   const isolate = needsGrid(nodes.length, graph.pairs.length) ? focus?.id : undefined;
   const geometry = useMemo(() => visible ? routeNetwork(nodes, graph.pairs, split, isolate, !!areas.length) : null,
-    [positions, topologyDraftPositions, routesKey, split, visible, isolate, areas]);
+    [positions, topologyDraftPositions, spacing, routesKey, split, visible, isolate, areas]);
   const headings = useMemo(() => areaHeadings(areas, geometry?.routes ?? [], zoom ?? 1), [areas, geometry, zoom]);
   const edges = useMemo(() => geometry && zoom !== null ? drawNetwork(graph, geometry, zoom, compact, metrics, selectedTunnel, headings) : [],
     [graph, geometry, zoom, compact, metrics, selectedTunnel, headings]);
@@ -275,7 +291,7 @@ export default function TopologyCanvas(props: CanvasProps) {
       data-layout={canFit && explorer.geographic ? "geo" : "network"}
       data-compact={compact} data-scale={brief ? "brief" : split ? "detail" : "normal"}>
       <MapBar {...props} canFit={canFit} />
-      <div className="topologyPlane"
+      <div className="topologyPlane" ref={plane}
         onPointerOver={(event) => { if (!focus && event.pointerType !== "touch") setHovered(featureId(event.target)); }}
         onPointerLeave={() => setHovered(null)}
         onFocusCapture={(event) => {
@@ -299,7 +315,7 @@ export default function TopologyCanvas(props: CanvasProps) {
             selectNodesOnDrag={false} nodesConnectable={false} nodesFocusable edgesFocusable
             deleteKeyCode={null} selectionKeyCode={null} multiSelectionKeyCode={null}
             onNodeClick={(_, node) => selectNode(node.id)}
-            onNodeDrag={handleTopologyNodeDrag} onNodeDragStop={handleTopologyNodeDragStop}
+            onNodeDrag={drag(handleTopologyNodeDrag)} onNodeDragStop={drag(handleTopologyNodeDragStop)}
             onEdgeClick={(_, edge) => selectWire(edge.id)} onPaneClick={clear}
           >
             {!!areas.length && <ViewportPortal>
@@ -310,7 +326,7 @@ export default function TopologyCanvas(props: CanvasProps) {
                 </div>
               ))}
             </ViewportPortal>}
-            <MapTools nodes={nodes} areas={areas} layoutKey={layoutKey} explorer={explorer} onScale={onScale} />
+            <MapTools nodes={nodes} areas={areas} layoutKey={`${layoutKey}:${spacing.sx}:${spacing.sy}`} explorer={explorer} onScale={onScale} />
             <span className="mapHelp">
               {display?.hint || <><Hand size={14} />单击锁定直连 · 拖动保存位置</>}
             </span>

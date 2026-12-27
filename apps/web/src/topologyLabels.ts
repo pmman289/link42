@@ -14,17 +14,17 @@ type Label = { ratio: number; text: string; offset?: Position };
 const ratios = [.5, .4, .6, .3, .7, .2, .8];
 const outerRatios = [.67, .6, .75, .5, .4, .33, .25, .2, .8];
 
-function overlaps(a: Box, b: Box) {
-  return Math.abs(a.x - b.x) * 2 < a.width + b.width + 6
-    && Math.abs(a.y - b.y) * 2 < a.height + b.height + 6;
+function overlaps(a: Box, b: Box, padding: number) {
+  return Math.abs(a.x - b.x) * 2 < a.width + b.width + 2 * padding
+    && Math.abs(a.y - b.y) * 2 < a.height + b.height + 2 * padding;
 }
 
 // 横向分带索引。复用绘制路径的采样点，未显示指标的线也不能被别人的标签盖住。
-function routeObstacles(links: Link[], labelHeight: number) {
+function routeObstacles(links: Link[], labelHeight: number, padding: number) {
   type Segment = { id: string; a: Position; b: Position };
   const bands = new Map<number, Segment[]>();
   const band = (y: number) => Math.floor(y / 96);
-  const margin = labelHeight / 2 + 2;
+  const margin = labelHeight / 2 + padding;
   const long: Segment[] = [];
   for (const { id, route } of links) {
     if (!route) continue;
@@ -44,8 +44,8 @@ function routeObstacles(links: Link[], labelHeight: number) {
       }
     }
   }
-  return (box: Box, current: string) => {
-    const hit = ({ id, a, b }: Segment) => id !== current && through(a, b, box, box.width / 2 + 2, box.height / 2 + 2);
+  return (box: Box, current: string, gap: number) => {
+    const hit = ({ id, a, b }: Segment) => id !== current && through(a, b, box, box.width / 2 + gap, box.height / 2 + gap);
     return bands.get(band(box.y))?.some(hit) || long.some(hit);
   };
 }
@@ -86,7 +86,10 @@ export function layoutLabels(
   const small = zoom < .8;
   const rowHeight = (small ? 19 : 24) * scale;
   const extraRow = (small ? 14 : 15) * scale;
-  const blocked = routeObstacles(links, rowHeight + extraRow);
+  const detailed = links.length <= 72;
+  const room = radial && detailed ? (compact ? 8 : 16) * scale : 3;
+  const gaps = room > 3 ? [room, room * .55, 3] : [3];
+  const blocked = routeObstacles(links, rowHeight + extraRow, room);
   const lines = links.flatMap((link) => {
     if (!link.caption) return [];
     if (link.route) return [{ link, length: link.route.length, point: link.route.point }];
@@ -100,18 +103,18 @@ export function layoutLabels(
   });
   lines.sort((a, b) => (b.link.priority ?? 0) - (a.link.priority ?? 0)
     || a.length - b.length || a.link.id.localeCompare(b.link.id));
-  const detailed = lines.length <= 72;
-  const usual = radial ? outerRatios : ratios;
+  const usual = radial && !reserved.length ? outerRatios : ratios;
   const extended = usual.concat([.45, .55, .35, .65, .15, .85, .1, .9, .05, .95]);
-  // 取景至少为卡片之外保留了少量边距，引线不能把读数推到可视范围外。
-  const left = Math.min(...nodes.map(({ position }) => position.x)) - width / 2 - 16;
-  const right = Math.max(...nodes.map(({ position }) => position.x)) + width / 2 + 16;
-  const top = Math.min(...nodes.map(({ position }) => position.y)) - height / 2 - 14;
-  const bottom = Math.max(...nodes.map(({ position }) => position.y)) + height / 2 + 14;
-  const clear = (box: Box, id: string) =>
+  // 适应画布已包含地域标题。上方绕行的长线可借用标题之间的空位。
+  const left = Math.min(...taken.map((b) => b.x - b.width / 2)) - 16;
+  const right = Math.max(...taken.map((b) => b.x + b.width / 2)) + 16;
+  const top = Math.min(...nodes.map(({ position }) => position.y - height / 2 - 14),
+    ...reserved.map((b) => b.y - b.height / 2));
+  const bottom = Math.max(...taken.map((b) => b.y + b.height / 2)) + 14;
+  const clear = (box: Box, id: string, gap = 3) =>
     box.x - box.width / 2 >= left && box.x + box.width / 2 <= right &&
     box.y - box.height / 2 >= top && box.y + box.height / 2 <= bottom &&
-    !taken.some((other) => overlaps(box, other)) && !blocked(box, id);
+    !taken.some((other) => overlaps(box, other, gap)) && !blocked(box, id, gap * 2 / 3);
   for (const { link, point } of lines) {
     const captions = [link.caption];
     if (link.stacked) captions.push(link.stacked);
@@ -124,12 +127,16 @@ export function layoutLabels(
       const labelHeight = rowHeight + (rows.length - 1) * extraRow;
       const units = Math.max(...rows.map((row) => row.replace(/[^\x20-\x7e]/g, "xx").length));
       const width = (small ? compact ? 8 + units * 6.5 : 12 + units * 6.9 : 18 + units * 7.5) * scale;
-      for (const ratio of candidates) {
-        const box = { ...point(ratio), width, height: labelHeight };
-        if (!clear(box, link.id)) continue;
-        taken.push(box);
-        labels.set(link.id, { ratio, text });
-        break;
+      // 先找能留白的中点附近的位置。窄屏和短线退回到不相交即可，不能因间距丢掉读数。
+      for (const gap of gaps) {
+        for (const ratio of candidates) {
+          const box = { ...point(ratio), width, height: labelHeight };
+          if (!clear(box, link.id, gap)) continue;
+          taken.push(box);
+          labels.set(link.id, { ratio, text });
+          break;
+        }
+        if (labels.has(link.id)) break;
       }
       if (labels.has(link.id)) break;
 
@@ -139,6 +146,7 @@ export function layoutLabels(
         { x: width * .12, y: 0 }, { x: -width * .12, y: 0 },
         { x: width * .26, y: 0 }, { x: -width * .26, y: 0 },
         { x: width * .38, y: 0 }, { x: -width * .38, y: 0 },
+        { x: 0, y: -labelHeight * .35 }, { x: 0, y: labelHeight * .35 },
         { x: 0, y: -labelHeight }, { x: 0, y: labelHeight },
         { x: -width * .65, y: 0 }, { x: width * .65, y: 0 },
         { x: -width * .45, y: -labelHeight }, { x: width * .45, y: -labelHeight },

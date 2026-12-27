@@ -1,4 +1,5 @@
 /* 普通面板和全屏使用同一个宽度基准，避免收起节点目录时切错布局。 */
+.workspaceInner:has(> .topologyPanel[data-many=true]) { max-width: 2360px; }
 .topologyPanel, .topologyFullscreenModal {
   container: topology / inline-size;
   overflow: hidden;
@@ -126,7 +127,7 @@
   --map-zoom: 1;
 }
 .topologyCanvas:not(.topologyCanvasFullscreen) { height: clamp(406px, 49dvh, 630px); }
-.topologyCanvas[data-many=true]:not(.topologyCanvasFullscreen) { height: clamp(512px, 63dvh, 812px); }
+.topologyCanvas[data-many=true]:not(.topologyCanvasFullscreen) { height: clamp(526px, 100dvh - 286px, 1060px); }
 .topologyPlane {
   position: relative;
   flex: 1;
@@ -145,7 +146,7 @@
   pointer-events: none;
 }
 .topologyCanvas[data-many=true] .worldGrid { opacity: .25; }
-.topologyCanvas[data-layout=geo] .worldGrid { opacity: .085; }
+.topologyCanvas[data-layout=geo] .worldGrid { opacity: .045; }
 .topologyCanvas .react-flow { width: 100%; height: 100%; background-color: transparent; }
 .topologyCanvas .react-flow__node, .topologyEdge { transition: opacity .2s var(--ease-out); }
 .topologyCanvas[data-highlight=true] :is(.react-flow__node, g.topologyEdge:not(.react-flow__edge), .topologyEdgeLabel):not(.related, :has(.topologyNode.related), :focus-visible, :hover) {
@@ -157,8 +158,8 @@
   --region-ink: var(--accent);
   position: absolute;
   border-radius: 22px;
-  border: 1.6px solid color-mix(in srgb, var(--region-ink) 30%, transparent);
-  background: color-mix(in srgb, var(--region-ink) 5%, transparent);
+  border: 1px solid color-mix(in srgb, var(--region-ink) 12%, transparent);
+  background: color-mix(in srgb, var(--region-ink) 2.4%, transparent);
   pointer-events: none;
 }
 .geoArea:nth-child(4n+2) { --region-ink: light-dark(#1e609c, #8ec5ff); }
@@ -207,6 +208,18 @@
 .topologyNode .nodeIcon[data-server=true] { background: url("../artwork/server.svg") center/contain no-repeat; }
 .topologyNode .nodeIcon[data-server=true] svg { display: none; }
 .topologyNode .nodeIcon i { width: 12px; height: 12px; bottom: 0; right: -1px; }
+.topologyCanvas:where([data-many=true]) .topologyNode {
+  border-radius: 10px;
+  box-shadow: 0 3px 10px -3px var(--shadow);
+}
+.topologyCanvas[data-many=true]:where([data-scale=normal][data-compact=false]) .topologyNode:not([data-ip=wide]) .nodeIcon {
+  flex-basis: 30px;
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  background: var(--accent-soft);
+}
+.topologyCanvas[data-many=true]:where([data-scale=normal][data-compact=false]) .topologyNode:not([data-ip=wide]) .nodeIcon svg { display: block; }
 .topologyNode .nodeText strong { font-size: max(15px, calc(13px / var(--map-zoom))); }
 .topologyNode .nodeText strong:has(span) { display: flex; }
 .topologyNode .nodeText strong span { overflow: hidden; text-overflow: ellipsis; white-space: pre; }
@@ -332,6 +345,18 @@
 .topologyEdgeLabel.healthy { color: var(--success); }
 .topologyEdgeLabel.warning { color: var(--warning); }
 .topologyEdgeLabel.critical { color: var(--danger); }
+.topologyCanvas[data-many=true] .topologyEdge:is(.healthy,.warning):not(.related) .topologyEdgePath {
+  stroke-width: clamp(1.55px, calc(1.25px / var(--map-zoom)), 2.45px);
+}
+.topologyCanvas[data-many=true] .topologyEdge.healthy:not(.related) .topologyEdgePath { opacity: .8; }
+.topologyCanvas[data-many=true] .topologyEdgeLabel:not(.related, :hover) {
+  border-radius: 5px;
+  box-shadow: none;
+}
+.topologyCanvas[data-many=true] .topologyEdgeLabel.healthy:not(.related, :hover) {
+  background: var(--sky);
+  border-color: transparent;
+}
 .topologyEdgeLabel:is(:hover, .related) { border-color: var(--edge); }
 .topologyCanvas .react-flow__edge:focus-visible .topologyEdgePath { stroke-width: 4; }
 
@@ -398,7 +423,7 @@
 @container topology (max-width: 630px) {
   .topologyCanvas:not(.topologyCanvasFullscreen) { height: clamp(330px, 48svh, 444px); }
   .topologyCanvas[data-dense=true]:not(.topologyCanvasFullscreen) { height: clamp(416px, 56svh, 540px); }
-  .topologyCanvas[data-many=true]:not(.topologyCanvasFullscreen) { height: clamp(512px, 69svh, 745px); }
+  .topologyCanvas[data-many=true]:not(.topologyCanvasFullscreen) { height: clamp(512px, 76svh, 790px); }
   .topologyCanvas:not(.topologyCanvasFullscreen) .react-flow__pane { touch-action: pan-y; }
   .topologyCanvas,.topologyPanels,.topologyHeader { --map-inset: 12px; }
   .worldGrid { width: 190%; left: -49%; }

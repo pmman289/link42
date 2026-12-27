@@ -55,13 +55,25 @@ def test_wide_and_mobile_fullscreen(multi):
     page = multi
     page.set_viewport_size({"width": 2560, "height": 1229})
     page.get_by_role("button", name="切换到夜间模式").click()
+    # 窗口两侧有余量时，概览也应该利用这些空间。
+    expect(page.locator(".topologyPanel .topologyPlane")).to_be_visible()
+    assert page.locator(".topologyPanel .topologyPlane").bounding_box()["width"] > 2000
     page.get_by_role("button", name="全屏", exact=True).click()
+    page.mouse.move(2, 2)
     dialog = page.get_by_role("dialog")
     expect(dialog.locator('[data-scale="normal"]')).to_have_count(1)
     expect(dialog.locator(".topologyEdgeLabel.critical")).to_contain_text("100.0%")
     expect(dialog.locator('.topologyEdgeLabel.warning[data-link-id="nodes-6-7"]')).to_contain_text("1/2 不可达")
     assert dialog.evaluate("""el => {
         const bounds = el.querySelector('.topologyPlane').getBoundingClientRect()
+        const nodes = Array.from(el.querySelectorAll('.topologyFlowNode'), item => item.getBoundingClientRect())
+        const spanX = Math.max(...nodes.map(r => r.right)) - Math.min(...nodes.map(r => r.left))
+        const spanY = Math.max(...nodes.map(r => r.bottom)) - Math.min(...nodes.map(r => r.top))
+        if (spanX < .82 * bounds.width || spanY < .76 * bounds.height) return false
+        if (nodes.some(a => a.width < 140 || a.width > 185 ||
+            nodes.some(b => a !== b && Math.max(a.left-b.right, b.left-a.right, a.top-b.bottom, b.top-a.bottom) < 100))) {
+            return false
+        }
         const rects = Array.from(el.querySelectorAll('.topologyFlowNode,.topologyEdgeLabel'), item =>
             item.getBoundingClientRect())
         return rects.every((a, i) => a.left >= bounds.left && a.right <= bounds.right &&
@@ -99,6 +111,41 @@ def test_wide_and_mobile_fullscreen(multi):
     dialog.locator('[data-mode="all"]').click()
     expect(dialog.locator(".topologyNode").first).to_be_visible()
     expect(dialog.locator(".react-flow__edge")).to_have_count(26)
+
+
+def test_fullscreen_drag_keeps_position_after_reload_and_resize(multi):
+    page = multi
+    page.set_viewport_size({"width": 2560, "height": 1229})
+    root = page.locator(".topologyPanel")
+    dialog = page.get_by_role("dialog")
+    node = dialog.locator('.topologyFlowNode[data-id="9"]')
+    root.get_by_role("button", name="全屏", exact=True).click()
+    expect(dialog.locator(".topologyEdgeLabel")).to_have_count(26)
+    start = node.bounding_box()
+    with page.expect_response(lambda r: r.request.method == "PATCH" and "/topology-position" in r.url) as saved:
+        page.mouse.move(start["x"] + 34, start["y"] + 16)
+        page.mouse.down()
+        page.mouse.move(start["x"] + 82, start["y"] + 44, steps=6)
+        page.mouse.up()
+    assert saved.value.ok
+    page.mouse.move(2, 2)
+    expect(dialog.locator(".pairCount")).to_contain_text("1 个位置已固定")
+    moved = node.bounding_box()
+    assert moved["x"] > start["x"] + 24 and moved["y"] > start["y"] + 14
+    page.reload()
+    expect(root.get_by_role("button", name="还原拓扑")).to_be_enabled()
+    root.get_by_role("button", name="全屏", exact=True).click()
+    page.mouse.move(2, 2)
+    expect(dialog.locator(".topologyEdgeLabel")).to_have_count(26)
+    expect(node).to_be_visible()
+    for axis in ("x", "y"):
+        assert node.bounding_box()[axis] == pytest.approx(moved[axis], abs=1)
+    page.set_viewport_size({"width": 1440, "height": 900})
+    expect(dialog.locator(".topologyCanvas")).to_have_attribute("data-scale", "brief")
+    page.set_viewport_size({"width": 2560, "height": 1229})
+    expect(dialog.locator(".topologyCanvas")).to_have_attribute("data-scale", "normal")
+    for axis in ("x", "y"):
+        assert node.bounding_box()[axis] == pytest.approx(moved[axis], abs=1)
 
 
 def test_geographic_layout_preserves_nodes_addresses_and_delay(multi):

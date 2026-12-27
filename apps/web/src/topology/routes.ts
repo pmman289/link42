@@ -1,5 +1,5 @@
 import { curvePath, curvePoint, linkCurve } from "../topologyCurves";
-import type { Position } from "../topologyLayout";
+import { COMPACT_WIDTH, type Position } from "../topologyLayout";
 import { needsGrid, through } from "./arrange";
 
 export type Route = {
@@ -161,7 +161,10 @@ export function routeLink(from: Card, to: Card, nodes: Card[], options: Routing)
   const a = { x: from.x + dx, y: from.y + dy };
   const b = { x: to.x + dx, y: to.y + dy };
   const cards = nodes.filter((p) => p.id !== from.id && p.id !== to.id);
-  const rx = width / 2 + 9, ry = height / 2 + 9;
+  // 分区排布时给绕过同排节点的长线留出读数通道。大图仍使用约定的网格通道。
+  const large = needsGrid(nodes.length, pairCount);
+  const margin = options.previous && radial && width > COMPACT_WIDTH && !large ? 21 : 9;
+  const rx = width / 2 + margin, ry = height / 2 + margin;
   if (!radial && !offset) {
     const curve = linkCurve(a, b, width, height);
     const point = (t: number) => curvePoint(curve, t);
@@ -173,7 +176,11 @@ export function routeLink(from: Card, to: Card, nodes: Card[], options: Routing)
     }
   }
   const lane = options.lane ?? (31 * from.id + 13 * to.id) % 17;
-  const path = detour(a, b, cards, rx, ry, lane, needsGrid(nodes.length, pairCount));
+  let path = detour(a, b, cards, rx, ry, lane, large);
+  // 手动固定的节点可能只留下窄缝。保留原来的绕行余量再试一次。
+  if (margin > 9 && path.length === 2 && cards.some((c) => through(a, b, c, width / 2, height / 2))) {
+    path = detour(a, b, cards, width / 2 + 9, height / 2 + 9, lane, large);
+  }
   const via = path.length > 2 && options.previous?.length
     ? separateRoutes(path, cards, rx, ry, options.previous) : path;
   // 裁到卡片边界，淡化背景节点时也不能让连线透过卡片文字。

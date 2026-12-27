@@ -36,7 +36,7 @@ export function routeNetwork(nodes: FlowNode[], pairs: Relationship[], split: bo
 }
 
 // 紧凑标签保留延迟；成对线路有故障时仍须标出失效数，不能只显示备线的读数。
-function wireCaption(pair: Relationship, tunnel: Tunnel | undefined, zoom: number, metrics: boolean) {
+function wireCaption(pair: Relationship, tunnel: Tunnel | undefined, zoom: number, metrics: boolean, many: boolean) {
   const reading = tunnel ?? pair;
   const multi = !tunnel && pair.link_count > 1;
   const count = multi ? `×${pair.link_count}` : "";
@@ -50,7 +50,8 @@ function wireCaption(pair: Relationship, tunnel: Tunnel | undefined, zoom: numbe
   const critical = reading.tone === "critical";
   const summary = critical ? "不可达" : delay || reading.caption.replace(/^\d+条链路 · /, "");
   const brief = count ? count + " " + summary : summary;
-  if (zoom < .8 && reading.tone === "healthy") return { caption: brief };
+  // 密集概览保留每条正常线路的延迟，零丢包留给详情和放大后的接口视图。
+  if ((zoom < .8 || (many && zoom <= 1.2)) && reading.tone === "healthy") return { caption: brief };
   if (tunnel || (zoom > 1.2 && !multi)) {
     const item = tunnel ?? pair.tunnels[0];
     return { caption: `${item.link.local_interface_name} · ${item.caption}`, brief };
@@ -68,7 +69,7 @@ export function drawNetwork(
     const tunnel = tunnelId ? graph.byLink.get(tunnelId) : selected?.pairId === pairId ? selected : undefined;
     const tone = tunnel?.tone ?? pair.tone;
     const multi = !tunnel && pair.link_count > 1;
-    const { caption, brief, stacked } = wireCaption(pair, tunnel, zoom, metrics);
+    const { caption, brief, stacked } = wireCaption(pair, tunnel, zoom, metrics, geometry.radial);
     const priority = (tunnel === selected && selected ? 10 : 0) + (tone === "critical" ? 5 : multi ? 4 : tone === "warning" ? 3 : 1);
     return {
       id: tunnelId ? "tunnel-" + tunnelId : pairId, pair, route, tunnel, tone,

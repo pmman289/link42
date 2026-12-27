@@ -149,5 +149,5 @@ export function planTopology(nodes: Node[], edges: Edge[], portrait = false, geo
       if (member) return x >= area.x && x + width <= right && y >= area.y + 37 && y + height <= bottom;
       return x + width <= area.x || x >= right || y + height <= area.y || y >= bottom;
     }));
-  return { positions: result, areas, canFit: !!locations };
+  return { positions: result, areas, slots, canFit: !!locations };
 }

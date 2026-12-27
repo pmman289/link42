@@ -33,6 +33,20 @@ function crosses(a: Position, b: Position, c: Position, d: Position) {
 }
 
 describe("密集拓扑", () => {
+  it("全网正常链路优先显示延迟，放大可读接口和丢包，波动链路保留丢包信息", () => {
+    const graph = buildGraph({ nodes, edges: edges.filter((e) => ["ab", "fj"].includes(e.id)) });
+    const cards = nodes.map(({ id }) => ({
+      id: String(id), data: {}, position: { x: (id - 1) % 4 * 550, y: Math.floor((id - 1) / 4) * 280 },
+      width: 184, height: 68,
+    }));
+    const shape = routeNetwork(cards, graph.pairs, false);
+    const overview = drawNetwork(graph, shape, 1, false, true);
+    expect(overview.find((e) => e.data?.tone === "healthy")?.label).toBe("5ms");
+    expect(overview.find((e) => e.data?.tone === "warning")?.label).toBe("5ms / 2.0%");
+    expect(drawNetwork(graph, shape, 1.3, false, true)
+      .find((e) => e.data?.tone === "healthy")?.label).toBe("wg0 · 5ms / 0%");
+  });
+
   it("节点对、接口、邻接和逐隧道告警的口径分别保持一致", () => {
     const graph = buildGraph({ nodes, edges });
     expect(graph.byLink.size).toBe(27);

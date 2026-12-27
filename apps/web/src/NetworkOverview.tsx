@@ -258,7 +258,7 @@ export function NetworkOverview({
         setFilter("attention");
         onMonitorView();
       }} />
-      {!showMonitoring && <section className="dashboardCard topologyPanel">{canvas}</section>}
+      {!showMonitoring && <section className="dashboardCard topologyPanel" data-many={nodes.length > 12}>{canvas}</section>}
       {showMonitoring && edges.length > 0
         ? <MonitoringList edges={edges} nodes={map} filter={filter} setFilter={setFilter} configure={configure} monitor={monitor} />
         : (

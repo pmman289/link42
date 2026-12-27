@@ -136,6 +136,14 @@ describe("全网地域拟合", () => {
     expect(layoutTopology(located("上海", "重庆", "广州", "北京"), [])).toEqual(positions);
   });
 
+  it("竖屏为南侧节点密集的区域分配完整行，西侧分区无需贯穿整幅画布", () => {
+    const { areas } = planTopology(sample, links, true);
+    const west = areas.find((area) => area.name === "欧洲")!;
+    const south = areas.find((area) => area.name === "香港")!;
+    expect(west.y + west.height).toBeLessThan(south.y);
+    expect(south.width).toBeGreaterThan(2 * west.width);
+  });
+
   it("只有一种方位时不推测其他地域。可以显式改按连接布局", () => {
     const plain = located("  东京  ", "Tokyo", "家庭", null, "未知机房", "__proto__");
     expect(planTopology(plain, []).canFit).toBe(false);

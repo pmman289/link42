@@ -52,7 +52,7 @@ function combine(left: Plan[], right: Plan[], axes: ("x" | "y")[]) {
 }
 
 // 在大区之间最大的地理间隔处分割。未知地域独立成块，靠近与其直连最多的大区。
-function partition(zones: Zone[], unknown?: Zone, closest?: Zone): Plan[] {
+function partition(zones: Zone[], portrait: boolean, unknown?: Zone, closest?: Zone): Plan[] {
   if (zones.length === 1) {
     const here = grids(zones[0]);
     return unknown && closest === zones[0] ? combine(grids(unknown), here, ["x", "y"]) : here;
@@ -67,13 +67,19 @@ function partition(zones: Zone[], unknown?: Zone, closest?: Zone): Plan[] {
   for (const dim of ["x", "y"] as const) {
     const order = [...zones].sort((a, b) => a[dim] - b[dim]);
     for (let i = 1; i < order.length; i++) {
-      const distance = (order[i][dim] - order[i - 1][dim]) * (dim === "y" ? latitudeWeight : 1);
+      let weight = dim === "y" ? latitudeWeight : 1;
+      // 竖屏中，经度范围重叠的南北区域可以共用整行宽度，避免空出一整列。
+      if (portrait && dim === "y") {
+        const north = order.slice(0, i).map((z) => z.x), south = order.slice(i).map((z) => z.x);
+        if (Math.min(...north) <= Math.max(...south) && Math.min(...south) <= Math.max(...north)) weight = 2.2;
+      }
+      const distance = (order[i][dim] - order[i - 1][dim]) * weight;
       if (distance <= gap) continue;
       [gap, cut, axis, sorted] = [distance, i, dim, order];
     }
   }
-  return combine(partition(sorted.slice(0, cut), unknown, closest),
-    partition(sorted.slice(cut), unknown, closest), [axis]);
+  return combine(partition(sorted.slice(0, cut), portrait, unknown, closest),
+    partition(sorted.slice(cut), portrait, unknown, closest), [axis]);
 }
 
 function place(plan: Plan, x: number, y: number, columns: number, rows: number,
@@ -117,7 +123,7 @@ export function geographicPlan(
   const strideX = width + gap.x, strideY = height + gap.y;
   const aspect = portrait ? .61 : 2.12;
   const size = (p: Grid) => Math.max(p.cols * strideX, p.rows * strideY * aspect);
-  const [plan] = partition(known, unknown, closest).sort((a, b) => size(a) - size(b));
+  const [plan] = partition(known, portrait, unknown, closest).sort((a, b) => size(a) - size(b));
   const positions: Position[] = [];
   const areas: GeoArea[] = [];
   const limits: Limit[] = [];
@@ -163,6 +169,13 @@ export function geographicPlan(
     for (let seed = 1; seed <= 3; ++seed) {
       const candidate = untangle(positions.slice(), lines, width, height, seed, 50, limits);
       if (cost(candidate, lines, width, height) < cost(best, lines, width, height)) best = candidate;
+    }
+  }
+  // 单节点区域没有组内连线。保留纵向避让，横向居中，防止短横线被挤到相邻区域的边缘。
+  for (const { ids } of unknown ? [...known, unknown] : known) {
+    if (ids.length === 1) {
+      const [i] = ids;
+      best[i] = { x: positions[i].x, y: best[i].y };
     }
   }
   return { positions: best, areas };
