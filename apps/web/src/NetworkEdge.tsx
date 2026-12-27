@@ -1,8 +1,11 @@
+import { createContext, useContext } from "react";
 import { EdgeLabelRenderer, type Edge as FlowEdge, type EdgeProps } from "@xyflow/react";
 import { curvePath, curvePoint, linkCurve } from "./topologyCurves";
 import { COMPACT_HEIGHT, COMPACT_WIDTH, NODE_HEIGHT, NODE_WIDTH } from "./topologyLayout";
 import type { TopologyTone } from "./topologyState";
 import type { TopologyDisplayEdge } from "./types";
+
+export const HighlightedFeatures = createContext<ReadonlySet<string> | null>(null);
 
 export type NetworkEdgeData = TopologyDisplayEdge & {
   tone: TopologyTone;
@@ -10,13 +13,13 @@ export type NetworkEdgeData = TopologyDisplayEdge & {
   ratio?: number;
   radial: boolean;
   compact: boolean;
-  related?: boolean;
   animate: boolean;
 };
 
 export function NetworkEdge({
   id, sourceX, sourceY, targetX, targetY, data, label,
 }: EdgeProps<FlowEdge<NetworkEdgeData>>) {
+  const related = useContext(HighlightedFeatures)?.has(id);
   if (!data) return null;
   const { tone, caption, compact, radial } = data;
   const curve = linkCurve({ x: sourceX, y: sourceY }, { x: targetX, y: targetY },
@@ -24,7 +27,7 @@ export function NetworkEdge({
   const path = curvePath(curve);
   const length = Math.hypot(curve.d.x - curve.a.x, curve.d.y - curve.a.y);
   const point = curvePoint(curve, data.ratio ?? .5);
-  const className = `topologyEdge ${tone}${data.related ? " related" : ""}`;
+  const className = `topologyEdge ${tone}${related ? " related" : ""}`;
   const live = tone === "healthy" || tone === "warning";
   const breaks = tone === "critical" ? Math.min(60, Math.max(1, Math.floor(length / 24))) : 0;
   const delay = ((data.local_node_id * 13 + data.peer_node_id * 17) % 31) / 31;
@@ -37,9 +40,10 @@ export function NetworkEdge({
         {curve.docked && [curve.a, curve.d].map(({ x, y }, index) => (
           <circle className="edgePort" key={index} cx={x} cy={y} r="3.5" />
         ))}
-        {live && (data.animate || data.related) && (
+        {live && (data.animate || related) && (
           <g className="edgeSignal" style={{ animationDuration: duration + "s", animationDelay: -delay * duration + "s" }}>
             <path className="signalTail" d={path} pathLength="100" />
+            <path className="signalHalo" d={path} pathLength="100" />
             <path className="signalHead" d={path} pathLength="100" />
           </g>
         )}

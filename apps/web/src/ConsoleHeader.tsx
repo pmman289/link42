@@ -1,11 +1,12 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type MouseEvent } from "react";
+import { flushSync } from "react-dom";
 import {
   Activity, CheckCircle2, ChevronDown, CircleAlert, Info, ListChecks, LayoutDashboard, PanelLeftClose, PanelLeftOpen,
   LogOut, Moon, RefreshCw, Server, Settings, Sun, X,
 } from "lucide-react";
 import type { NetworkView } from "./networkOverview";
 import type { Toast } from "./types";
-import { MotionButton } from "./Motion";
+import { MotionButton, useMotion } from "./Motion";
 import linkMark from "./link42.svg";
 
 export type Branding = { title: string; logo: string };
@@ -28,9 +29,16 @@ export function Brand({ branding }: { branding: Branding }) {
 }
 
 export function ThemeButton({ theme, toggleTheme }: ThemeControl) {
+  const { running } = useMotion();
+  function switchTheme(event: MouseEvent<HTMLButtonElement>) {
+    if (!running || !document.startViewTransition) return toggleTheme();
+    const { left, width, top, height } = event.currentTarget.getBoundingClientRect();
+    document.documentElement.style.setProperty("--switch-origin", `${left + width / 2}px ${top + height / 2}px`);
+    document.startViewTransition(() => flushSync(toggleTheme));
+  }
   const label = theme === "dark" ? "切换到日间模式" : "切换到夜间模式";
   return (
-    <button type="button" className="toolButton themeButton" aria-label={label} title={label} onClick={toggleTheme}>
+    <button type="button" className="toolButton themeButton" aria-label={label} title={label} onClick={switchTheme}>
       {theme === "dark" ? <Sun size={18} /> : <Moon size={18} />}
     </button>
   );

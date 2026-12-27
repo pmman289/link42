@@ -97,6 +97,8 @@ export default function MonitorChart({ samples, interval }: { samples: LinkMonit
           <path d={paths.loss} stroke="var(--red)" strokeWidth="3" />
           <path d={paths.untimed} stroke="var(--muted)" strokeWidth="3" />
           {index !== null && <path d={`M${x},0V${height}`} stroke="var(--muted)" strokeDasharray="3 3" />}
+          <circle className="sampleHalo" cx={x} cy={y} r={index === null ? 7 : 9}
+            fill={!point.success ? "var(--red)" : point.latency === null ? "var(--neutral)" : "var(--accent)"} opacity=".15" />
           <circle cx={x} cy={y} r={index === null ? 3.5 : 4.5}
             fill={!point.success ? "var(--red)" : point.latency === null ? "var(--muted)" : "var(--accent)"}
             stroke="var(--surface)" strokeWidth={2} />

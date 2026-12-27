@@ -1,5 +1,5 @@
 import {
-  Activity, ArrowLeft, ArrowUpRight, ChevronDown, ChevronRight, GitBranch, Import, Info,
+  Activity, ArrowLeft, ArrowUpRight, Box, ChevronDown, ChevronRight, Cpu, GitBranch, Globe2, HeartPulse, Import, Info,
   MapPin, Pencil, Plug, Plus, Unplug, Upload,
 } from "lucide-react";
 import { formatDateTime } from "./dateTime";
@@ -86,7 +86,7 @@ function Connections({ node, connections, onConfigure, onMonitor, loading }: Pic
               {data ? (
                 <span className="metricColumns">
                   <span><small>延迟</small>{probeReading(data)}</span>
-                  <span><small>丢包</small>{formatLoss(data.packet_loss)}</span>
+                  <span className={data.packet_loss > 0 ? "lossReading" : ""}><small>丢包</small>{formatLoss(data.packet_loss)}</span>
                   <span><small>稳定度</small>{data.stability_score}</span>
                 </span>
               ) : <span>{summary?.enabled === false ? "已暂停" : summary ? "等待采样" : "配置监测"}</span>}
@@ -121,10 +121,20 @@ export default function NodeWorkspace(props: Props) {
           </button>
         </header>
         <dl className="nodeFacts">
-          <div><dt>入口地址</dt><dd title={addresses.join(", ")}>{addresses[0] || "未配置"}{addresses.length > 1 && ` +${addresses.length - 1}`}</dd></div>
-          <div><dt>运行环境</dt><dd>{props.system}</dd></div>
-          <div><dt>Agent 版本</dt><dd>{node.agent_version || "未上报"}</dd></div>
-          <div><dt>最近心跳</dt><dd>{formatDateTime(node.last_seen_at)}</dd></div>
+          <div>
+            <dt><Globe2 size={14} />入口地址</dt>
+            <dd className="nodeAddresses">
+              {addresses.length < 2 ? addresses[0] || "未配置" : (
+                <details>
+                  <summary>{addresses[0]}<span>+{addresses.length - 1}<ChevronDown size={12} /></span></summary>
+                  {addresses.slice(1).map((address) => <p key={address}>{address}</p>)}
+                </details>
+              )}
+            </dd>
+          </div>
+          <div><dt><Cpu size={14} />运行环境</dt><dd>{props.system}</dd></div>
+          <div><dt><Box size={14} />Agent 版本</dt><dd>{node.agent_version || "未上报"}</dd></div>
+          <div><dt><HeartPulse size={14} key={node.last_seen_at} className={online ? "beat" : ""} />最近心跳</dt><dd>{formatDateTime(node.last_seen_at)}</dd></div>
         </dl>
         {!online && <div className="formNotice" role="status">Agent 已离线，暂时无法修改或部署配置。</div>}
       </section>

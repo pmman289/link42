@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { Eye, EyeOff, Hand, Minus, Plus, Scan } from "lucide-react";
 import { MotionButton } from "./Motion";
-import { NetworkEdge, type NetworkEdgeData } from "./NetworkEdge";
+import { HighlightedFeatures, NetworkEdge, type NetworkEdgeData } from "./NetworkEdge";
 import { WorldGrid } from "./artwork/WorldGrid";
 import { layoutLabels } from "./topologyLabels";
 import { NodeIcon } from "./NodeDirectory";
@@ -11,7 +11,7 @@ import {
   type Edge as FlowEdge, type EdgeMouseHandler, type EdgeTypes,
   type Node as FlowNode, type NodeProps, type OnNodeDrag,
 } from "@xyflow/react";
-import { groupTopologyEdges, topologyEdgeSummary, topologyEdgeTone } from "./topologyState";
+import { groupTopologyEdges, topologyEdgeReading } from "./topologyState";
 import type { TopologyDisplayEdge, TopologyNode, TopologyResponse } from "./types";
 
 // 选择拓扑节点展示的首选地址。
@@ -24,11 +24,12 @@ type TopologyNodePosition = {
   y: number;
 };
 
-function NetworkNode({ data }: NodeProps<FlowNode<{ item: TopologyNode }>>) {
+function NetworkNode({ id, data }: NodeProps<FlowNode<{ item: TopologyNode }>>) {
+  const related = useContext(HighlightedFeatures)?.has(id);
   const node = data.item;
   const address = topologyNodeEndpoint(node);
   return (
-    <div className="topologyNode">
+    <div className={related ? "topologyNode related" : "topologyNode"}>
       <Handle id="center" type="source" position={Position.Top} className="topologyCenterHandle" isConnectable={false} />
       <Handle id="center" type="target" position={Position.Top} className="topologyCenterHandle" isConnectable={false} />
       <NodeIcon node={node} />
@@ -98,7 +99,6 @@ function featureId(target: EventTarget | null) {
   return item?.getAttribute("data-link-id") ?? item?.getAttribute("data-id") ?? null;
 }
 
-
 type CanvasProps = {
   topology: TopologyResponse;
   resetVersion: number;
@@ -153,15 +153,13 @@ export default function TopologyCanvas({
 
   const nodeNames = useMemo(() => new Map(topology.nodes.map((node) => [node.id, node.name])), [topology.nodes]);
   const topologyDisplayEdges = useMemo(() => groupTopologyEdges(topology.edges), [topology.edges]);
-  const edgeDetails = useMemo(() => topologyDisplayEdges.map((edge) => {
-    const tone = topologyEdgeTone(edge);
-    const caption = topologyEdgeSummary(edge).replace("-- / --", tone === "inactive" ? "已停用" : "暂无数据");
-    return { ...edge, tone, caption };
-  }), [topologyDisplayEdges]);
+  const edgeDetails = useMemo(() => topologyDisplayEdges.map((edge) => ({
+    ...edge, ...topologyEdgeReading(edge),
+  })), [topologyDisplayEdges]);
   const topologyFlowEdges = useMemo<FlowEdge<NetworkEdgeData>[]>(() => {
     const placements = labels ? layoutLabels(topologyFlowNodes, edgeDetails, compact, radial) : undefined;
     return edgeDetails.map((edge) => {
-      const { tone, caption } = edge;
+      const { tone, description } = edge;
       const placement = placements?.get(edge.id);
       return {
         id: edge.id,
@@ -173,33 +171,31 @@ export default function TopologyCanvas({
         label: placement?.text,
         animated: false,
         className: `topologyEdge ${tone}`,
-        ariaLabel: `${nodeNames.get(edge.local_node_id) || edge.local_node_id} 与 ${nodeNames.get(edge.peer_node_id) || edge.peer_node_id} 的连接，${caption}。按 Enter 或空格键打开连接详情。`,
+        ariaLabel: `${nodeNames.get(edge.local_node_id) || edge.local_node_id} 与 ${nodeNames.get(edge.peer_node_id) || edge.peer_node_id} 的连接，${description}。按 Enter 或空格键打开连接详情。`,
         ariaRole: "button",
         data: { ...edge, ratio: placement?.ratio, compact, radial, animate: edgeDetails.length <= 48 },
       };
     });
   }, [topologyFlowNodes, compact, radial, edgeDetails, nodeNames, labels]);
 
-  const { nodes, edges, hint } = useMemo(() => {
-    const original = { nodes: topologyFlowNodes, edges: topologyFlowEdges, hint: "" };
+  // 仅改变展示上下文。替换 React Flow 节点会使其重新测量，悬停时连线和指标会短暂消失。
+  const { related, hint } = useMemo(() => {
+    const original = { related: null, hint: "" };
     if (!highlight) return original;
-    const adjacent = new Set([highlight]);
+    const related = new Set([highlight]);
+    let count = 0;
     let feature = "";
-    const edges = topologyFlowEdges.map((edge) => {
-      if (!edge.data || ![edge.id, edge.source, edge.target].includes(highlight)) return edge;
-      adjacent.add(edge.source).add(edge.target);
+    for (const edge of topologyFlowEdges) {
+      if (!edge.data || ![edge.id, edge.source, edge.target].includes(highlight)) continue;
+      related.add(edge.id).add(edge.source).add(edge.target);
+      count++;
       if (edge.id === highlight) {
         feature = `${nodeNames.get(+edge.source)} ↔ ${nodeNames.get(+edge.target)} · ${edge.data.caption}`;
       }
-      return { ...edge, data: { ...edge.data, related: true } };
-    });
+    }
     const name = nodeNames.get(Number(highlight));
-    if (!name && !feature) return original;
-    const hint = feature || `${name} · ${adjacent.size - 1} 个相邻节点`;
-    const nodes = topologyFlowNodes.map((node) => adjacent.has(node.id)
-      ? { ...node, className: node.className + " related" } : node);
-    return { nodes, edges, hint };
-  }, [highlight, topologyFlowNodes, topologyFlowEdges, nodeNames]);
+    return name || feature ? { related, hint: feature || `${name} · ${count} 个相邻节点` } : original;
+  }, [highlight, topologyFlowEdges, nodeNames]);
   const layoutKey = useMemo(() => [
     resetVersion, portrait,
     topology.nodes.map((node) => node.id).sort().join(","),
@@ -240,7 +236,12 @@ export default function TopologyCanvas({
       data-highlight={Boolean(hint)}
       onPointerOver={(event) => { if (event.pointerType !== "touch") setHovered(featureId(event.target)); }}
       onPointerLeave={() => setHovered(null)}
-      onFocusCapture={(event) => setFocused(event.target.matches(":focus-visible") ? featureId(event.target) : null)}
+      onFocusCapture={(event) => {
+        // 键盘接管画布时，停留在其他节点上的指针不应遮盖新的焦点。
+        const keyboard = event.target.matches(":focus-visible");
+        if (keyboard) setHovered(null);
+        setFocused(keyboard ? featureId(event.target) : null);
+      }}
       onBlurCapture={() => setFocused(null)}
       data-compact={compact}
       onClick={(event) => {
@@ -254,33 +255,35 @@ export default function TopologyCanvas({
       onKeyDownCapture={handleTopologyKeyDownCapture}
     >
       <WorldGrid />
-      <ReactFlow
-        colorMode={theme}
-        nodes={nodes}
-        edges={edges}
-        edgeTypes={topologyEdgeTypes}
-        nodeTypes={nodeTypes}
-        minZoom={0.12}
-        maxZoom={2}
-        zoomOnScroll={Boolean(extraClassName)}
-        preventScrolling={Boolean(extraClassName)}
-        zoomOnDoubleClick={false}
-        panOnDrag={Boolean(extraClassName) || !portrait}
-        nodeDragThreshold={4}
-        selectNodesOnDrag={false}
-        nodesConnectable={false}
-        nodesFocusable
-        edgesFocusable
-        deleteKeyCode={null}
-        onNodeClick={(_event, node) => openTopologyNode(Number(node.id))}
-        onNodeDrag={handleTopologyNodeDrag}
-        onNodeDragStop={handleTopologyNodeDragStop}
-        onEdgeClick={handleTopologyEdgeClick}
-      >
-        <MapTools nodes={topologyFlowNodes} layoutKey={layoutKey}
-          labels={labels} toggle={() => setLabels((value) => !value)} />
-        <span className="mapHelp">{hint || <><Hand size={14} />拖动节点自动保存位置</>}</span>
-      </ReactFlow>
+      <HighlightedFeatures.Provider value={related}>
+        <ReactFlow
+          colorMode={theme}
+          nodes={topologyFlowNodes}
+          edges={topologyFlowEdges}
+          edgeTypes={topologyEdgeTypes}
+          nodeTypes={nodeTypes}
+          minZoom={0.12}
+          maxZoom={2}
+          zoomOnScroll={Boolean(extraClassName)}
+          preventScrolling={Boolean(extraClassName)}
+          zoomOnDoubleClick={false}
+          panOnDrag={Boolean(extraClassName) || !portrait}
+          nodeDragThreshold={4}
+          selectNodesOnDrag={false}
+          nodesConnectable={false}
+          nodesFocusable
+          edgesFocusable
+          deleteKeyCode={null}
+          onNodeClick={(_event, node) => openTopologyNode(Number(node.id))}
+          onNodeDrag={handleTopologyNodeDrag}
+          onNodeDragStop={handleTopologyNodeDragStop}
+          onEdgeClick={handleTopologyEdgeClick}
+        >
+          <MapTools nodes={topologyFlowNodes} layoutKey={layoutKey}
+            labels={labels} toggle={() => setLabels((value) => !value)} />
+          <span className="mapHelp">{hint || <><Hand size={14} />拖动节点自动保存位置</>}</span>
+        </ReactFlow>
+      </HighlightedFeatures.Provider>
     </div>
   );
 }

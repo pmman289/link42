@@ -17,13 +17,20 @@ def test_animated_routes_focus_and_pause(network):
     heads = page.locator(".signalHead")
     expect(heads).to_have_count(5)
     expect(heads.first).to_be_visible()
-    # 实际 SVG 笔画应沿曲线移动，不只是在节点上显示动画样式。
-    page.wait_for_function("""() => {
-        const head = document.querySelector('.signalHead')
-        const offset = getComputedStyle(head).strokeDashoffset
-        return new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() =>
-            resolve(offset !== getComputedStyle(head).strokeDashoffset))))
+    # 用第二个周期避开错峰启动的负延时，防止光点只在两个端点之间离散跳跃。
+    positions = heads.first.evaluate("""async head => {
+        const animation = head.getAnimations()[0]
+        await animation.ready
+        const { delay, duration } = animation.effect.getTiming()
+        animation.pause()
+        const positions = [.2, .5, .8].map(t => {
+            animation.currentTime = delay + (1 + t) * duration
+            return parseFloat(getComputedStyle(head).strokeDashoffset)
+        })
+        animation.play()
+        return positions
     }""")
+    assert positions == pytest.approx([-20, -50, -80], abs=.1)
     page.get_by_role("button", name="暂停动效").click()
     expect(heads.first).to_be_hidden()
     assert page.evaluate("document.getAnimations().length") == 0
@@ -32,16 +39,23 @@ def test_animated_routes_focus_and_pause(network):
     expect(heads.first).to_be_hidden()
     page.get_by_role("button", name="开启动效").click()
     expect(heads.first).to_be_visible()
+    label = page.locator(".topologyEdgeLabel").first.element_handle()
     page.locator(".topologyFlowNode", has_text="上海").hover()
-    expect(page.locator(".topologyFlowNode.related")).to_have_count(2)
+    assert label.evaluate("el => el.isConnected")
+    expect(page.locator(".topologyNode.related")).to_have_count(2)
     expect(page.locator(".topologyEdgeLabel.related")).to_have_count(1)
     expect(page.locator(".mapHelp")).to_contain_text("上海")
     check_layout(page, "trace", 1440, 920)
     page.get_by_role("button", name="收起节点列表").click()
     expect(page.locator(".nodeDirectory")).to_be_hidden()
-    expect(page.locator(".topologyFlowNode.related")).to_have_count(0)
+    expect(page.locator(".topologyNode.related")).to_have_count(0)
     page.get_by_role("button", name="展开节点列表").click()
     expect(page.locator(".nodeDirectory")).to_be_visible()
+    page.get_by_role("button", name="收起节点列表").click()
+    page.keyboard.press("/")
+    search = page.get_by_role("searchbox", name="搜索节点")
+    expect(search).to_be_focused()
+    expect(search).to_have_value("")
     page.emulate_media(reduced_motion="reduce")
     expect(heads.first).to_be_hidden()
     expect(page.locator(".motionButton")).to_have_count(0)
@@ -108,3 +122,51 @@ def test_globe_animation_and_static_fallback(panel):
     page.emulate_media(reduced_motion="reduce")
     expect(page.locator(".motionButton")).to_have_count(0)
     assert not changes()
+
+
+@pytest.mark.parametrize("panel", ["empty"], indirect=True)
+def test_mixed_route_states_and_keyboard_navigation(panel):
+    page = panel
+    page.locator(".welcomePanel").wait_for()
+    # 在隔离库内构造一条不可达、一条暂停、一条波动、一条无样本与一条正常链路。
+    with main.SessionLocal.begin() as db:
+        nodes = sample_nodes(db, 5)
+        sample_links(db, nodes, samples=15)
+        probe = main.models.LinkMonitorSample
+        for item in db.query(probe).filter(probe.monitor_id.in_([1, 2])):
+            item.success, item.latency_ms = False, None
+        for identifier in (3, 4):
+            db.get(main.models.LinkMonitor, identifier).enabled = False
+        db.query(probe).filter(probe.monitor_id.in_([7, 8])).delete()
+    page.reload()
+    expect(page.locator(".topologyFlowNode")).to_have_count(5)
+    for tone in ("healthy", "warning", "critical", "inactive", "unknown"):
+        edge = page.locator(".react-flow__edge." + tone)
+        expect(edge).to_have_count(1)
+        expect(edge.locator(".signalHead")).to_have_count(int(tone in ("healthy", "warning")))
+    expect(page.locator(".edgeBreak").first).to_be_visible()
+    for tone, status in {
+        "healthy": "正常，延迟", "warning": "波动，延迟", "critical": "不可达，无延迟读数，丢包率 100.0%",
+        "inactive": "已暂停", "unknown": "暂无数据",
+    }.items():
+        assert status in page.locator(".react-flow__edge." + tone).get_attribute("aria-label")
+    check_layout(page, "route-states", 1440, 920)
+    # 指针仍在另一个节点上时，按键移入画布也应更新相邻线路和底部提示。
+    page.locator(".topologyFlowNode", has_text="南京").hover()
+    expect(page.locator(".mapHelp")).to_contain_text("南京")
+    page.keyboard.press("Tab")
+    shanghai = page.locator(".topologyFlowNode", has_text="上海")
+    shanghai.focus()
+    expect(page.locator(".mapHelp")).to_contain_text("上海")
+    expect(page.locator(".topologyNode.related")).to_have_count(2)
+    shanghai.press("Enter")
+    expect(page.locator(".nodeTitle h2")).to_have_text("上海")
+    addresses = page.locator(".nodeAddresses details")
+    addresses.locator("summary").press("Enter")
+    expect(addresses.locator("p")).to_have_text("2001:db8:42::2")
+    page.get_by_role("button", name="返回概览").click()
+    page.get_by_role("button", name="查看 2 条需关注的链路").click()
+    expect(page.get_by_label("按监测状态筛选")).to_have_value("attention")
+    expect(page.locator(".linkRow")).to_have_count(2)
+    expect(page.locator(".linkRow[data-tone=critical]")).to_have_count(1)
+    expect(page.locator(".linkRow[data-tone=warning]")).to_have_count(1)

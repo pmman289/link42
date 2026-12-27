@@ -5,13 +5,23 @@
 @keyframes modalIn { from { opacity: 0; translate: 0 16px; scale: .97; } }
 @keyframes rise { from { opacity: 0; translate: 0 13px; } }
 @keyframes pop { from { opacity: 0; scale: .87; } }
+@keyframes heartbeat {
+  25%, 65% { scale: 1.23; color: var(--green); }
+  45%, 85% { scale: 1; }
+}
 @keyframes enterIcon { from { scale: .65; rotate: -40deg; opacity: .25; } }
 @keyframes readout { from { opacity: .3; translate: 0 .2em; } }
 @keyframes draw { from { stroke-dashoffset: 1; } to { stroke-dashoffset: 0; } }
 @keyframes reveal { from { clip-path: inset(0 100% 0 0); } to { clip-path: inset(0); } }
 @keyframes grow { from { scale: 1 0; } }
 @keyframes beacon { 0%, 20% { scale: .8; opacity: .6; } 85%, 100% { scale: 2.35; opacity: 0; } }
-@keyframes packet { from { stroke-dashoffset: var(--start); } to { stroke-dashoffset: calc(var(--start) - 100); } }
+/* 同一单位的明确端点可在 SVG pathLength 上连续插值。混合 number 和 calc 会让部分引擎直接跳到终点。 */
+@keyframes packet { from { stroke-dashoffset: 0; } to { stroke-dashoffset: -100; } }
+@keyframes trail { from { stroke-dashoffset: 9; } to { stroke-dashoffset: -91; } }
+@keyframes switchTheme {
+  from { clip-path: circle(0 at var(--switch-origin)); }
+  to { clip-path: circle(145vmax at var(--switch-origin)); }
+}
 @keyframes slideUp { from { translate: 0 45px; opacity: .45; } }
 
 /* 收起期间立刻禁止键盘进入，保持内容高度直到过渡结束。 */
@@ -20,6 +30,11 @@
 .groupItems[inert] { grid-template-rows: 0fr; opacity: 0; }
 
 @media (prefers-reduced-motion: no-preference) {
+  :root[data-motion=on]::view-transition-old(root) { animation: none; }
+  :root[data-motion=on]::view-transition-new(root) {
+    mix-blend-mode: normal;
+    animation: switchTheme .55s cubic-bezier(.35, .15, .2, 1);
+  }
   .loginPanel { animation: rise .48s var(--ease-out); }
   .loginPanel form { animation: rise .48s .08s var(--ease-out) backwards; }
   .loginInput { transition: color .18s, border-color .18s, box-shadow .18s; }
@@ -59,8 +74,9 @@
     animation-delay: inherit;
     stroke: var(--edge);
   }
-  .signalTail { --start: 9; stroke-dasharray: 9 91; stroke-width: 4; opacity: .38; }
-  .signalHead { --start: .35; stroke-dasharray: .35 99.65; stroke-width: 6; }
+  .edgeSignal .signalTail { animation-name: trail; stroke-dasharray: 9 91; stroke-width: 4; opacity: .38; }
+  .signalHead, .signalHalo { stroke-dasharray: .35 99.65; stroke-width: 6; }
+  .signalHalo { stroke-width: 13; opacity: .18; }
   .topologyNode .online i::after, .syncTime:not(.failed) .liveDot::after {
     content: "";
     position: absolute;
@@ -70,7 +86,11 @@
     animation: beacon 2.8s var(--ease-out) infinite;
   }
   .syncTime .liveDot { position: relative; }
-  .topologyCanvas[data-many=true] .online i::after { display: none; }
+  .topologyFlowNode:nth-child(3n+2) .online i::after { animation-delay: -.85s; }
+  .topologyFlowNode:nth-child(3n) .online i::after { animation-delay: -1.7s; }
+  .topologyCanvas[data-many=true] .online i::after,
+  .topologyCanvas[data-many=true] .signalHalo { display: none; }
+  [inert] .setupSignal,
   :is([data-offscreen], [inert]) .edgeSignal path,
   :is([data-offscreen], [inert]) :is(.online i, .liveDot)::after {
     animation-play-state: paused;
@@ -79,6 +99,10 @@
   .dialogSwitcher ~ :where(form, div):not([hidden]), #monitor-form, .confirmAction, details[open] > :not(summary) {
     animation: rise .24s var(--ease-out);
   }
+  .nodeFacts .beat { animation: heartbeat .66s ease; }
+  .sampleHalo { transition: r .2s; }
+  .monitorTooltip { animation: pop .19s var(--ease-out); }
+  .taskStatus { animation: readout .34s var(--ease-out); }
   .monitorChart svg { animation: reveal .55s var(--ease-out); }
   :is(.navItem, .toolButton, .iconButton, .loginSubmit, .addNode, .actionRow button, .mapTools button, button[type=submit]):enabled:active { scale: .95; }
 }
@@ -102,6 +126,7 @@
     scroll-behavior: auto !important;
   }
 }
+[data-page-hidden] *, [data-page-hidden] *::before, [data-page-hidden] *::after { animation-play-state: paused !important; }
 [data-motion=off] *, [data-motion=off] *::before, [data-motion=off] *::after {
   animation: none !important;
   transition: none !important;

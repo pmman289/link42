@@ -58,6 +58,7 @@ function Workspace({ account, theme, toggleTheme, notifications, navigation, dia
   const notify = useNotify();
   const { run, busy } = useOperations<"refresh">();
   const [collapsed, setCollapsed] = useState(false);
+  const revealDirectory = useCallback(() => setCollapsed(false), []);
   const [fullscreen, expand] = useState(false);
   const [refreshKey, bumpRefreshKey] = useState(0);
   const selected = nodes.find((item) => item.id === nodeId);
@@ -158,7 +159,7 @@ function Workspace({ account, theme, toggleTheme, notifications, navigation, dia
         onAdd={add} onSelectNode={selectNode} configure={configure} monitor={monitor}
         onNodes={() => {
           if (window.matchMedia("(max-width: 850px)").matches) navigate("nodes");
-          else setCollapsed(false);
+          else revealDirectory();
           requestAnimationFrame(() => document.querySelector<HTMLInputElement>(".nodeDirectory input")?.focus());
         }} />
     );
@@ -174,7 +175,7 @@ function Workspace({ account, theme, toggleTheme, notifications, navigation, dia
       {notifications}
       <main className="networkShell" data-directory={view === "nodes" && !selected ? "open" : "hidden"} data-view={view}>
         <NodeDirectory nodes={nodes} activeId={selected?.id ?? null} ready={!!directory.data} syncIssue={syncIssue}
-          onAdd={add} onEdit={(id) => open({ kind: "editNode", nodeId: id })} onSelect={selectNode} />
+          onExpand={revealDirectory} onAdd={add} onEdit={(id) => open({ kind: "editNode", nodeId: id })} onSelect={selectNode} />
         <section ref={workspace} className="workspaceContent" aria-label="网络工作区" tabIndex={-1}>
           <div className="workspaceInner">
             {view !== "tasks" && syncIssue}

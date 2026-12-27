@@ -1,13 +1,14 @@
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import {
   Activity, ArrowLeftRight, ArrowRight, ChevronRight, Expand, Info,
-  Link2, Plus, RotateCcw, Search, Settings2, Unplug, Waypoints, X,
+  Link2, Plus, RotateCcw, Search, Settings2, Shield, Unplug, Waypoints, X,
 } from "lucide-react";
 import {
   filterLinks, isNodeSelectable, linkEndpoints, linkQuality, needsAttention,
   nodeMap, type Direction, type LinkFilter,
 } from "./networkOverview";
 import { formatLatency, formatLoss, liveReading, probeReading, summarizeMonitors } from "./topologyState";
+import { ConnectionScene } from "./artwork/ConnectionScene";
 import { NetworkStats } from "./NetworkStats";
 import { formatDateTime } from "./dateTime";
 import type { NodeItem, TopologyEdge, TopologyNode, TopologyResponse } from "./types";
@@ -33,7 +34,7 @@ type Props = LinkActions & {
 
 export function ProtocolTag({ protocol }: { protocol: string }) {
   return <span className={`protocolTag ${protocol === "gre" ? "gre" : ""}`}>
-    {protocol === "wireguard" ? "WireGuard" : protocol === "gre" ? "GRE" : protocol}
+    {protocol === "wireguard" ? <><Shield size={13} />WireGuard</> : protocol === "gre" ? <><Waypoints size={13} />GRE</> : protocol}
   </span>;
 }
 
@@ -41,7 +42,7 @@ export function TopologyLegend() {
   return (
     <div className="mapLegend" aria-label="监测状态图例">
       <span><i className="healthy" />正常</span><span><i className="warning" />波动</span>
-      <span><i className="critical" />不可达</span><span><i className="unknown" />暂无数据</span>
+      <span><i className="critical" />不可达</span><span title="未采样、暂停监测或链路已停用"><i className="unknown" />暂无数据</span>
     </div>
   );
 }
@@ -98,7 +99,7 @@ function DirectionReading({ point, to, onClick }: { point: End; to: End; onClick
   const label = `${point.name} 到 ${to.name} 的监测`;
   const route = `${point.interfaceName} → ${to.interfaceName}`;
   return (
-    <button className="directionReading" type="button" onClick={onClick}
+    <button className="directionReading" data-status={data?.status} type="button" onClick={onClick}
       aria-description={route}
       title={data?.last_checked_at ? `${label} · ${formatDateTime(data.last_checked_at)}` : label}>
       <span className="readingFrom">
@@ -107,7 +108,7 @@ function DirectionReading({ point, to, onClick }: { point: End; to: End; onClick
       </span>
       {data ? <>
         <span className="readingNumber"><span className="srOnly">延迟</span>{probeReading(data)}</span>
-        <span className="readingNumber"><span className="srOnly">丢包</span>{formatLoss(data.packet_loss)}</span>
+        <span className={data.packet_loss > 0 ? "readingNumber lossReading" : "readingNumber"}><span className="srOnly">丢包</span>{formatLoss(data.packet_loss)}</span>
         <span className="readingNumber stability"><span className="srOnly">稳定度</span>{data.stability_score}</span>
       </> : <span className="startMonitoring">{summary?.enabled === false ? "已暂停"
         : summary ? "等待采样" : <><Plus size={14} />配置监测</>}</span>}
@@ -136,14 +137,14 @@ function LinkList({ edges, nodes, detailed, configure, monitor }: LinkListProps)
         const { tone, label } = linkQuality(edge);
         const metrics = summarizeMonitors(points.map((p) => p.monitor));
         return (
-          <div key={edge.id} className="linkRow">
+          <div key={edge.id} className="linkRow" data-tone={tone}>
             <button type="button" className="linkConfigure" title="查看连接配置" onClick={() => configure(edge)}>
               <Pair points={points} />
               <ProtocolTag protocol={edge.protocol_type} />
               <span className={`qualityTag ${tone}`}><i />{label}</span>
               {detailed ? <Settings2 size={16} /> : <>
                 <span className="linkMetric"><span>延迟</span>{formatLatency(metrics.latency)}</span>
-                <span className="linkMetric"><span>丢包</span>{formatLoss(metrics.loss)}</span>
+                <span className={metrics.loss ? "linkMetric lossReading" : "linkMetric"}><span>丢包</span>{formatLoss(metrics.loss)}</span>
                 <ChevronRight size={16} />
               </>}
             </button>
@@ -232,13 +233,14 @@ export function NetworkOverview({
     <section className="dashboardCard welcomePanel">
       <div className="setupIntro">
         <h2>接入第一个节点</h2>
-        <p>将 Linux 主机接入主控，集中管理链路。</p>
+        <p>接入 Linux 主机，管理连接并监测链路。</p>
         <button type="button" onClick={onAdd}><Plus size={16} />添加节点</button>
       </div>
+      <ConnectionScene />
       <ol className="setupSteps">
         <li><strong>登记主机</strong><p>填写节点名称、主控地址和入口地址。</p></li>
-        <li><strong>安装 Agent</strong><p>在对应主机执行安装命令，按提示输入一次性令牌。</p></li>
-        <li><strong>连接与监测</strong><p>导入已有配置，或接入第二个节点，创建 WireGuard 或 GRE 链路。</p></li>
+        <li><strong>安装 Agent</strong><p>在主机上执行安装命令，按提示输入一次性令牌。</p></li>
+        <li><strong>连接与监测</strong><p>导入已有配置，或接入第二个节点后创建 WireGuard 或 GRE 链路。</p></li>
       </ol>
     </section>
   );

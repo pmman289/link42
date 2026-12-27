@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   formatLatency,
   formatLoss,
-  topologyEdgeSummary,
+  topologyEdgeReading,
   topologyEdgeTone,
   topologyOperationalLinks,
   topologySingleEdgeTone,
@@ -108,7 +108,7 @@ describe("拓扑链路状态", () => {
 
     expect(topologyEdgeTone(edge)).toBe("healthy");
     expect(topologyOperationalLinks(edge)).toEqual([healthy]);
-    expect(topologyEdgeSummary(edge)).toBe("2条链路 · 195ms / 0%");
+    expect(topologyEdgeReading(edge).caption).toBe("2条链路 · 195ms / 0%");
   });
 
   it("多链路中告警线路优先于健康线路", () => {
@@ -132,7 +132,8 @@ describe("拓扑链路状态", () => {
 
     expect(topologyEdgeTone(edge)).toBe("critical");
     expect(topologyOperationalLinks(edge)).toHaveLength(2);
-    expect(topologyEdgeSummary(edge)).toBe("2条链路 · -- / 100.0%");
+    expect(topologyEdgeReading(edge).caption).toBe("2条链路 · -- / 100.0%");
+    expect(topologyEdgeReading(edge).description).toBe("2条链路 · 不可达，无延迟读数，丢包率 100.0%");
   });
 
   it("没有样本且两端已关闭时显示灰色状态", () => {
@@ -145,7 +146,7 @@ describe("拓扑链路状态", () => {
     const edge = displayEdge([stopped]);
 
     expect(topologyEdgeTone(edge)).toBe("inactive");
-    expect(topologyEdgeSummary(edge)).toBe("-- / --");
+    expect(topologyEdgeReading(edge)).toEqual({ tone: "inactive", caption: "已停用", description: "已停用" });
   });
 
   it("两端已关闭但仍在上报样本时保留监测摘要", () => {
@@ -155,7 +156,7 @@ describe("拓扑链路状态", () => {
     const edge = displayEdge([stopped]);
 
     expect(topologyEdgeTone(edge)).toBe("healthy");
-    expect(topologyEdgeSummary(edge)).toBe("195ms / 0%");
+    expect(topologyEdgeReading(edge).caption).toBe("195ms / 0%");
   });
 
   it("两端已关闭且样本全部失败时标记为断开而不是灰色", () => {
@@ -168,7 +169,7 @@ describe("拓扑链路状态", () => {
     const edge = displayEdge([stopped]);
 
     expect(topologyEdgeTone(edge)).toBe("critical");
-    expect(topologyEdgeSummary(edge)).toBe("-- / 100.0%");
+    expect(topologyEdgeReading(edge).caption).toBe("-- / 100.0%");
   });
 
   it("没有样本但两端未关闭时保持未知而不是灰色", () => {

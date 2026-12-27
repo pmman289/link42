@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  ArrowUpRight, ChevronLeft, ChevronRight, CircleAlert, ClipboardList, Pause, Play, Search, X,
+  ArrowUpRight, Ban, CheckCircle2, ChevronLeft, ChevronRight, CircleAlert, CircleX, ClipboardList,
+  Clock3, History, LoaderCircle, Pause, Play, Search, TimerOff, X,
 } from "lucide-react";
 import { ConnectionCleanups, cleanupPath, type ConnectionCleanup } from "./ConnectionCleanups";
 import { refreshInterval } from "./console/useNetwork";
@@ -18,8 +19,14 @@ type Props = {
   refreshKey?: number;
 };
 
+const stateIcons = {
+  pending: Clock3, running: LoaderCircle, succeeded: CheckCircle2, late: TimerOff, failed: CircleX, cancelled: Ban,
+};
+
 function TaskRecord({ item, asOf, openNode }: { item: TaskActivity; asOf: string; openNode?: () => void }) {
   const state = taskStates[item.status] ?? item.status;
+  const status = item.overdue ? "late" : item.status;
+  const Icon = stateIcons[status as keyof typeof stateIcons] ?? CircleAlert;
   const source = item.queue === "query" ? "外部查询" : "主控操作";
   return (
     <details className="activityRow">
@@ -27,8 +34,8 @@ function TaskRecord({ item, asOf, openNode }: { item: TaskActivity; asOf: string
         <span className="taskId">#{item.id}</span>
         <span className="taskSubject"><strong>{taskTitle(item.type)}</strong><small>{source}</small></span>
         <span className="taskNode">{item.node_name || "节点 #" + item.node_id}</span>
-        <span className="taskStatus" data-state={item.overdue ? "late" : item.status}>
-          <i />{item.overdue ? "已超时" : state}
+        <span key={status} className="taskStatus" data-state={status}>
+          <Icon size={14} className={status === "running" ? "spinning" : ""} />{item.overdue ? "已超时" : state}
         </span>
         <span className="taskTime">{formatDateTime(item.created_at)}</span>
         <span className="taskRuntime">{taskDuration(item, asOf)}</span>
@@ -120,7 +127,7 @@ export default function TaskCenter({ nodes, refreshKey = 0, onSelectNode }: Prop
   const records = (
     <section className="dashboardCard taskCenter" aria-labelledby="tasks-title">
       <div className="cardHeader">
-        <h2 id="tasks-title" ref={top} tabIndex={-1}>执行记录</h2>
+        <h2 id="tasks-title" ref={top} tabIndex={-1}><History size={19} />执行记录</h2>
         {latest ? <button className="secondary taskLive" type="button" onClick={() => {
           setPaused(!paused);
           if (paused) refreshAll();

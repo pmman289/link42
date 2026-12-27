@@ -70,7 +70,8 @@
 }
 .networkStats dd button.statAlert:hover { box-shadow: 0 0 0 1px var(--orange); }
 .metricRing, .metricGraph { flex-shrink: 1; min-width: 0; overflow: visible; }
-.metricRing { width: 46px; }
+.metricRing { width: 50px; }
+.metricRing text { font: 600 10px var(--sans); fill: var(--muted-strong); letter-spacing: -.02em; }
 .metricGraph { width: min(40%, 104px); align-self: flex-end; margin-bottom: 3px; }
 @container (max-width: 199px) {
   .networkStats dd { font-size: 26px; }
@@ -87,6 +88,7 @@
   .statAlert span { display: none; }
   .statAlert svg { display: block; }
   .metricRing { width: 30px; align-self: flex-end; }
+  .metricRing text { display: none; }
   .metricGraph { width: 30%; }
 }
 @container (max-width: 141px) {

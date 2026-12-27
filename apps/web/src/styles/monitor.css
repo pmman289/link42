@@ -22,6 +22,7 @@
 .lossMark { display: inline-block; width: 4px; height: 9px; margin-left: 6px; border-radius: 2px; background: var(--red); }
 .monitorChart { position: relative; width: 100%; touch-action: pan-y; cursor: crosshair; }
 .monitorChart svg { display: block; user-select: none; }
+.monitorChart:focus-visible { border-radius: 8px; }
 .monitorChart text { fill: var(--muted); font-size: 11px; }
 .monitorTooltip {
   position: absolute;
@@ -34,7 +35,7 @@
   border: 1px solid var(--border);
   border-radius: 9px;
   background: var(--surface-elevated);
-  box-shadow: 0 4px 14px var(--shadow);
+  box-shadow: 0 8px 24px -6px var(--shadow-strong);
 }
 .monitorTooltip small { color: var(--muted); }
 .monitorSettings { scroll-margin-block-end: var(--modal-inset); }

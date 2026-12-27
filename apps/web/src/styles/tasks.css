@@ -3,7 +3,10 @@
   --task-columns: minmax(60px, .6fr) minmax(142px, 1.5fr) minmax(98px, 1fr) 82px minmax(147px, 1.1fr) minmax(70px, .7fr) 16px;
   font-variant-numeric: tabular-nums;
 }
-.taskLive { padding: 7px 10px; min-height: 33px; }
+.taskCenter .cardHeader { min-height: 67px; }
+.taskLive { padding: 7px 10px; min-height: 34px; }
+.taskCenter .taskLive svg { color: var(--accent); }
+.taskFilters:not(:has(.textButton)) { grid-template-columns: minmax(0, 1.2fr) minmax(0, 1.6fr) repeat(2, minmax(110px, 1fr)); }
 .taskFilters {
   display: grid;
   grid-template-columns: minmax(0, 1.2fr) minmax(0, 1.6fr) repeat(2, minmax(110px, 1fr)) 60px;
@@ -11,7 +14,10 @@
   gap: 10px;
 }
 .taskFilters select { font-size: 13px; min-height: 37px; text-overflow: ellipsis; }
-.taskFilters .searchBox { background: var(--surface); border-color: var(--border-strong); }
+.taskFilters .searchBox { border-color: var(--border); }
+.taskFilters .searchBox:focus-within { border-color: var(--accent); }
+.taskFilters select:has(option:checked:not([value=""])) { color: var(--accent); border-color: var(--accent-line); }
+.taskFilters select option { color: var(--text); }
 .taskCenter .syncIssue { border-radius: 0; }
 .activityHead, .activityRow summary {
   display: grid;
@@ -29,7 +35,10 @@
   font-size: 12px;
 }
 .activityRow + .activityRow { border-top: 1px solid var(--border); }
-.activityRow summary { list-style: none; }
+.activityRow summary { list-style: none; transition: background-color .18s, box-shadow .18s; }
+.activityRow summary > svg { transition: transform .23s var(--ease-out); }
+.activityRow[open] summary { box-shadow: inset 3px 0 var(--accent); }
+.activityRow[open] .taskSubject strong { color: var(--accent); }
 .activityRow summary::-webkit-details-marker { display: none; }
 .activityRow summary:focus-visible { outline-offset: -2px; }
 .activityRow summary:hover, .activityRow[open] { background: var(--surface-muted); }
@@ -40,14 +49,27 @@
 .taskSubject strong { color: var(--text-strong); font-weight: 600; font-size: 14px; }
 .taskSubject small { font-size: 12px; }
 .taskNode { overflow-wrap: anywhere; }
-.taskStatus { display: inline-flex; align-items: center; gap: 6px; font-weight: 500; color: var(--muted); }
-.taskStatus i { width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
-.taskStatus[data-state=running] { color: var(--info); }
-.taskStatus[data-state=succeeded] { color: var(--success); }
-.taskStatus[data-state=late] { color: var(--warning); }
-.taskStatus[data-state=failed] { color: var(--danger); }
+.taskStatus {
+  display: inline-flex;
+  justify-self: start;
+  align-items: center;
+  gap: 5px;
+  min-height: 26px;
+  padding: 4px 8px;
+  border-radius: 7px;
+  font-size: 12px;
+  font-weight: 550;
+  color: var(--muted-strong);
+  background: var(--surface-subtle);
+  white-space: nowrap;
+}
+.taskStatus svg { stroke-width: 2.15; }
+.taskStatus[data-state=running] { color: var(--info); background: var(--info-soft); }
+.taskStatus[data-state=succeeded] { color: var(--success); background: var(--success-soft); }
+.taskStatus[data-state=late] { color: var(--warning); background: var(--warning-soft); }
+.taskStatus[data-state=failed] { color: var(--danger); background: var(--danger-soft); }
 .taskDetails { padding: 0 var(--panel-inset) 16px; font-size: 13px; overflow-wrap: anywhere; }
-.taskDetails dl { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(158px, 100%), 1fr)); gap: 12px; }
+.taskDetails dl { display: grid; border-top: 1px solid var(--border); padding-top: 14px; grid-template-columns: repeat(auto-fit, minmax(min(158px, 100%), 1fr)); gap: 12px; }
 .taskDetails dt { font-size: 12px; margin-bottom: 3px; color: var(--muted); }
 .taskDetails code { font-size: 12px; }
 .taskContext { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; color: var(--muted-strong); }
@@ -73,7 +95,7 @@
   .taskTime { font-size: 12px; }
 }
 @container (max-width: 655px) {
-  .taskFilters { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .taskFilters, .taskFilters:not(:has(.textButton)) { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .taskFilters .textButton { min-height: 32px; grid-column: 1 / -1; }
   .activityHead { display: none; }
   .activityRow { border-top: 1px solid var(--border); }

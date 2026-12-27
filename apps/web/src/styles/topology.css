@@ -29,7 +29,7 @@
 }
 .topologyCanvas .react-flow { width: 100%; height: 100%; background-color: transparent; }
 .topologyCanvas .react-flow__node, .topologyEdge { transition: opacity .23s var(--ease-out); }
-.topologyCanvas[data-highlight=true] :is(.react-flow__node, g.topologyEdge:not(.react-flow__edge), .topologyEdgeLabel):not(.related, :focus-visible) {
+.topologyCanvas[data-highlight=true] :is(.react-flow__node, g.topologyEdge:not(.react-flow__edge), .topologyEdgeLabel):not(.related, :has(.topologyNode.related), :focus-visible) {
   opacity: .25;
 }
 .topologyCanvas[data-highlight=true] .topologyEdgeLabel.related { z-index: 2; }
@@ -73,14 +73,14 @@
   height: 39px;
   background: transparent;
 }
-.topologyNode .nodeIcon:has(.lucide-server) {
+.topologyNode .nodeIcon[data-server=true] {
   background: url("../artwork/server.svg") center/contain no-repeat;
 }
-.topologyNode .nodeIcon .lucide-server { display: none; }
+.topologyNode .nodeIcon[data-server=true] svg { display: none; }
 .topologyNode .nodeIcon i { width: 12px; height: 12px; bottom: 0; right: -1px; }
 .topologyNode .nodeText strong { font-size: 15px; }
 .topologyNode .nodeText small { font-size: 11.5px; }
-.topologyFlowNode.related .topologyNode { border-color: var(--accent-line); }
+.topologyNode.related { border-color: var(--accent-line); }
 .topologyFlowNode:not(.dragging):hover .topologyNode { scale: 1.035; }
 .topologyCanvas[data-compact=true] .topologyNode { gap: 9px; padding: 8px 10px; }
 .topologyCanvas[data-compact=true] .nodeIcon { width: 30px; height: 30px; flex-basis: 30px; }

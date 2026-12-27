@@ -153,14 +153,22 @@ export function formatLoss(value: number | null | undefined): string {
   return `${(value * 100).toFixed(value < 0.01 ? 2 : 1)}%`;
 }
 
-/** 生成合并拓扑边的延迟和丢包摘要，忽略完全不可达的备用链路。 */
-export function topologyEdgeSummary(edge: TopologyStateDisplayEdge): string {
+/** 可视标签和辅助说明共享同一次聚合，不能只用颜色区分波动和不可达。 */
+export function topologyEdgeReading(edge: TopologyStateDisplayEdge) {
+  const tone = topologyEdgeTone(edge);
   const prefix = edge.link_count > 1 ? `${edge.link_count}条链路 · ` : "";
-  if (edge.links.every(monitoringPaused)) return `${prefix}已暂停`;
-  if (topologyEdgeTone(edge) === "inactive") return `${prefix}-- / --`;
-
+  if (tone === "inactive" || tone === "unknown") {
+    const paused = edge.links.every(monitoringPaused);
+    const state = paused ? "已暂停" : tone === "inactive" ? "已停用" : "暂无数据";
+    return { tone, caption: prefix + state, description: prefix + state };
+  }
   const { latency, loss } = summarizeMonitors(
     topologyOperationalLinks(edge).flatMap((link) => [link.local_monitor, link.peer_monitor]),
   );
-  return `${prefix}${formatLatency(latency)} / ${formatLoss(loss)}`;
+  const status = { healthy: "正常", warning: "波动", critical: "不可达" }[tone];
+  const delay = latency === null ? "无延迟读数" : `延迟 ${formatLatency(latency)}`;
+  return {
+    tone, caption: `${prefix}${formatLatency(latency)} / ${formatLoss(loss)}`,
+    description: `${prefix}${status}，${delay}，丢包率 ${formatLoss(loss)}`,
+  };
 }

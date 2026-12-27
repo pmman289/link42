@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { flushSync } from "react-dom";
 import { ChevronDown, MapPin, Pencil, Plus, Router, Search, Server, ServerOff, X } from "lucide-react";
 import type { NodeItem } from "./types";
 import { filterNodes, isNodeSelectable, nodeLocation, platformName, statusNames, type NodeFilter } from "./networkOverview";
@@ -9,6 +10,7 @@ type Props = {
   activeId: number | null;
   ready: boolean;
   syncIssue: ReactNode;
+  onExpand: () => void;
   onSelect: (node: NodeItem) => void;
   onEdit: (id: number) => void;
   onAdd: () => void;
@@ -23,13 +25,13 @@ const options = [
 export function NodeIcon({ node }: { node: Pick<NodeItem, "agent_platform" | "status"> }) {
   const Icon = platformName(node) === "OpenWrt" ? Router : node.status === "offline" ? ServerOff : Server;
   return (
-    <span className={`nodeIcon ${isNodeSelectable(node) ? "online" : ""}`} aria-hidden="true">
+    <span className={`nodeIcon ${isNodeSelectable(node) ? "online" : ""}`} data-server={Icon === Server} aria-hidden="true">
       <Icon size={18} /><i />
     </span>
   );
 }
 
-export function NodeDirectory({ nodes, activeId, ready, syncIssue, onSelect, onEdit, onAdd }: Props) {
+export function NodeDirectory({ nodes, activeId, ready, syncIssue, onExpand, onSelect, onEdit, onAdd }: Props) {
   const [filter, setFilter] = useState<NodeFilter>("all");
   const [search, setSearch] = useState("");
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
@@ -41,16 +43,21 @@ export function NodeDirectory({ nodes, activeId, ready, syncIssue, onSelect, onE
   useEffect(() => {
     function shortcut(event: KeyboardEvent) {
       if (event.key !== "/" || event.isComposing || event.altKey || event.metaKey || event.ctrlKey ||
-          event.defaultPrevented || !input.current?.getClientRects().length || input.current.closest("[inert]") ||
+          event.defaultPrevented || !nodes.length || !input.current || input.current.closest("[inert]") ||
           document.querySelector("[role=dialog]") || (event.target instanceof Element &&
             event.target.closest("input,textarea,select,[contenteditable=true]"))) return;
+      if (!input.current.getClientRects().length) {
+        // 桌面端可直接展开搜索。手机在其他标签页时保留当前工作区。
+        if (window.matchMedia("(max-width: 850px)").matches) return;
+        flushSync(onExpand);
+      }
       event.preventDefault();
       input.current.focus();
       input.current.select();
     }
     window.addEventListener("keydown", shortcut);
     return () => window.removeEventListener("keydown", shortcut);
-  }, []);
+  }, [nodes.length, onExpand]);
 
   useEffect(() => {
     if (activeId) directory.current?.querySelector(`[data-node-id="${activeId}"]`)?.scrollIntoView({ block: "nearest" });
@@ -66,7 +73,7 @@ export function NodeDirectory({ nodes, activeId, ready, syncIssue, onSelect, onE
   }
 
   return (
-    <nav id="node-directory" className="nodeDirectory" ref={directory} aria-label="节点列表">
+    <nav id="node-directory" data-empty={ready && nodes.length === 0} className="nodeDirectory" ref={directory} aria-label="节点列表">
       <header className="directoryTools">
         <div className="directoryTitle">
           <h2>节点列表</h2>
@@ -101,7 +108,7 @@ export function NodeDirectory({ nodes, activeId, ready, syncIssue, onSelect, onE
             <div className="directoryMessage" role="status">
               {nodes.length ? <><Search size={21} /><strong>没有匹配的节点</strong>
                 <button type="button" className="textButton" onClick={() => { setSearch(""); setFilter("all"); }}>清除筛选</button></>
-                : <><Server size={23} /><strong>还没有节点</strong><span>添加节点后，它们会按地域显示在这里。</span></>}
+                : <><Server size={23} /><strong>还没有节点</strong><span>节点会按地域分组显示。</span></>}
             </div>
           ) : groups.map(({ region, items }) => {
             const closed = !search.trim() && collapsed.has(region);

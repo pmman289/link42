@@ -20,6 +20,9 @@ function Ring({ total, normal, warning = 0, critical = 0 }: {
           transform={`rotate(${360 * [0, normal, normal + warning][i] / total - 90} 24 24)`}
           strokeDasharray={`${100 * count / total} 100`} />
       ))}
+      <text x="24" y="24" textAnchor="middle" dominantBaseline="central">
+        {Math.floor(normal * 100 / total) + "%"}
+      </text>
     </svg>
   );
 }
@@ -37,9 +40,12 @@ function Distribution({ values, bars = false }: { values: number[]; bars?: boole
   const path = points.map(({ x, y }, i) => `${i ? "L" : "M"}${x},${y}`).join(" ");
   return (
     <svg className="metricGraph" viewBox="0 0 88 38" aria-hidden="true" fill="none">
-      {bars ? points.map(({ x, y }, i) => (
-        <rect key={i} x={x - 2} y={y} width="4" height={35 - y} rx="2" fill="currentColor" />
-      )) : <>
+      {bars ? <>
+        <path d="M2 32H86" stroke="var(--border-strong)" strokeWidth="1.5" strokeLinecap="round" />
+        {points.map(({ x, y }, i) => (
+          <rect key={i} x={x - 2} y={y} width="4" height={32 - y} rx="2" fill="currentColor" />
+        ))}
+      </> : <>
         <defs>
           <linearGradient id={id} x1="0" y1="0" x2="0" y2="1">
             <stop stopColor="currentColor" stopOpacity=".3" />
@@ -74,6 +80,11 @@ export function NetworkStats({ nodes, edges, showAlerts }: Props) {
   const online = nodes.filter(isNodeSelectable).length;
   const { latency, loss, healthy, warning, critical, latencies, losses } = useMemo(() => summarize(edges), [edges]);
   const alerts = critical + warning;
+  const remaining = edges.length - healthy - alerts;
+  const breakdown = [
+    healthy && `${healthy} 条正常`, warning && `${warning} 条波动`, critical && `${critical} 条不可达`,
+    remaining && `${remaining} 条未采样或已停用`,
+  ].filter(Boolean).join("，");
   const attention = <><TriangleAlert aria-hidden="true" size={12} />{alerts}<span>条需关注</span></>;
   return (
     <section className="networkStats" aria-label="全网统计">
@@ -83,15 +94,16 @@ export function NetworkStats({ nodes, edges, showAlerts }: Props) {
         </dl>
         <Ring total={nodes.length} normal={online} />
       </div>
-      <div className="statLinks" title={`${healthy} 条正常，${warning} 条波动，${critical} 条不可达，${edges.length - healthy - alerts} 条未监测或已停用`}>
+      <div className="statLinks" title={breakdown ? breakdown + "。圆环显示正常链路占比。" : "暂无受管链路"}>
         <dl><dt><Link2 />受管链路</dt><dd><span key={edges.length}>{edges.length}</span>
           {alerts > 0 && (showAlerts
             ? <button type="button" className="statAlert" aria-label={`查看 ${alerts} 条需关注的链路`} onClick={showAlerts}>{attention}</button>
             : <small className="statAlert" title={`${alerts} 条链路需关注`}>{attention}</small>)}
+          {breakdown && <span className="srOnly">{breakdown}</span>}
         </dd></dl>
         <Ring total={edges.length} normal={healthy} warning={warning} critical={critical} />
       </div>
-      <div className="statLatency" title="各启用方向最近一次成功返回的延迟均值。折线按探测方向排列，超过 16 个方向时分组显示峰值。">
+      <div className="statLatency" title="仅统计最后一次探测成功且有延迟读数的方向。折线按探测方向排列，超过 16 个方向时分组显示峰值。">
         <dl><dt><Activity />平均延迟</dt><dd><span key={displayNumber(latency)}>{displayNumber(latency)}</span>{latency !== null && <small>ms</small>}</dd></dl>
         <Distribution values={latencies} />
       </div>

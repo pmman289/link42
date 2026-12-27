@@ -236,7 +236,8 @@
 }
 
 .birdTreeNode small {
-  color: var(--muted);
+  color: var(--muted-strong);
+  font-size: 11px;
   font-weight: 400;
 }
 

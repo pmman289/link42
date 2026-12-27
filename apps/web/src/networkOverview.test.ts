@@ -2,11 +2,12 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import { NetworkOverview } from "./NetworkOverview";
+import { NetworkStats } from "./NetworkStats";
 import NodeWorkspace from "./NodeWorkspace";
 import { displayNumber, filterLinks, filterNodes, isNodeSelectable, linkQuality, nodeLocation, nodeMap, preferredEnd } from "./networkOverview";
 import { monitorTarget, suggestedIp } from "./monitorTarget";
 import { nodeServiceManager, nodeSupportsWgQuickImport } from "./nodePlatform";
-import { groupTopologyEdges, liveReading, probeReading, summarizeMonitors, topologyEdgeSummary, topologyEdgeTone } from "./topologyState";
+import { groupTopologyEdges, liveReading, probeReading, summarizeMonitors, topologyEdgeReading, topologyEdgeTone } from "./topologyState";
 import type { ConnectionEndpointItem, ConnectionItem, LinkMonitorSummary, NodeItem, TopologyEdge } from "./types";
 
 function node(id: number, fields: Partial<NodeItem> = {}): NodeItem {
@@ -63,6 +64,37 @@ describe("节点目录", () => {
 });
 
 describe("链路概览及监测", () => {
+  it("概览圆环保留暂停和未知链路的份额，单个有效读数不生成趋势图", () => {
+    const nodes = [node(1), node(2, { status: "offline" })];
+    const edges = [
+      wg, { ...wg, local_monitor: null }, { ...wg, local_monitor: { ...summary, enabled: false } },
+      { ...wg, local_monitor: { ...summary, sample_count: 0 } },
+    ];
+    const stats = renderToStaticMarkup(createElement(NetworkStats, { nodes, edges }));
+    expect(stats).toContain(">50%</text>");
+    expect(stats).toContain(">25%</text>");
+    expect(stats).toContain("1 条正常，3 条未采样或已停用");
+    expect(stats).not.toMatch(/metricGraph|statAlert/);
+  });
+
+  it("方向过多时小图按组保留峰值，末组的对端丢包仍出现在统计和告警里", () => {
+    const edges = Array.from({ length: 16 }, (_, i) => ({
+      ...wg, id: "wg-" + i, peer_monitor: { ...summary, packet_loss: i === 15 ? .4 : 0 },
+    }));
+    const stats = renderToStaticMarkup(createElement(NetworkStats, {
+      nodes: [node(1), node(2)], edges, showAlerts: () => {},
+    }));
+    const graphs = Array.from(stats.matchAll(/<svg class="metricGraph"[^>]*>(.*?)<\/svg>/g), (m) => m[1]);
+    expect(graphs).toHaveLength(2);
+    expect(graphs[0].match(/<circle /g)).toHaveLength(16);
+    const heights = Array.from(graphs[1].matchAll(/<rect [^>]*height="([\d.]+)"/g), (m) => Number(m[1]));
+    expect(heights).toHaveLength(16);
+    expect(heights.slice(0, 15)).toEqual(Array(15).fill(0));
+    expect(heights[15]).toBeGreaterThan(0);
+    expect(stats).toContain("查看 1 条需关注的链路");
+    expect(stats).toContain(">1.3</span>");
+  });
+
   it("概览及节点连接不展示暂停前的读数或告警，方向列表显示真实的无计时成功结果", () => {
     const nodes = [node(1), node(2)];
     const paused: LinkMonitorSummary = {
@@ -108,8 +140,8 @@ describe("链路概览及监测", () => {
     expect(linkQuality(both).label).toBe("已暂停");
     expect(linkQuality(active).label).toBe("正常");
     expect(linkQuality({ ...single, peer_monitor: { ...summary, sample_count: 0 } }).label).toBe("等待采样");
-    expect(topologyEdgeSummary(groupTopologyEdges([single])[0])).toBe("已暂停");
-    expect(topologyEdgeSummary(groupTopologyEdges([active])[0])).toBe("3ms / 0%");
+    expect(topologyEdgeReading(groupTopologyEdges([single])[0]).caption).toBe("已暂停");
+    expect(topologyEdgeReading(groupTopologyEdges([active])[0]).caption).toBe("3ms / 0%");
     expect(topologyEdgeTone(groupTopologyEdges([single, down])[0])).toBe("critical");
     expect(summarizeMonitors([paused, summary])).toEqual({ latency: 3, loss: 0, readings: 1, samples: 90 });
     expect(filterLinks([single, both, active], new Map(), "", "attention", "all")).toEqual([]);
@@ -140,7 +172,7 @@ describe("链路概览及监测", () => {
     const data = summarizeMonitors([summary, failed, null, { ...summary, sample_count: 0 }]);
     expect(data).toEqual({ latency: 3, readings: 1, loss: .1, samples: 100 });
     const link = { ...wg, peer_monitor: failed };
-    expect(topologyEdgeSummary(groupTopologyEdges([link])[0])).toBe("3ms / 10.0%");
+    expect(topologyEdgeReading(groupTopologyEdges([link])[0]).caption).toBe("3ms / 10.0%");
     expect(linkQuality(link).tone).toEqual("warning");
     expect(summarizeMonitors([null])).toMatchObject({ latency: null, loss: null, samples: 0 });
     expect(displayNumber(0)).toBe("0");

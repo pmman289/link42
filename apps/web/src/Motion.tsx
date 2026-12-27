@@ -27,7 +27,8 @@ export function MotionProvider({ children }: { children: ReactNode }) {
   }, []);
   useLayoutEffect(() => {
     document.documentElement.dataset.motion = reduced || paused ? "off" : "on";
-  }, [reduced, paused]);
+    document.documentElement.toggleAttribute("data-page-hidden", hidden);
+  }, [reduced, paused, hidden]);
 
   function toggle() {
     try { localStorage.setItem(KEY, paused ? "on" : "paused"); } catch { /* 当前页面仍然生效。 */ }
