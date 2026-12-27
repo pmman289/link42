@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Check, Copy, KeyRound, Pencil, Plus, RefreshCw, Trash2, X } from "lucide-react";
 import { api, revisionHeaders } from "./api";
+import { useDialogClosing } from "./console/dialogPresence";
 import { useResource } from "./console/useResource";
 import { formatDateTime, parseApiDate } from "./dateTime";
 import { Field } from "./Fields";
@@ -96,6 +97,7 @@ function TokenEditor({ token, busy, save, cancel }: EditorProps) {
 }
 
 export default function LookingGlassTokens({ active, pending, submit, notify }: Props) {
+  const closing = useDialogClosing();
   const tokens = useResource<LookingGlassApiTokenList>(active ? path : null);
   const [revealed, setRevealed] = useState<Secret | null>(null);
   const [confirm, setConfirm] = useState<{ token: Token; action: Action } | null>(null);
@@ -191,7 +193,7 @@ export default function LookingGlassTokens({ active, pending, submit, notify }: 
       {revealed && (
         <div className="tokenReveal" ref={secret}>
           <div><strong>{revealed.name}</strong><small>请立即复制保存。关闭设置、隐藏或生成新令牌后无法再次查看。</small></div>
-          <div className="tokenBox">{revealed.token}</div>
+          <div className="tokenBox">{closing ? "•".repeat(revealed.token.length) : revealed.token}</div>
           <div className="actionRow">
             <button type="button" className="secondary" onClick={() => void copy()}><Copy size={16} />复制令牌</button>
             <button type="button" className="secondary" onClick={() => setRevealed(null)}>隐藏令牌</button>

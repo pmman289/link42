@@ -50,7 +50,7 @@ export function useModalFocus() {
         suspended.current.push(item);
       }
     }
-    if (panel && !panel.contains(focused)) {
+    if (panel && !panel.inert && !panel.contains(focused)) {
       const restore = previousFocus.current.get(panel);
       const target = restore?.isConnected && panel.contains(restore) && !restore.matches(":disabled")
         ? restore : focusableItems(panel)[0] ?? panel;
@@ -76,6 +76,10 @@ export function useModalFocus() {
     function handleKeyDown(event: KeyboardEvent) {
       const panel = active.current;
       if (!panel || event.defaultPrevented || event.isComposing) return;
+      if (panel.inert) {
+        if (event.key === "Escape" || event.key === "Tab") event.preventDefault();
+        return;
+      }
       if (event.key === "Escape") {
         event.preventDefault();
         // 和鼠标关闭共用操作，保留未保存内容提示和按钮禁用状态。

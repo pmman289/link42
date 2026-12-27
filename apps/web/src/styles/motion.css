@@ -2,7 +2,6 @@
 @keyframes spin { to { transform: rotate(360deg); } }
 @keyframes toastIn { from { opacity: 0; translate: 0 -10px; } }
 @keyframes fadeIn { from { opacity: 0; } }
-@keyframes modalIn { from { opacity: 0; translate: 0 16px; scale: .97; } }
 @keyframes rise { from { opacity: 0; translate: 0 13px; } }
 @keyframes pop { from { opacity: 0; scale: .87; } }
 @keyframes heartbeat {
@@ -24,7 +23,6 @@
   from { clip-path: circle(0 at var(--switch-origin)); }
   to { clip-path: circle(145vmax at var(--switch-origin)); }
 }
-@keyframes slideUp { from { translate: 0 45px; opacity: .45; } }
 
 /* 收起期间立刻禁止键盘进入，保持内容高度直到过渡结束。 */
 .groupItems { display: grid; grid-template-rows: 1fr; transition: grid-template-rows .26s var(--ease-out), opacity .18s; }
@@ -32,6 +30,31 @@
 .groupItems[inert] { grid-template-rows: 0fr; opacity: 0; }
 
 @media (prefers-reduced-motion: no-preference) {
+  /* 入场尚未完成时关闭，从当前画面反向过渡。让表单先淡出，再露出底层文字。 */
+  .modalBackdrop { transition: opacity .16s ease-out; }
+  .modalPanel {
+    --dialog-shift: 16px;
+    --dialog-scale: .97;
+    --dialog-opacity: 0;
+    transition: opacity .2s ease-out, translate .28s var(--ease-out), scale .28s var(--ease-out);
+  }
+  .topologyFullscreenModal { --dialog-shift: 0px; --dialog-scale: .985; --dialog-opacity: 1; }
+  .modalBackdrop[data-closing] {
+    opacity: 0;
+    transition: opacity .19s cubic-bezier(.66, 0, .76, .45);
+  }
+  .topologyFullscreenBackdrop[data-closing] { transition-timing-function: ease-in-out; }
+  .modalBackdrop[data-closing] > .modalPanel {
+    opacity: var(--dialog-opacity);
+    translate: 0 var(--dialog-shift);
+    scale: var(--dialog-scale);
+    transition: opacity .16s ease-in, translate .17s ease-in, scale .17s ease-in;
+  }
+  @starting-style {
+    .modalBackdrop { opacity: 0; }
+    .modalPanel { opacity: var(--dialog-opacity); translate: 0 var(--dialog-shift); scale: var(--dialog-scale); }
+  }
+
   :root[data-motion=on]::view-transition-old(root) { animation: none; }
   :root[data-motion=on]::view-transition-new(root) {
     mix-blend-mode: normal;
@@ -121,7 +144,7 @@
   .backOverview:hover svg { transform: translateX(-3px); }
 }
 @media (max-width: 660px) and (prefers-reduced-motion: no-preference) {
-  .modalPanel:not(.topologyFullscreenModal) { animation: slideUp .26s var(--ease-out); }
+  .modalPanel:not(.topologyFullscreenModal) { --dialog-shift: 45px; --dialog-scale: 1; }
 }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {

@@ -3,6 +3,7 @@ import { Network, RefreshCw } from "lucide-react";
 import { api, revisionHeaders } from "../api";
 import ConfigNavigation from "../ConfigNavigation";
 import { connectionState } from "../connectionState";
+import { closeBeforeRemoval, DialogPresence } from "../console/dialogPresence";
 import { ConfirmDialog, Modal } from "../console/Modal";
 import { useNetwork } from "../console/useNetwork";
 import { useNotify, useOperations } from "../console/useOperations";
@@ -57,7 +58,7 @@ export default function GreDialog({ item, close }: Props) {
   async function remove() {
     if (!online || !status.stopped) throw new Error("请先确认连接已停止且相关节点均在线。");
     await api(path, { method: "DELETE", headers: revisionHeaders(editor.revision) });
-    close();
+    closeBeforeRemoval(close);
     connections.patch((items) => items.filter((old) => old.connection_ref !== item.connection_ref));
     refreshLinks();
     notify("success", `GRE 记录已删除。可在任务中心查看${side}清理进度。`);
@@ -105,10 +106,12 @@ export default function GreDialog({ item, close }: Props) {
         </div>
       </section>
     </Modal>
-    {confirm && <ConfirmDialog title="删除 GRE 连接" subtitle={names.join(" ⇄ ")} close={() => setConfirm(false)}
-      label="确认删除" busy={busy} disabled={!enabled || !status.stopped} confirm={() => void run("delete", remove)}>
-      {stale && <p role="alert" className="formError">连接已改变，请取消并重新核对。</p>}
-      <p className="formNotice dangerText">主控将删除连接及监测历史，并向{side}下发 GRE 接口清理任务。此操作无法撤销。</p>
-    </ConfirmDialog>}
+    <DialogPresence>
+      {confirm && <ConfirmDialog title="删除 GRE 连接" subtitle={names.join(" ⇄ ")} close={() => setConfirm(false)}
+        label="确认删除" busy={busy} disabled={!enabled || !status.stopped} confirm={() => void run("delete", remove)}>
+        {stale && <p role="alert" className="formError">连接已改变，请取消并重新核对。</p>}
+        <p className="formNotice dangerText">主控将删除连接及监测历史，并向{side}下发 GRE 接口清理任务。此操作无法撤销。</p>
+      </ConfirmDialog>}
+    </DialogPresence>
   </>;
 }

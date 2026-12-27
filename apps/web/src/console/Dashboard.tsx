@@ -10,6 +10,7 @@ import { nodeServiceManager } from "../nodePlatform";
 import NodeWorkspacePanel from "../nodes/NodeWorkspacePanel";
 import type { NodeItem, TopologyDisplayEdge, TopologyEdge } from "../types";
 import { DialogOutlet } from "./DialogOutlet";
+import { DialogPresence } from "./dialogPresence";
 import type { Dialog, OpenDialog } from "./dialogs";
 import { useNavigation } from "./navigation";
 import { Topology, useTopologyEditor } from "./Topology";
@@ -54,7 +55,8 @@ export default function Dashboard(props: DashboardProps) {
 function Workspace({ account, theme, toggleTheme, notifications, navigation, dialog, open }: WorkspaceProps) {
   const { route, navigate } = navigation;
   const { view, nodeId } = route;
-  const { nodes, directory, topology, lastSync, syncFailed, refresh } = useNetwork();
+  const network = useNetwork();
+  const { nodes, directory, topology, lastSync, syncFailed, refresh } = network;
   const layout = useTopologyEditor(account.username);
   const notify = useNotify();
   const { run, busy } = useOperations<"refresh">();
@@ -184,9 +186,14 @@ function Workspace({ account, theme, toggleTheme, notifications, navigation, dia
           </div>
         </section>
       </main>
-      {fullscreen && <Topology {...canvas} fullscreen />}
-      {dialog && <DialogOutlet target={dialog} open={open} account={account} theme={theme}
-        navigation={navigation} layout={layout} configure={configure} />}
+      <DialogPresence>{fullscreen && <Topology {...canvas} fullscreen />}</DialogPresence>
+      <DialogPresence>
+        {/* 退场期间沿用弹窗自己的数据，避免删除成功或切换读取范围时闪回加载页。 */}
+        {dialog && <NetworkContext.Provider value={network}>
+          <DialogOutlet target={dialog} open={open} account={account} theme={theme}
+            navigation={navigation} layout={layout} configure={configure} />
+        </NetworkContext.Provider>}
+      </DialogPresence>
     </div>
   );
 }

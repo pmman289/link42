@@ -63,7 +63,7 @@ export function useNavigation() {
           history.go(position.current - previous);
         }
         else writeRoute(route, true);
-        top.querySelector<HTMLButtonElement>("button[data-close-dialog]")?.click();
+        if (!top.inert) top.querySelector<HTMLButtonElement>("button[data-close-dialog]")?.click();
         return;
       }
       setRoute(readRoute(location.hash));

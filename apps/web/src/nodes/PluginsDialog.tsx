@@ -2,6 +2,7 @@ import { lazy, useEffect, useMemo, useState, useSyncExternalStore, type Keyboard
 import { Plug, X } from "lucide-react";
 import { api, revisionHeaders } from "../api";
 import { AsyncPanel } from "../AsyncPanel";
+import { DialogPresence, useDialogClosing } from "../console/dialogPresence";
 import { Modal } from "../console/Modal";
 import { useNetwork } from "../console/useNetwork";
 import { useNotify, useOperations } from "../console/useOperations";
@@ -21,6 +22,7 @@ export default function PluginsDialog({ node, plugins, theme, close }: Props) {
   const requests = useMemo(() => new RequestGeneration(), []);
   const [revision] = useState(node.revision);
   const [error, showError] = useState("");
+  const closing = useDialogClosing();
   const [dirty, setDirty] = useState(false);
   const savingPorts = useSyncExternalStore(portWrites.subscribe, portWrites.size) > 0;
   const [tab, setTab] = useState(() => (plugins.find((plugin) => plugin.available) ?? plugins[0])?.type);
@@ -29,14 +31,14 @@ export default function PluginsDialog({ node, plugins, theme, close }: Props) {
   const available = !!active?.available && online;
   useEffect(() => () => requests.invalidate(), [requests]);
   useEffect(() => {
-    if (!dirty && !savingPorts) return;
+    if (closing || (!dirty && !savingPorts)) return;
     function preventLoss(event: BeforeUnloadEvent) {
       event.preventDefault();
       event.returnValue = "";
     }
     window.addEventListener("beforeunload", preventLoss);
     return () => window.removeEventListener("beforeunload", preventLoss);
-  }, [dirty, savingPorts]);
+  }, [closing, dirty, savingPorts]);
 
   async function execute(action: string, payload: Record<string, unknown> = {}) {
     if (!available || !active) return;
@@ -132,10 +134,12 @@ export default function PluginsDialog({ node, plugins, theme, close }: Props) {
         )}
       </div>
     </Modal>
-    {error && <Modal title={<><X size={18} />插件执行失败</>}
-      subtitle="请根据错误信息调整配置后重试。" close={() => showError("")}>
-      <pre className="errorDetail">{error}</pre>
-      <div className="actionRow"><button type="button" onClick={() => showError("")}>知道了</button></div>
-    </Modal>}
+    <DialogPresence>
+      {!!error && <Modal title={<><X size={18} />插件执行失败</>}
+        subtitle="请根据错误信息调整配置后重试。" close={() => showError("")}>
+        <pre className="errorDetail">{error}</pre>
+        <div className="actionRow"><button type="button" onClick={() => showError("")}>知道了</button></div>
+      </Modal>}
+    </DialogPresence>
   </>;
 }

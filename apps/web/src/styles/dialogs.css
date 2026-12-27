@@ -8,7 +8,6 @@
   background: var(--modal-backdrop);
   backdrop-filter: blur(4px);
   padding: 24px;
-  animation: fadeIn .16s ease-out;
   overscroll-behavior: contain;
 }
 
@@ -23,7 +22,6 @@
   overflow: auto;
   overscroll-behavior: contain;
   box-shadow: 0 24px 80px var(--shadow-strong), 0 4px 14px var(--shadow);
-  animation: modalIn .28s var(--ease-out);
   scroll-padding-top: 100px;
   scrollbar-width: thin;
 }

@@ -12,6 +12,7 @@ import NodeEditor from "../nodes/NodeEditor";
 import PluginsDialog from "../nodes/PluginsDialog";
 import SettingsDialog from "../SettingsDialog";
 import type { TopologyEdge } from "../types";
+import { closeBeforeRemoval } from "./dialogPresence";
 import type { ConnectionTarget, Dialog, OpenDialog } from "./dialogs";
 import { ConfirmDialog, Modal } from "./Modal";
 import type { useNavigation } from "./navigation";
@@ -110,7 +111,7 @@ export function DialogOutlet({ target, open, account, theme, navigation, layout,
       // 构建时的地址只能用于预填。旧节点的安装命令与升级任务必须继承主控实际保存的地址。
       return editing && <NodeEditor key={editing.id} node={editing} controllerUrl={settings.data?.controller_url ?? ""} close={close}
         removed={() => {
-          close();
+          closeBeforeRemoval(close);
           directory.patch((items) => items.filter((item) => item.id !== editing.id));
           if (route.nodeId === editing.id) navigate("overview", null, true);
           void refresh();

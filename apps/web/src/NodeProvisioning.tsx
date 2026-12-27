@@ -2,6 +2,7 @@ import { useState, type FormEvent } from "react";
 import { Check, Copy, Plus, Server, X } from "lucide-react";
 import { buildAgentPromptCommand } from "./agentInstall";
 import { api } from "./api";
+import { DialogBackdrop, useDialogClosing } from "./console/dialogPresence";
 import { EndpointListInput } from "./EndpointFields";
 import { Field } from "./Fields";
 import { nodeCreateFormRule } from "./formRules";
@@ -33,6 +34,7 @@ export function AgentInstallLocationNotice() {
 /** 创建和轮换都只展示一次，不把令牌写进全局通知、浏览器缓存或 URL。 */
 export function AgentCredentials({ nodeId, token, controllerUrl, defaultOpenWrt = false, notify }: CredentialsProps) {
   const [openWrt, setOpenWrt] = useState(defaultOpenWrt);
+  const closing = useDialogClosing();
   const command = buildAgentPromptCommand(controllerUrl, nodeId, openWrt);
 
   async function copy(value: string, label: string) {
@@ -53,7 +55,7 @@ export function AgentCredentials({ nodeId, token, controllerUrl, defaultOpenWrt 
         <strong>Agent 令牌</strong>
         <button type="button" className="secondary" onClick={() => void copy(token, "令牌")}><Copy size={15} /> 复制令牌</button>
       </div>
-      <pre className="tokenBox" dir="ltr">{token}</pre>
+      <pre className="tokenBox" dir="ltr">{closing ? "•".repeat(token.length) : token}</pre>
       {command && (
         <>
           <div className="actionRow">
@@ -107,7 +109,7 @@ export function NodeCreateDialog({ controllerUrl, pending, notify, submit, onCre
   }
 
   return (
-    <div className="modalBackdrop" role="presentation">
+    <DialogBackdrop>
       <section className="modalPanel compactModal" role="dialog" aria-modal="true" aria-labelledby="node-create-title">
         <header className="modalHeader">
           <div>
@@ -158,6 +160,6 @@ export function NodeCreateDialog({ controllerUrl, pending, notify, submit, onCre
           </form>
         )}
       </section>
-    </div>
+    </DialogBackdrop>
   );
 }

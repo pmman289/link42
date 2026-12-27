@@ -2,6 +2,7 @@ import { useState, type FormEvent } from "react";
 import { Check, Copy, KeyRound, RefreshCw, Server, Trash2, Upload, X } from "lucide-react";
 import { normalizeControllerUrl } from "./agentInstall";
 import { api, revisionHeaders } from "./api";
+import { DialogBackdrop } from "./console/dialogPresence";
 import { DialogSwitcher } from "./DialogSwitcher";
 import { formatDateTime } from "./dateTime";
 import { EndpointListInput, EndpointSelect, endpointOptionsFrom } from "./EndpointFields";
@@ -132,7 +133,7 @@ export default function NodeSettingsDialog({
   }
 
   return (
-    <div className="modalBackdrop" role="presentation">
+    <DialogBackdrop>
       <section className="modalPanel nodeSettings" role="dialog" aria-modal="true" aria-labelledby="node-edit-title">
         <header className="modalHeader">
           <div>
@@ -300,6 +301,6 @@ export default function NodeSettingsDialog({
           </section>
         </div>
       </section>
-    </div>
+    </DialogBackdrop>
   );
 }

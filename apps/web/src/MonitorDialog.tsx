@@ -2,6 +2,7 @@ import { lazy, useEffect, useRef, useState, type FormEvent } from "react";
 import { Activity, Check, ChevronDown, RefreshCw, SlidersHorizontal, Trash2, X } from "lucide-react";
 import { api, apiWithRevision, revisionHeaders } from "./api";
 import { AsyncPanel } from "./AsyncPanel";
+import { DialogBackdrop, useDialogClosing } from "./console/dialogPresence";
 import { useNotify } from "./console/useOperations";
 import { formatUserError } from "./errors";
 import { Field } from "./Fields";
@@ -107,7 +108,8 @@ export default function MonitorDialog({ target, online, refreshInterval, pending
   const [invalidated, setInvalidated] = useState(false);
   const [confirmation, setConfirmation] = useState<MonitorSnapshot>();
   const settings = useRef<HTMLDivElement>(null);
-  const { result, clear, hint, error, retry } = useMonitorData(target, range, refreshInterval, !!pending);
+  const closing = useDialogClosing();
+  const { result, clear, hint, error, retry } = useMonitorData(target, range, refreshInterval, closing || !!pending);
   const source = result?.source;
   const monitor = source?.monitor;
   const draft = initial ? initial.monitor : monitor;
@@ -178,7 +180,7 @@ export default function MonitorDialog({ target, online, refreshInterval, pending
   }
 
   return (
-    <div className="modalBackdrop" role="presentation">
+    <DialogBackdrop>
       <section className="modalPanel monitorModal" role="dialog" aria-modal="true" aria-labelledby="monitor-title">
         <header className="modalHeader">
           <div>
@@ -269,6 +271,6 @@ export default function MonitorDialog({ target, online, refreshInterval, pending
           </form>
         </div>}
       </section>
-    </div>
+    </DialogBackdrop>
   );
 }

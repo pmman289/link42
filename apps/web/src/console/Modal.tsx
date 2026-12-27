@@ -1,5 +1,6 @@
 import { useId, type ReactNode } from "react";
 import { X } from "lucide-react";
+import { DialogBackdrop } from "./dialogPresence";
 
 type Props = {
   title: ReactNode;
@@ -15,7 +16,7 @@ type Props = {
 export function Modal({ title, subtitle, navigation, className = "compactModal", busy, close, children }: Props) {
   const heading = useId();
   return (
-    <div className="modalBackdrop" role="presentation">
+    <DialogBackdrop>
       <section className={"modalPanel " + className} role="dialog" aria-modal="true" aria-labelledby={heading}>
         <header className="modalHeader">
           <div>
@@ -29,7 +30,7 @@ export function Modal({ title, subtitle, navigation, className = "compactModal",
         </header>
         {children}
       </section>
-    </div>
+    </DialogBackdrop>
   );
 }
 

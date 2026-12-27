@@ -1,5 +1,6 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { Check, Settings, Upload, X } from "lucide-react";
+import { DialogBackdrop } from "./console/dialogPresence";
 import { SiteLogo, type Branding } from "./ConsoleHeader";
 import { DialogSwitcher } from "./DialogSwitcher";
 import { Field } from "./Fields";
@@ -47,7 +48,7 @@ function LogoPicker({ logo, disabled }: { logo: string; disabled: boolean }) {
 export default function SettingsDialog({ branding, username, controllerUrl, ready, error, retry, saving, updatingToken, save, submitToken, notify, close }: Props) {
   const [page, setPage] = useState<"general" | "tokens">("general");
   return (
-    <div className="modalBackdrop" role="presentation">
+    <DialogBackdrop>
       <section className="modalPanel settingsModal" role="dialog" aria-modal="true" aria-labelledby="settings-title">
         <header className="modalHeader">
           <h2 id="settings-title"><Settings size={18} />系统设置</h2>
@@ -86,6 +87,6 @@ export default function SettingsDialog({ branding, username, controllerUrl, read
         </div>
         <LookingGlassTokens active={page === "tokens"} pending={updatingToken} submit={submitToken} notify={notify} />
       </section>
-    </div>
+    </DialogBackdrop>
   );
 }

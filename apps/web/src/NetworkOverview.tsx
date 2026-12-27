@@ -3,6 +3,7 @@ import {
   Activity, ArrowLeftRight, ArrowRight, ChevronRight, Info,
   Link2, Plus, Search, Settings2, Shield, Unplug, Waypoints, X,
 } from "lucide-react";
+import { DialogBackdrop } from "./console/dialogPresence";
 import {
   filterLinks, isNodeSelectable, linkEndpoints, linkQuality, needsAttention,
   nodeMap, type Direction, type LinkFilter,
@@ -158,7 +159,7 @@ function LinkList({ edges, nodes, detailed, configure, monitor }: LinkListProps)
 
 export function LinkPicker({ nodes, edges, configure, close }: Omit<LinkListProps, "monitor" | "detailed"> & { close: () => void }) {
   return (
-    <div className="modalBackdrop" role="presentation">
+    <DialogBackdrop>
       <section className="modalPanel linkPicker" role="dialog" aria-modal="true" aria-labelledby="link-picker-title">
         <header className="modalHeader">
           <div>
@@ -185,7 +186,7 @@ export function LinkPicker({ nodes, edges, configure, close }: Omit<LinkListProp
           })}
         </div>
       </section>
-    </div>
+    </DialogBackdrop>
   );
 }
 

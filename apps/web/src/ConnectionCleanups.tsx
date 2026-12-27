@@ -1,7 +1,8 @@
-import { useLayoutEffect, useRef, useState } from "react";
+import { useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { ArrowDownRight, ChevronDown, ChevronUp, CircleAlert, RotateCcw } from "lucide-react";
 import { api } from "./api";
+import { DialogPresence } from "./console/dialogPresence";
 import { ConfirmDialog } from "./console/Modal";
 import { useNotify, useOperations } from "./console/useOperations";
 import type { useResource } from "./console/useResource";
@@ -126,15 +127,7 @@ export function ConnectionCleanups({ resource, nodes, showTask, refreshTasks, fo
   const heading = useRef<HTMLHeadingElement>(null);
   const items = [...(data ?? [])].sort((a, b) => Number(needsDecision(b)) - Number(needsDecision(a)));
 
-  const restoreFocus = useRef(false);
-  function close() {
-    restoreFocus.current = true;
-    setDecision(null);
-  }
-
-  useLayoutEffect(() => {
-    if (decision || !restoreFocus.current) return;
-    restoreFocus.current = false;
+  function restoreFocus() {
     // 等弹窗真正卸载并解除背景隔离。若原按钮已消失，再将键盘焦点交给剩余列表。
     requestAnimationFrame(() => {
       const focused = document.activeElement;
@@ -142,7 +135,7 @@ export function ConnectionCleanups({ resource, nodes, showTask, refreshTasks, fo
       if (heading.current) heading.current.focus();
       else focusRecords();
     });
-  }, [decision, focusRecords]);
+  }
 
   return <>
     {loading && !data && <span className="srOnly" role="status">正在读取连接清理状态…</span>}
@@ -200,7 +193,9 @@ export function ConnectionCleanups({ resource, nodes, showTask, refreshTasks, fo
         </>}
       </section>
     )}
-    {decision && <CleanupConfirmation decision={decision} resource={resource} nodes={nodes}
-      refreshTasks={refreshTasks} close={close} />}
+    <DialogPresence onExited={restoreFocus}>
+      {decision && <CleanupConfirmation decision={decision} resource={resource} nodes={nodes}
+        refreshTasks={refreshTasks} close={() => setDecision(null)} />}
+    </DialogPresence>
   </>;
 }

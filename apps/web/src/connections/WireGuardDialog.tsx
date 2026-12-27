@@ -2,6 +2,7 @@ import { useState, type FormEvent } from "react";
 import { GitBranch, RefreshCw } from "lucide-react";
 import { api, apiWithRevision, revisionHeaders } from "../api";
 import ConfigNavigation from "../ConfigNavigation";
+import { closeBeforeRemoval, DialogPresence } from "../console/dialogPresence";
 import { ConfirmDialog, Modal } from "../console/Modal";
 import type { OpenDialog } from "../console/dialogs";
 import { useNetwork } from "../console/useNetwork";
@@ -128,7 +129,7 @@ function WireGuardEditor({ node, config, open, deployment }: Props & {
     await api(runtimePath + (deleteFiles ? "?delete_node_config=true" : ""), {
       method: "DELETE", headers: revisionHeaders(revision),
     });
-    close();
+    closeBeforeRemoval(close);
     configs.patch((items) => items.filter((item) => item.id !== config.id));
     void candidates.refresh(true);
     refreshLinks();
@@ -210,25 +211,26 @@ function WireGuardEditor({ node, config, open, deployment }: Props & {
         </div>
       </section>
     </Modal>
-    {deleting === "peer" && <ConfirmDialog title="移除对端" subtitle={label} busy={busy} disabled={!localOnline || locked}
-      close={() => setDeleting(null)} confirm={() => void run("delete", removePeer)} label="确认移除对端">
-      <p className="formNotice dangerText">将从主控移除对端“{details.peer?.name || details.peer?.public_key.slice(0, 12)}”及其预共享密钥。
-        节点上的连接和文件保持原状。再次部署前需要先保存新的唯一对端。</p>
-      {dirty.peer && <p className="formNotice">本次未保存的对端修改也将清空。</p>}
-    </ConfirmDialog>}
-    {deleting === "interface" && <ConfirmDialog title="删除配置" subtitle={label} busy={busy} disabled={!canRemove}
-      close={() => setDeleting(null)} confirm={() => void run("delete", remove)}
-      label={cleanup && !observing ? "删除记录并清理节点" : "仅删除 Link42 记录"}>
-      <p className="formNotice dangerText">
-        {managed ? `将删除双方连接记录及监测历史，对端为 ${peerNode?.name || "未知节点"} / ${managedLink?.peer_interface.name || "未知接口"}。`
-          : observing ? "将删除这条导入观察记录及监测历史。" : "将删除此接口的记录及监测历史。"}
-        {cleanup && !observing ? "将清理已部署或接管的接口与服务，无法撤销。未部署的草稿不会删除节点上的同名文件。"
-          : "节点上的配置文件和服务将保留。"}
-      </p>
-      {!observing && <label className="checkField dangerCheck">
-        <input type="checkbox" disabled={busy} checked={cleanup} onChange={(event) => setCleanup(event.currentTarget.checked)} />
-        <span>同时删除{managed ? "双方" : ""}节点上的 WireGuard 配置文件和服务</span>
-      </label>}
-    </ConfirmDialog>}
+    <DialogPresence>
+      {deleting === "peer" ? <ConfirmDialog title="移除对端" subtitle={label} busy={busy} disabled={!localOnline || locked}
+        close={() => setDeleting(null)} confirm={() => void run("delete", removePeer)} label="确认移除对端">
+        <p className="formNotice dangerText">将从主控移除对端“{details.peer?.name || details.peer?.public_key.slice(0, 12)}”及其预共享密钥。
+          节点上的连接和文件保持原状。再次部署前需要先保存新的唯一对端。</p>
+        {dirty.peer && <p className="formNotice">本次未保存的对端修改也将清空。</p>}
+      </ConfirmDialog> : deleting === "interface" ? <ConfirmDialog title="删除配置" subtitle={label} busy={busy} disabled={!canRemove}
+        close={() => setDeleting(null)} confirm={() => void run("delete", remove)}
+        label={cleanup && !observing ? "删除记录并清理节点" : "仅删除 Link42 记录"}>
+        <p className="formNotice dangerText">
+          {managed ? `将删除双方连接记录及监测历史，对端为 ${peerNode?.name || "未知节点"} / ${managedLink?.peer_interface.name || "未知接口"}。`
+            : observing ? "将删除这条导入观察记录及监测历史。" : "将删除此接口的记录及监测历史。"}
+          {cleanup && !observing ? "将清理已部署或接管的接口与服务，无法撤销。未部署的草稿不会删除节点上的同名文件。"
+            : "节点上的配置文件和服务将保留。"}
+        </p>
+        {!observing && <label className="checkField dangerCheck">
+          <input type="checkbox" disabled={busy} checked={cleanup} onChange={(event) => setCleanup(event.currentTarget.checked)} />
+          <span>同时删除{managed ? "双方" : ""}节点上的 WireGuard 配置文件和服务</span>
+        </label>}
+      </ConfirmDialog> : null}
+    </DialogPresence>
   </>;
 }

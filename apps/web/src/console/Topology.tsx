@@ -7,6 +7,7 @@ import { LatestWrites } from "../latestWrites";
 import { useExplorer } from "../topology/useExplorer";
 import type { NodeItem, TopologyDisplayEdge, TopologyResponse } from "../types";
 import type { Position } from "../topologyLayout";
+import { DialogBackdrop } from "./dialogPresence";
 import { useNetwork } from "./useNetwork";
 import { useNotify, useOperations } from "./useOperations";
 
@@ -153,10 +154,10 @@ export function Topology({ layout, fullscreen, expand, onReset, theme, openTopol
   </>;
   if (!fullscreen) return content;
   return (
-    <div className="modalBackdrop topologyFullscreenBackdrop" role="presentation">
+    <DialogBackdrop fullscreen>
       <section className="modalPanel topologyFullscreenModal" role="dialog" aria-modal="true" aria-labelledby="topology-fullscreen-title">
         {content}
       </section>
-    </div>
+    </DialogBackdrop>
   );
 }

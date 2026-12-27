@@ -3,10 +3,134 @@
 import pytest
 from playwright.sync_api import expect
 
+from browser_web_forms import button, fixture_interface, select_interface
 from browser_workflows import browser as browser, engine as engine, panel as panel
 from link42_api import main
 from network_records import sample_links, sample_nodes
 from visual_workflows import check_layout, network as network
+
+
+def pause_dialog_exit(dialog):
+    # 在退场开始时定位到过渡中点，以免慢速设备上截图或断言时窗口已经卸载。
+    dialog.evaluate("""async panel => {
+        window.exitFrame = null
+        const layer = panel.parentElement
+        const animations = () => [...layer.getAnimations(), ...panel.getAnimations()]
+        await Promise.allSettled(animations().map(a => a.finished))
+        const rect = panel.getBoundingClientRect()
+        const observer = new MutationObserver(() => {
+            observer.disconnect()
+            for (const a of animations()) {
+                a.pause()
+                a.currentTime = a.effect.getTiming().duration / 2
+            }
+            const current = panel.getBoundingClientRect()
+            window.exitFrame = {
+                opacity: Number(getComputedStyle(layer).opacity),
+                panelOpacity: Number(getComputedStyle(panel).opacity),
+                scale: current.width / rect.width,
+                shift: current.y + current.height / 2 - rect.y - rect.height / 2,
+                blocked: panel.inert && document.body.classList.contains("modal-scroll-lock"),
+                titles: Array.from(document.querySelectorAll(".modalBackdrop[data-closing] > .modalPanel[inert]"),
+                    el => el.querySelector("h2").textContent.trim())
+            }
+        })
+        observer.observe(layer, {attributes: true, attributeFilter: ["data-closing"]})
+    }""")
+
+
+def resume_dialog_exit(dialog):
+    dialog.evaluate("""panel => {
+        for (const el of [panel, panel.parentElement]) el.getAnimations().forEach(a => a.play())
+    }""")
+
+
+@pytest.mark.parametrize("panel", ["empty"], indirect=True)
+@pytest.mark.parametrize("width, trigger", [(1440, "设置"), (390, "设置"), (1440, "全屏")])
+def test_dialog_exit_motion_and_focus(network, width, trigger):
+    page = network
+    page.set_viewport_size({"width": width, "height": 844})
+    page.emulate_media(reduced_motion="no-preference")
+    expect(page.locator("html")).to_have_attribute("data-motion", "on")
+    opener = page.get_by_role("button", name=trigger, exact=True)
+    opener.press("Enter")
+    dialog = page.locator(".modalPanel")
+    pause_dialog_exit(dialog)
+    if width == 390:
+        dialog.get_by_role("button", name="关闭", exact=True).click()
+    else:
+        page.keyboard.press("Escape")
+    frame = page.wait_for_function("() => window.exitFrame").json_value()
+    assert frame["blocked"] and 0 < frame["opacity"] < 1
+    if trigger == "全屏":
+        assert frame["shift"] == pytest.approx(0, abs=.1) and frame["scale"] < 1
+        assert frame["panelOpacity"] == 1
+    else:
+        assert 0 < frame["panelOpacity"] < frame["opacity"]
+        if width == 390:
+            assert frame["shift"] > 10 and frame["scale"] == pytest.approx(1)
+        else:
+            assert 0 < frame["shift"] < 10 and frame["scale"] < 1
+    resume_dialog_exit(dialog)
+    expect(page.locator(".modalBackdrop")).to_have_count(0)
+    expect(opener).to_be_focused()
+    expect(page.locator("body.modal-scroll-lock")).to_have_count(0)
+
+
+def test_nested_dialog_exit_does_not_dismiss_or_reset_editor(panel):
+    page = panel
+    page.emulate_media(reduced_motion="no-preference")
+    with main.SessionLocal.begin() as db:
+        db.add(fixture_interface())
+    button(page, "刷新").click()
+    editor = select_interface(page, 1)
+    port = editor.locator("[name=listen_port]")
+    port.fill("53001")
+    remove = button(editor, "删除配置")
+    remove.press("Enter")
+    confirm = page.locator(".compactModal")
+    pause_dialog_exit(confirm)
+    button(confirm, "取消").click()
+    page.wait_for_function("() => window.exitFrame")
+    page.keyboard.press("Escape")
+    expect(page.locator(".modalBackdrop[data-closing]")).to_have_count(1)
+    # 动画中途切换低动态偏好，立即解除上层遮罩。焦点和未保存表单仍属于下层。
+    page.emulate_media(reduced_motion="reduce")
+    expect(confirm).to_have_count(0)
+    expect(remove).to_be_focused()
+    expect(port).to_have_value("53001")
+    expect(page.locator("body.modal-scroll-lock")).to_have_count(1)
+    # 真正删除时两个窗口同时退出，不能因资源列表先更新而闪回“读取连接配置”。
+    page.emulate_media(reduced_motion="no-preference")
+    expect(page.locator("html")).to_have_attribute("data-motion", "on")
+    remove.press("Enter")
+    pause_dialog_exit(editor)
+    button(confirm, "仅删除 Link42 记录").click()
+    frame = page.wait_for_function("() => window.exitFrame").json_value()
+    assert frame["titles"] == ["WireGuard 连接配置", "删除配置"]
+    resume_dialog_exit(editor)
+    expect(page.locator(".modalBackdrop")).to_have_count(0)
+
+
+@pytest.mark.parametrize("panel", ["empty"], indirect=True)
+def test_dialog_exit_without_motion(panel):
+    page = panel
+    opener = page.get_by_role("button", name="设置", exact=True)
+    for preference in ("reduce", "no-preference"):
+        page.emulate_media(reduced_motion=preference)
+        if preference == "no-preference":
+            account = page.get_by_role("button", name="operator 的账户菜单")
+            account.click()
+            page.get_by_role("button", name="暂停动效").click()
+            account.click()
+        expect(page.locator("html")).to_have_attribute("data-motion", "off")
+        opener.press("Enter")
+        assert page.locator(".settingsModal").evaluate("""async panel => {
+            panel.querySelector("[data-close-dialog]").click()
+            await new Promise(requestAnimationFrame)
+            return !panel.isConnected
+        }""")
+        expect(opener).to_be_focused()
 
 
 @pytest.mark.parametrize("panel", ["empty"], indirect=True)
