@@ -70,7 +70,8 @@ jobs:
       - name: 主控与节点单元、迁移、权限和接口回归
         id: pytest
         run: python -m pytest -q -m 'not runs_artifact' --junitxml="$RUNNER_TEMP/pytest.xml" -o junit_family=xunit1
-      - name: 标注失败的后端用例
+      - &report-pytest-failures
+        name: 标注失败的测试用例
         if: failure() && steps.pytest.outcome == 'failure'
         shell: python
         run: |
@@ -184,6 +185,8 @@ jobs:
           python-version: "3.12"
       - run: python -m pip install '.[dev]'
       - name: 独立执行安装器和产物用例
-        run: python -m pytest -q -m runs_artifact
+        id: pytest
+        run: python -m pytest -q -m runs_artifact --junitxml="$RUNNER_TEMP/pytest.xml" -o junit_family=xunit1
+      - *report-pytest-failures
       - name: 用干净检出构建镜像，不登录或推送
         run: docker build --file Dockerfile.controller --tag link42/controller:ci .
