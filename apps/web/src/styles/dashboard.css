@@ -15,10 +15,21 @@
     box-shadow: none;
   }
 }
-.directoryTools { display: grid; gap: 14px; padding: 22px 18px 12px; }
+.directoryTools { display: grid; gap: 14px; padding: 22px 18px 12px; container-type: inline-size; }
 .directoryTitle, .cardHeader { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .directoryTitle h2 { font-size: 17px; }
 .addNode { font-size: 13px; gap: 5px; padding: 7px 11px; min-height: 34px; }
+.directoryTitle:has(.directoryUpgrade) { gap: 8px; white-space: nowrap; }
+.directoryTitle .directoryUpgrade { margin-left: auto; gap: 4px; font-size: 13px; min-height: 34px; padding-inline: 2px; }
+@container (max-width: 255px) {
+  .directoryTitle:has(.directoryUpgrade) { gap: 6px; }
+  .directoryTitle:has(.directoryUpgrade) h2 { font-size: 16px; }
+  .directoryTitle .directoryUpgrade svg { display: none; }
+  .directoryTitle .addNode { padding-inline: 7px; gap: 2px; }
+}
+@container (max-width: 220px) {
+  .directoryTitle:has(.directoryUpgrade) .addNode svg { display: none; }
+}
 .searchBox {
   display: flex;
   align-items: center;

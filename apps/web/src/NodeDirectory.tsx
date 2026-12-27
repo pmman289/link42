@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { flushSync } from "react-dom";
-import { ChevronDown, MapPin, Pencil, Plus, Router, Search, Server, ServerOff, X } from "lucide-react";
+import { ArrowUpFromLine, ChevronDown, MapPin, Pencil, Plus, Router, Search, Server, ServerOff, X } from "lucide-react";
 import type { NodeItem } from "./types";
 import { filterNodes, isNodeSelectable, nodeLocation, platformName, statusNames, type NodeFilter } from "./networkOverview";
 import { nodeEndpointOptions } from "./nodeForms";
@@ -15,6 +15,7 @@ type Props = {
   onSelect: (node: NodeItem) => void;
   onEdit: (id: number) => void;
   onAdd: () => void;
+  onUpgrade: () => void;
 };
 
 const options = [
@@ -32,7 +33,7 @@ export function NodeIcon({ node }: { node: Pick<NodeItem, "agent_platform" | "st
   );
 }
 
-export function NodeDirectory({ nodes, activeId, ready, syncIssue, onExpand, onSelect, onEdit, onAdd }: Props) {
+export function NodeDirectory({ nodes, activeId, ready, syncIssue, onExpand, onSelect, onEdit, onAdd, onUpgrade }: Props) {
   const [filter, setFilter] = useState<NodeFilter>("all");
   const [search, setSearch] = useState("");
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
@@ -78,6 +79,8 @@ export function NodeDirectory({ nodes, activeId, ready, syncIssue, onExpand, onS
       <header className="directoryTools">
         <div className="directoryTitle">
           <h2>节点列表</h2>
+          {ready && nodes.length > 0 && <button type="button" className="textButton directoryUpgrade"
+            onClick={onUpgrade}><ArrowUpFromLine size={15} />批量升级</button>}
           <button className="addNode" type="button" onClick={onAdd}><Plus size={16} />添加节点</button>
         </div>
         {syncIssue}

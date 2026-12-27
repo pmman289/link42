@@ -173,6 +173,7 @@ function Workspace({ account, theme, toggleTheme, notifications, navigation, dia
       {notifications}
       <main className="networkShell" data-directory={view === "nodes" && !selected ? "open" : "hidden"} data-view={view}>
         <NodeDirectory nodes={nodes} activeId={selected?.id ?? null} ready={!!directory.data} syncIssue={syncIssue}
+          onUpgrade={() => open({ kind: "upgrades" })}
           onExpand={revealDirectory} onAdd={add} onEdit={(id) => open({ kind: "editNode", nodeId: id })} onSelect={selectNode} />
         <section ref={workspace} className="workspaceContent" aria-label="网络工作区" tabIndex={-1}>
           <div className="workspaceInner">

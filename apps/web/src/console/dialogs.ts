@@ -12,6 +12,7 @@ export type Dialog =
   | ConnectionTarget
   | CreateTarget
   | { kind: "settings" }
+  | { kind: "upgrades" }
   | { kind: "newNode" }
   | { kind: "editNode"; nodeId: number }
   | { kind: "plugins" }

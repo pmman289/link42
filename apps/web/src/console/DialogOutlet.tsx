@@ -1,5 +1,6 @@
-import { useEffect } from "react";
-import { RefreshCw } from "lucide-react";
+import { lazy, useEffect } from "react";
+import { ArrowUpFromLine, RefreshCw } from "lucide-react";
+import { AsyncPanel } from "../AsyncPanel";
 import CreateDialog from "../connections/CreateDialog";
 import GreDialog from "../connections/GreDialog";
 import WireGuardDialog from "../connections/WireGuardDialog";
@@ -18,6 +19,8 @@ import type { useTopologyEditor } from "./Topology";
 import { refreshInterval, useNetwork } from "./useNetwork";
 import { useNotify, useOperations } from "./useOperations";
 import type { ConsoleSession } from "./useSession";
+
+const UpgradeCenter = lazy(() => import("../upgrades/UpgradeCenter"));
 
 type Props = {
   target: Dialog;
@@ -64,7 +67,7 @@ export function DialogOutlet({ target, open, account, theme, navigation, layout,
   const { settings, branding, username, controllerUrl } = account;
   const { route, navigate } = navigation;
   const notify = useNotify();
-  const { run, pending } = useOperations<"token" | "create" | "save" | "delete">();
+  const { run, pending } = useOperations<"token" | "create" | "save" | "delete" | "upgrade">();
   const close = () => open(null);
   const chosen = target.kind === "links" ? topology.edges.filter((edge) => target.ids.includes(edge.id)) : [];
   const removedLink = target.kind === "links" && !chosen.length;
@@ -77,6 +80,15 @@ export function DialogOutlet({ target, open, account, theme, navigation, layout,
   }, [removedNode, removedLink, open]);
 
   switch (target.kind) {
+    case "upgrades":
+      return (
+        <Modal title={<><ArrowUpFromLine size={20} />Agent 批量升级</>} close={close}
+          busy={pending("upgrade")} className="upgradeModal">
+          <AsyncPanel name="升级预检">
+            <UpgradeCenter busy={pending("upgrade")} submit={(work) => run("upgrade", work)} />
+          </AsyncPanel>
+        </Modal>
+      );
     case "settings":
       return (
         <SettingsDialog branding={branding} username={username} controllerUrl={controllerUrl}

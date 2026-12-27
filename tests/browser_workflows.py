@@ -92,7 +92,7 @@ def panel(browser, monkeypatch, request, engine):
             if paired:
                 page.get_by_role("button", name="杭州 192.0.2.1 在线", exact=True).click()
             yield page
-            assert not errors
+            assert not errors, errors
             assert not expected_errors, f"未收到预期错误 {expected_errors}"
         finally:
             page.context.close()
