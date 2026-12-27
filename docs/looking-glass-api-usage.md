@@ -101,7 +101,7 @@ curl -H "Authorization: Bearer <API_TOKEN>" \
 
 - `node_ref`  Looking Glass 后续调用使用的节点引用。
 - `name`  节点名称。
-- `region`  节点地域。
+- `region`  节点保存的原始地域。控制台中的自动分组不改变精确过滤条件。例如「广州」在拓扑中归入「内地」，查询该节点时仍使用 `region=广州`。
 - `online`  节点 Agent 是否在线。
 - `last_seen_at`  节点最后心跳时间，Unix 秒级时间戳。
 - `ips.management_ip`  管理地址。

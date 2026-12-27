@@ -68,6 +68,7 @@ python -m pytest -q -m 'not runs_artifact' -x --tb=short \
 | --- | --- | --- |
 | 登录、权限与反代 | `test_security.py`、`test_web_sessions.py`、`test_control_permissions.py`、`test_control_proxy.py` | 限流、过期和撤销、Cookie 与 CSRF、第三方查询隔离 |
 | API 与兼容性 | `test_api_workflows.py`、`test_openapi_compatibility.py`、`test_operations.py` | 节点注册、任务领取与回报、旧路径及字段兼容、任务摘要脱敏 |
+| 地域归并 | `regions.test.ts`、`nodeForms.test.ts`、`networkOverview.test.ts`、`topology/graph.test.ts` | 城市和别名匹配、旧地域原值保留、目录与拓扑分组一致、隧道计数和示意图排布 |
 | 节点与任务 | `test_node_retirement.py`、`test_polling_transactions.py`、`test_task_lifecycle.py`、`test_agent_transport.py` | 退役影响、并发领取、超时与重复回执、TLS 断连后的恢复 |
 | 手动配置与导入 | `test_point_to_point_rules.py`、`test_wireguard_lifecycle.py`、`test_import_scans.py`、`test_import_paths.py` | 单 Peer、AllowedIPs、默认 `Table = off`、空监听端口、改名、重复扫描、撤销观察记录和覆盖确认 |
 | 双端连接与中间层 | `test_connection_paths.py`、`test_wireguard_keys.py`、`test_managed_link_lifecycle.py`、`test_middleware_instances.py` | IPv4 与 IPv6、WireGuard 与 GRE、两端角色、实例归属、任务顺序和部分失败 |
@@ -123,6 +124,7 @@ npm run build --prefix apps/web
 | `browser_accessibility.py`、`visual_workflows.py` | 本地 axe-core 扫描、键盘导航、明暗主题、任务中心、320 至 1920 像素宽度下的越界检查 |
 | `browser_motion.py` | 登录地球绘制与暂停、聚焦时沿线移动一次、减少动态效果、键盘聚焦、混合链路状态、星形拓扑的标签避让、全屏切换与离屏暂停 |
 | `browser_topology.py` | 19 节点 27 条链路的多中心布局、部分隧道故障与恢复、分组保存、逐跳查看、缩放、拖动还原、48 节点跨页查询、96 节点 384 条链路的定位与取景、五种视图的窄屏和无障碍检查 |
+| `browser_regions.py` | 添加和编辑节点时单选地域、搜索与取消、触控点选与键盘操作、旧值保留、分组自动切换、浏览分组无写入、320 至 1440 像素下的卡片与连接数量避让 |
 
 如需留图，在循环中为每个引擎单独设置 `LINK42_SCREENSHOTS`，指向本轮的私有空目录。视觉和插件用例会将选定页面保存为 PNG。自动越界和 axe-core 检查无法判断所有视觉问题和辅助技术体验。改动相关页面时，用合成数据补做以下检查。
 
