@@ -217,9 +217,15 @@ export default function TopologyCanvas(props: CanvasProps) {
   // 新监测样本不改变几何结构。保留一次排布的结果，拖动时仅替换草稿坐标。
   const { positions, areas: regionsOnMap, slots, canFit } = useMemo(() =>
     planTopology(graph.nodes, graph.pairs, portrait, explorer.geographic), [layoutKey, pins, regions]);
-  const spacing = useMemo(() => canvasSpacing(slots, size, {
+  const card = useMemo(() => ({
     width: compact ? COMPACT_WIDTH : NODE_WIDTH, height: compact ? COMPACT_HEIGHT : NODE_HEIGHT,
-  }), [slots, size, compact]);
+  }), [compact]);
+  const spacing = useMemo(() => canvasSpacing(slots, size, card), [slots, size, card]);
+  // 卡片有固定尺寸。显式提供中心端口，避免调整画布时等下一帧测量才重新挂载连线。
+  const handles = useMemo<MapNode["handles"]>(() =>
+    (["source", "target"] as const).map((type) => ({
+      id: "center", type, position: Position.Top, x: (card.width - 1) / 2, y: (card.height - 1) / 2,
+    })), [card]);
   const areas = useMemo(() => {
     const points = Object.values(positions);
     return regionsOnMap.flatMap((area) => spacing.area(area, points) ?? []);
@@ -234,12 +240,12 @@ export default function TopologyCanvas(props: CanvasProps) {
     return {
       id: String(node.id), type: "network", position: spacing.project(topologyDraftPositions[node.id] ?? positions[node.id]),
       data: { item: node, degree, name },
-      width: compact ? COMPACT_WIDTH : NODE_WIDTH, height: compact ? COMPACT_HEIGHT : NODE_HEIGHT,
+      ...card, handles,
       ariaLabel: `${name} ${endpoint(node)}，${node.status === "online" ? "在线" : "未在线"}，${regionDescription(node)}，${degree} 个直连节点。空格锁定，Enter 打开详情。`,
       ariaRole: "button", draggable: true,
       className: node.status === "online" ? "topologyFlowNode online" : "topologyFlowNode",
     };
-  }), [graph.nodes, positions, topologyDraftPositions, spacing, compact, brief]);
+  }), [graph.nodes, positions, topologyDraftPositions, spacing, card, handles, brief]);
   const routesKey = split ? JSON.stringify(graph.pairs.map((pair) => pair.links.map((link) => link.id).sort())) : "";
   const visible = zoom !== null;
   // 大图的多条半透明背景线叠在同一通道上仍会变成实线。锁定时只画该节点或节点对的连线。

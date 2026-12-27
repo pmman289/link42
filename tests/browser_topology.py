@@ -81,6 +81,8 @@ def test_wide_and_mobile_fullscreen(multi):
                 a.right <= b.left || a.left >= b.right || a.bottom <= b.top || a.top >= b.bottom))
     }""")
     shot(dialog, "panorama")
+    # 选中节点、工具栏换行或宽窄屏切换时，原连线应保持挂载，避免读数闪烁和动效中断。
+    wire = dialog.locator('.react-flow__edge[data-id="nodes-6-7"]').element_handle()
     dialog.locator('.topologyFlowNode[data-id="9"]').click()
     page.mouse.move(2, 2)
     expect(dialog.locator(".topologyNode.related")).to_have_count(9)
@@ -90,6 +92,8 @@ def test_wide_and_mobile_fullscreen(multi):
     expect(dialog.locator(".topologyNode .nodeText small:visible")).to_have_count(19)
     expect(dialog.locator(".react-flow__edge")).to_have_count(26)
     expect(dialog.locator(".topologyEdgeLabel.healthy").first).to_contain_text("ms")
+    expect(dialog.locator(".topologyCanvas")).to_have_attribute("data-compact", "true")
+    assert wire.evaluate("el => el.isConnected")
     dialog.locator('[data-mode="groups"]').click()
     dialog.locator(".clusterNode", has_text="日本").click()
     grouping = dialog.get_by_label("拓扑分组方式")
