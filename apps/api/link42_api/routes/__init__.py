@@ -19,6 +19,7 @@ from . import (
     settings,
     tasks,
     topology,
+    upgrade_batches,
     upgrades,
 )
 
@@ -30,6 +31,7 @@ API_ROUTERS = (
     looking_glass.router,
     downloads.router,
     upgrades.router,
+    upgrade_batches.router,
     nodes.router,
     topology.router,
     connections.router,

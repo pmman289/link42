@@ -64,7 +64,9 @@ def _update_node_task_status(db: Session, task: models.AgentTask) -> None:
     result = task.result if isinstance(task.result, dict) else {}
     if upgrade:
         reported = result.get("status")
-        if task.status != "succeeded":
+        if task.status == "cancelled" and task.started_at is None:
+            status = "cancelled"
+        elif task.status != "succeeded":
             status = "rolled_back" if reported == "rolled_back" else "failed"
         elif reported == "restarting" or node.agent_update_status == "restarting":
             status = "restarting"

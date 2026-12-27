@@ -33,6 +33,7 @@ from .task_lifecycle import (
     update_change_plan_task_status,
 )
 from .upgrade_progress import WAITING_FOR_RESTART
+from .upgrade_selection import batch_claim_error
 from .wireguard_ownership import guard_error
 
 logger = logging.getLogger("link42.api.tasks")
@@ -232,7 +233,7 @@ def _snapshot_error(db: Session, node: models.Node, task: models.AgentTask) -> s
     """领取前复查部署参数要求的能力，已失效的动作必须明确失败，仍允许清理旧配置。"""
 
     if task.type == "agent.self_upgrade":
-        return agent_upgrade_snapshot_error(db, node, task)
+        return batch_claim_error(db, node, task) or agent_upgrade_snapshot_error(db, node, task)
     payload = task.payload
     capabilities = node.agent_capabilities or []
     if task.type in GUARDED_WRITES:

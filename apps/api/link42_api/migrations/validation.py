@@ -116,11 +116,13 @@ def _verify_indexes(table: Table, indexes: dict[str, _Index]) -> None:
 def verify_structure(
     db: sqlite3.Connection, metadata: MetaData, *,
     allow_missing_timestamps: bool = False, allow_missing_cleanup: bool = False,
-    allow_missing_node_url: bool = False,
+    allow_missing_node_url: bool = False, allow_missing_upgrade_batches: bool = False,
 ) -> None:
     for name, table in metadata.tables.items():
         fields = {row[1]: row for row in db.execute(f'PRAGMA table_info("{name}")')}
         if allow_missing_cleanup and name == "connection_cleanups" and not fields:
+            continue
+        if allow_missing_upgrade_batches and name == "agent_upgrade_batches" and not fields:
             continue
         missing = set(table.columns.keys()) - fields.keys()
         if allow_missing_node_url and name == "nodes":

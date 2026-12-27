@@ -40,6 +40,13 @@ def _install_roots() -> tuple[Path, ...]:
 def download_install_script(script_name: str) -> FileResponse:
     """公开安装脚本；固定白名单，同时支持镜像和源码部署。"""
 
+    path = resolve_install_script(script_name)
+    return FileResponse(path, media_type="text/plain", headers={"Cache-Control": "no-cache"})
+
+
+def resolve_install_script(script_name: str) -> Path:
+    """下载和迁移导出的校验和必须指向同一份安装器。"""
+
     scripts = {
         "link42-agent.sh": "deploy/sh/link42-agent.sh",
         "udp2raw.sh": "udp2raw_sh/udp2raw.sh",
@@ -53,7 +60,7 @@ def download_install_script(script_name: str) -> FileResponse:
         if path.is_symlink():
             raise HTTPException(status_code=404, detail="install script not found")
         if path.is_file():
-            return FileResponse(path, media_type="text/plain", headers={"Cache-Control": "no-cache"})
+            return path
     raise HTTPException(status_code=404, detail="install script not found")
 
 

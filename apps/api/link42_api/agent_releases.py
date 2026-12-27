@@ -25,7 +25,12 @@ from .node_runtime import (
 from .system_settings import SETTING_CONTROLLER_URL, get_setting
 
 AGENT_RELEASE_MANIFEST_MAX_BYTES = 2 * 1024 * 1024
+OFFLINE_REASON = "节点离线，只能手动覆盖安装"
 _RELEASE_VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+(?:[-+][A-Za-z0-9.+-]+)?")
+
+
+def valid_release_version(version: str | None) -> bool:
+    return bool(version and len(version) <= 32 and _RELEASE_VERSION.fullmatch(version))
 
 
 def agent_release_dir() -> Path:
@@ -199,25 +204,29 @@ def _asset_available(asset: dict) -> bool:
         return False
 
 
-def controller_url_for_agent(db: Session, node: models.Node | None = None) -> str:
+def controller_url_for_agent(
+    db: Session, node: models.Node | None = None, *, default_url: str | None = None,
+) -> str:
     """只有未指定地址的节点才继承系统设置。无效的地址不能静默换成其他来源。"""
 
     url = node.agent_controller_url if node is not None else None
     if url is None:
-        url = get_setting(db, SETTING_CONTROLLER_URL)
+        url = default_url if default_url is not None else get_setting(db, SETTING_CONTROLLER_URL)
     try:
         return schemas.ControllerSettingsUpdate.validate_controller_url(url or "")
     except ValueError:
         return ""
 
 
-def build_agent_manual_upgrade_command(node: models.Node, target_version: str | None, db: Session) -> str | None:
+def build_agent_manual_upgrade_command(
+    node: models.Node, target_version: str | None, db: Session, *, default_url: str | None = None,
+) -> str | None:
     """生成旧 Agent 可执行的覆盖安装命令。"""
 
-    controller_url = controller_url_for_agent(db, node)
+    controller_url = controller_url_for_agent(db, node, default_url=default_url)
     if not controller_url or (
         target_version and target_version != "latest"
-        and (len(target_version) > 32 or not _RELEASE_VERSION.fullmatch(target_version))
+        and not valid_release_version(target_version)
     ):
         return None
     env_values = {
@@ -245,10 +254,14 @@ def build_agent_upgrade_plan(
     db: Session,
     target_version: str | None = None,
     force: bool = False,
+    *,
+    manifest: dict | None = None,
+    default_url: str | None = None,
 ) -> schemas.AgentUpgradePlan:
     """生成单节点 Agent 升级计划。"""
 
-    manifest = load_agent_release_manifest()
+    if manifest is None:
+        manifest = load_agent_release_manifest()
     releases = manifest.get("releases") or {}
     selected_version = target_version or manifest.get("latest") or AGENT_VERSION
     release = releases.get(selected_version)
@@ -259,9 +272,9 @@ def build_agent_upgrade_plan(
             upgrade_mode=mode, reason=reason, manual_command=command, status=node.agent_update_status,
         )
 
-    if len(selected_version) > 32 or not _RELEASE_VERSION.fullmatch(selected_version):
+    if not valid_release_version(selected_version):
         return plan("unavailable", "目标版本格式无效，请核对 Agent 发布清单")
-    manual_command = build_agent_manual_upgrade_command(node, selected_version, db)
+    manual_command = build_agent_manual_upgrade_command(node, selected_version, db, default_url=default_url)
     if not manual_command:
         return plan("unavailable", "请先在节点信息或系统设置中配置节点可访问的主控地址")
     if not isinstance(release, dict):
@@ -313,8 +326,6 @@ def build_agent_upgrade_plan(
         and parse_version(selected_version) >= (0, 7, 0)
     ):
         return manual("旧版 OpenWrt Agent 无法使用默认升级目录，请在节点上以 root 手动覆盖安装")
-    if not is_node_online(node):
-        return manual("节点离线，只能手动覆盖安装")
     if source and manager != "openwrt-uci":
         return manual("musl Linux 需要用安装器手动覆盖源码包，请先确认 Python 3.9 及以上环境")
     if not source and (not platform["arch"] or not platform["glibc"]):
@@ -332,6 +343,8 @@ def build_agent_upgrade_plan(
         return manual("节点服务后端不支持自升级，请手动覆盖安装")
     if not agent_satisfies_task(node, "agent.self_upgrade"):
         return manual("当前 Agent 不支持自升级")
+    if not is_node_online(node):
+        return manual(OFFLINE_REASON)
     return schemas.AgentUpgradePlan(
         node_id=node.id,
         current_version=node.agent_version,

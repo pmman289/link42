@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import secrets
@@ -133,6 +134,7 @@ from .task_lifecycle import (
 )
 from .telemetry import configure_logging
 from .topology import build_topology
+from .upgrade_batches import run_batches
 from .web_access import (
     add_security_headers, is_api_auth_exempt, request_source_ip, require_api_authentication,
 )
@@ -232,7 +234,13 @@ async def controller_lifespan(_app: FastAPI):
 
     try:
         on_startup()
-        yield
+        stop = asyncio.Event()
+        scheduler = asyncio.create_task(run_batches(stop))
+        try:
+            yield
+        finally:
+            stop.set()
+            await scheduler
     finally:
         database.engine.dispose()
 

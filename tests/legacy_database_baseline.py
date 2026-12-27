@@ -306,6 +306,9 @@ def business_state(db, now: datetime, monkeypatch) -> dict:
         if name == "connection_cleanups":
             assert rows == [], "新结构不能将历史任务转为可重试的清理"
             continue
+        if name == "agent_upgrade_batches":
+            assert rows == [], "迁移不能将历史任务转为批量升级授权"
+            continue
         assert rows, f"旧版表 {name} 缺少样本"
         state[name] = [len(rows), digest(rows)]
     assert len(state) == 16

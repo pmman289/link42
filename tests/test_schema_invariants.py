@@ -54,7 +54,7 @@ def test_revision_five_inherits_the_controller_origin_and_checks_existing_schema
     migrations.migrate(engine, METADATA)
     with engine.begin() as connection:
         connection.execute(METADATA.tables["nodes"].insert().values(name="existing", agent_token_hash="old"))
-        connection.exec_driver_sql("DELETE FROM link42_schema_revisions WHERE revision = 5")
+        connection.exec_driver_sql("DELETE FROM link42_schema_revisions WHERE revision >= 5")
         connection.exec_driver_sql("ALTER TABLE nodes DROP COLUMN agent_controller_url")
         migrations.verify_existing_schema(migrations.sqlite_connection(connection), METADATA)
     migrations.migrate(engine, METADATA)
@@ -62,6 +62,28 @@ def test_revision_five_inherits_the_controller_origin_and_checks_existing_schema
         assert connection.exec_driver_sql("SELECT name, agent_controller_url FROM nodes").one() == ("existing", None)
         connection.exec_driver_sql("ALTER TABLE nodes DROP COLUMN agent_controller_url")
         with pytest.raises(RuntimeError, match="missing Link42 schema fields in nodes: agent_controller_url"):
+            migrations.verify_existing_schema(migrations.sqlite_connection(connection), METADATA)
+
+
+def test_revision_six_preserves_single_upgrades_without_creating_a_batch(engine):
+    migrations.migrate(engine, METADATA)
+    with engine.begin() as connection:
+        connection.exec_driver_sql("DROP TABLE agent_upgrade_batches")
+        connection.exec_driver_sql("DELETE FROM link42_schema_revisions WHERE revision >= 6")
+        connection.execute(METADATA.tables["nodes"].insert().values(name="existing", agent_token_hash="old"))
+        connection.exec_driver_sql(
+            "INSERT INTO agent_tasks(node_id, type, payload, queue, priority, status) "
+            "VALUES (1, 'agent.self_upgrade', '{}', 'control', 100, 'pending')"
+        )
+        migrations.verify_existing_schema(migrations.sqlite_connection(connection), METADATA)
+    migrations.migrate(engine, METADATA)
+    with engine.begin() as connection:
+        assert connection.exec_driver_sql("SELECT count(*) FROM agent_upgrade_batches").scalar_one() == 0
+        assert connection.exec_driver_sql("SELECT type, status FROM agent_tasks").one() == (
+            "agent.self_upgrade", "pending",
+        )
+        connection.exec_driver_sql("DROP TABLE agent_upgrade_batches")
+        with pytest.raises(RuntimeError, match="missing Link42 schema fields in agent_upgrade_batches"):
             migrations.verify_existing_schema(migrations.sqlite_connection(connection), METADATA)
 
 
@@ -121,6 +143,7 @@ def test_old_and_new_rows_serialize_after_timestamp_upgrade(engine, monkeypatch,
             (1, "legacy_schema"), (2, "monitor_targets_and_tasks"), (3, "legacy_timestamps"),
             (4, "connection_cleanups"),
             (5, "node_controller_url"),
+            (6, "agent_upgrade_batches"),
         ]
 
     with Session(engine) as db:

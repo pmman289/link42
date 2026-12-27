@@ -9,7 +9,7 @@ import sqlite3
 
 from sqlalchemy import Connection, Engine, MetaData
 
-from . import cleanup, legacy, node_origin, operations, timestamps
+from . import cleanup, legacy, node_origin, operations, timestamps, upgrade_batches
 from .validation import verify_structure
 
 
@@ -21,6 +21,7 @@ REVISIONS: tuple[tuple[str, Rebuild], ...] = (
     ("legacy_timestamps", timestamps.upgrade),
     ("connection_cleanups", cleanup.upgrade),
     ("node_controller_url", node_origin.upgrade),
+    ("agent_upgrade_batches", upgrade_batches.upgrade),
 )
 REVISION_TABLE = "link42_schema_revisions"
 
@@ -67,7 +68,7 @@ def verify_existing_schema(db: sqlite3.Connection, metadata: MetaData) -> None:
     if current >= 2:
         verify_structure(
             db, metadata, allow_missing_timestamps=current < 3, allow_missing_cleanup=current < 4,
-            allow_missing_node_url=current < 5,
+            allow_missing_node_url=current < 5, allow_missing_upgrade_batches=current < 6,
         )
 
 

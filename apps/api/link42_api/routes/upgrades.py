@@ -3,27 +3,22 @@
 from __future__ import annotations
 
 import logging
-from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException
 from link42_common.time import utc_now
 from sqlalchemy.orm import Session
 
 from .. import models, schemas
-from ..agent_releases import (
-    agent_release_download_url,
-    agent_upgrade_platform,
-    build_agent_upgrade_plan,
-    controller_url_for_agent,
-)
+from ..agent_releases import build_agent_upgrade_plan
 from ..database import get_db
-from ..node_runtime import parse_version, require_task_supported
 from ..node_tasks import enqueue_node_task, lock_node
 from ..revisions import RevisionHeader, check_revision, node_revision
 from ..schemas.validation import PathId
 from ..task_lifecycle import fail_active_task
 from ..task_summary import summarize_agent_task
 from ..upgrade_progress import WAITING_FOR_RESTART, observe_upgrade
+from ..upgrade_queue import new_upgrade_task
+from ..upgrade_selection import RESERVED_REASON, active_batch, check_single_upgrade, reserved_nodes
 
 router = APIRouter(tags=["Agent 升级"])
 logger = logging.getLogger(__name__)
@@ -41,6 +36,12 @@ def get_agent_upgrade_plan(
     node = db.get(models.Node, node_id)
     if node is None:
         raise HTTPException(status_code=404, detail="node not found")
+    batch = active_batch(db)
+    if batch and node_id in reserved_nodes(batch):
+        return schemas.AgentUpgradePlan(
+            node_id=node.id, current_version=node.agent_version, target_version=batch.target_version,
+            upgrade_mode="unavailable", status=node.agent_update_status, reason=RESERVED_REASON,
+        )
     return build_agent_upgrade_plan(node, db, target_version=target_version, force=force)
 
 
@@ -56,38 +57,12 @@ def request_agent_upgrade(
     node = lock_node(db, node_id)
     if revision is not None:
         check_revision(revision, node_revision(node))
+    check_single_upgrade(db, node.id)
     observe_upgrade(db, node)
     if node.agent_update_status in WAITING_FOR_RESTART:
         raise HTTPException(status_code=409, detail="agent upgrade is awaiting restart confirmation")
     plan = build_agent_upgrade_plan(node, db, target_version=payload.target_version, force=payload.force)
-    if plan.upgrade_mode != "self_upgrade" or not plan.target_version or not plan.matched_platform or not plan.matched_asset:
-        raise HTTPException(status_code=409, detail=plan.reason or "agent self upgrade is not available")
-    require_task_supported(node, "agent.self_upgrade")
-    controller_url = controller_url_for_agent(db, node)
-    if not controller_url:
-        raise HTTPException(status_code=400, detail="controller url is required before agent upgrade")
-    asset = plan.matched_asset
-    requested = models.AgentTask(
-        node_id=node_id,
-        type="agent.self_upgrade",
-        dedup_key=f"node:{node_id}:agent.self_upgrade",
-        payload={
-            "upgrade_id": uuid4().hex,
-            "current_version": node.agent_version,
-            "target_version": plan.target_version,
-            "force": payload.force,
-            "agent_platform": agent_upgrade_platform(node),
-            "platform": plan.matched_platform,
-            "download_url": agent_release_download_url(controller_url, plan.target_version, plan.matched_platform),
-            "sha256": asset.sha256,
-            "size": asset.size,
-            "upgrade_mode": asset.install_mode,
-            "binary_args": ["--version"],
-            # 仅保留旧协议的兼容字段。新版由节点核实服务和程序路径。
-            **({"install_path": "/usr/local/bin/link42-agent"} if parse_version(node.agent_version) < (0, 7, 0) else {}),
-            "rollback": True,
-        },
-    )
+    requested = new_upgrade_task(db, node, plan, force=payload.force)
     task, created = enqueue_node_task(db, requested)
     if not created and task.payload.get("download_url") != requested.payload["download_url"]:
         # 同版本重试时不能复用仍指向旧主控的任务。已被领取的任务必须等它结束。

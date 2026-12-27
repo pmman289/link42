@@ -410,6 +410,22 @@ class AgentTask(TimestampMixin, Base):
     change_plan: Mapped[ChangePlan | None] = relationship(back_populates="tasks")
 
 
+class AgentUpgradeBatch(TimestampMixin, Base):
+    """有序的升级名单。独立保留历史，节点退役或编号复用不能改变已经确认的计划。"""
+
+    __tablename__ = "agent_upgrade_batches"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    # 只有进行中、暂停和正在停止的批次占用全局执行位置。多个进程同时发起也只能成功一次。
+    active_slot: Mapped[int | None] = mapped_column(Integer, unique=True)
+    request_id: Mapped[str] = mapped_column(String(32), unique=True)
+    revision: Mapped[str] = mapped_column(String(32))
+    target_version: Mapped[str] = mapped_column(String(32))
+    batch_size: Mapped[int] = mapped_column(Integer)
+    status: Mapped[str] = mapped_column(String(16))
+    pause_reason: Mapped[str] = mapped_column(String(200), default="")
+    members: Mapped[list[dict]] = mapped_column(JSON)
+
+
 class ConnectionCleanup(TimestampMixin, Base):
     """保留移除连接后未完成的节点清理。配置正文仅存在加密任务内。"""
 
