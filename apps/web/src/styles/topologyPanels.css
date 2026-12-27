@@ -1,0 +1,377 @@
+/* 详情、分组、关系矩阵和异常列表 */
+.topologyPanel .topologyPanels { max-height: max(550px, 72dvh); }
+.topologyScroll { flex: 1 1 auto; min-height: 0; overflow: auto; }
+.topologyBar .mapAction:last-child, .issuesBar > span:last-child { margin-left: auto; }
+:is(.peerTile, .routeStatus, .clusterCount, .matrixCell, .issueRow) {
+  --tone: var(--muted-strong);
+  --tint: var(--surface-subtle);
+  --mark: var(--neutral);
+}
+:is(.peerTile, .routeStatus, .clusterCount, .matrixCell).healthy {
+  --tone: var(--success);
+  --tint: var(--success-soft);
+  --mark: var(--green);
+}
+:is(.peerTile, .routeStatus, .clusterCount, .matrixCell, .issueRow).warning {
+  --tone: var(--warning);
+  --tint: var(--warning-soft);
+  --mark: var(--orange);
+}
+:is(.peerTile, .routeStatus, .clusterCount, .matrixCell, .issueRow).critical {
+  --tone: var(--danger);
+  --tint: var(--danger-soft);
+  --mark: var(--red);
+}
+.routeStatus { display: inline-flex; align-items: center; gap: 6px; color: var(--tone); font-size: 12px; font-weight: 550; }
+.routeStatus i, .peerTile i, .matrixCell i {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  flex: none;
+  background: var(--mark);
+  border-radius: 50%;
+}
+:is(.routeStatus, .peerTile, .matrixCell).warning i { border-radius: 2px; transform: rotate(45deg); }
+:is(.routeStatus, .peerTile, .matrixCell).critical i {
+  border-radius: 0;
+  width: 11px;
+  height: 11px;
+  clip-path: polygon(0 20%, 20% 0, 50% 30%, 80% 0, 100% 20%, 70% 50%, 100% 80%, 80% 100%, 50% 70%, 20% 100%, 0 80%, 30% 50%);
+}
+:is(.routeStatus, .peerTile, .matrixCell):is(.unknown, .inactive) i { background: transparent; border: 1.5px solid var(--neutral); }
+.directField, .topologyScroll > .clusterMap {
+  background: radial-gradient(circle at center, color-mix(in srgb, var(--grid) 62%, transparent) .8px, transparent 1px) center/17px 17px, var(--sky);
+}
+.directField { display: flex; flex-direction: column; }
+.directTree {
+  display: grid;
+  flex: none;
+  grid-template-columns: min(29%, 238px) minmax(0, 1fr) min(25%, 210px) minmax(0, 1fr) min(29%, 238px);
+  grid-template-rows: minmax(215px, auto);
+  align-items: center;
+  margin: auto;
+  width: min(100%, 1300px);
+  padding: 17px clamp(15px, 3cqw, 42px);
+  font-variant-numeric: tabular-nums;
+}
+.directCenter {
+  grid-area: 1 / 3;
+  flex-direction: column;
+  gap: 5px;
+  min-height: 120px;
+  padding: 12px 9px;
+  color: var(--text-strong);
+  border: 1.5px solid var(--accent);
+  background: var(--surface);
+  box-shadow: 0 0 0 5px var(--accent-soft), 0 8px 19px var(--shadow);
+  border-radius: 13px;
+}
+.directCenter:hover { background: var(--accent-soft); }
+.directCenter .nodeIcon { flex: none; }
+.directCenter strong { font-size: 14px; overflow-wrap: anywhere; }
+.directCenter strong svg { color: var(--accent); vertical-align: -2px; }
+.directCenter > span:last-child { font: 11.5px var(--mono); color: var(--muted); overflow-wrap: anywhere; }
+.directWires { width: 100%; grid-row: 1; overflow: visible; z-index: 0; pointer-events: none; }
+.directWires path { vector-effect: non-scaling-stroke; }
+.directWires.left { grid-column: 2; transform: scaleX(-1); }
+.directWires.right { grid-column: 4; }
+.directPeers { display: grid; gap: 14px; margin-block: 7px; min-width: 0; grid-row: 1; }
+.directPeers.left { grid-column: 1; }
+.directPeers.right { grid-column: 5; }
+.directTree[data-single=true] {
+  grid-template-columns: min(32%, 238px) minmax(0, 1fr) min(32%, 210px);
+  max-width: 830px;
+}
+.peerTile {
+  position: relative;
+  display: flex;
+  align-items: center;
+  height: 72px;
+  border: 1px solid var(--border-strong);
+  border-radius: 11px;
+  background: var(--surface);
+  box-shadow: 0 3px 8px var(--shadow);
+  transition: box-shadow .18s, opacity .18s, border-color .18s;
+}
+.peerTile:is(.warning, .critical) {
+  background: color-mix(in srgb, var(--surface) 52%, var(--tint));
+  border-color: color-mix(in srgb, var(--mark) 68%, var(--surface));
+}
+.peerTile:is(:hover,:focus-within) { box-shadow: var(--focus); border-color: var(--accent); }
+.directTree:not([data-list=true]) [data-faded=true] { opacity: .38; }
+.peerSelect, .peerDetail { border: none; background: transparent; }
+.peerSelect {
+  flex: 1;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  justify-items: stretch;
+  align-content: center;
+  text-align: left;
+  padding: 6px 0 6px 12px;
+  color: var(--text-strong);
+  height: 100%;
+}
+.peerSelect strong, .peerSelect > span { white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
+.peerSelect strong { font-size: 13px; font-weight: 600; }
+.peerSelect i { margin: 0 7px 1px 1px; }
+.peerSelect > span { color: var(--tone); font-size: 12px; padding-left: 16px; font-weight: 500; }
+.healthy .peerSelect > span { color: var(--muted-strong); }
+.peerDetail { width: 34px; flex: none; margin-inline: 3px; font-size: 12px; padding: 0; color: var(--muted-strong); }
+.peerSelect:hover { color: var(--accent); background: transparent; }
+.peerDetail:hover { background: var(--accent-soft); color: var(--accent); }
+.directTree[data-list=true] { display: flex; flex-direction: column; gap: 16px; min-height: 200px; }
+.directTree[data-list=true] .directCenter { flex-flow: row wrap; min-height: 54px; gap: 10px; width: 100%; }
+.directTree .searchBox { width: min(400px, 100%); background: var(--surface); }
+.directGrid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(215px,100%), 1fr)); gap: 12px; width: 100%; }
+.clusterMap { width: 100%; max-width: 1200px; margin-inline: auto; position: relative; }
+.clusterMap > svg { position: absolute; inset: 0; }
+.clusterNode {
+  position: absolute;
+  transform: translate(-50%, -50%);
+  flex-direction: column;
+  padding: 10px;
+  gap: 4px;
+  background: var(--surface);
+  color: var(--text-strong);
+  box-shadow: var(--shadow-panel);
+  border-color: var(--border-strong);
+  border-radius: 11px;
+}
+.clusterNode:is(:hover,[aria-pressed=true]) { background: var(--accent-soft); border-color: var(--accent); }
+.clusterNode[aria-pressed=true] strong { color: var(--accent); }
+.clusterNode strong { max-width: 100%; text-overflow: ellipsis; overflow: hidden; white-space: nowrap; }
+.clusterNode > span:not(.routeStatus) {
+  color: var(--muted-strong);
+  font-size: 12px;
+  font-weight: 450;
+  display: inline-flex;
+  align-items: center;
+}
+.clusterCount {
+  position: absolute;
+  transform: translate(-50%, -50%);
+  font-size: 12px;
+  font-weight: 550;
+  color: var(--tone);
+  border: 1px solid var(--mark);
+  background: var(--surface);
+  white-space: nowrap;
+  padding: 1px 6px;
+  border-radius: 7px;
+}
+.clusterList {
+  display: grid;
+  padding: 18px var(--map-inset);
+  grid-template-columns: repeat(auto-fit, minmax(min(158px, 100%), 1fr));
+  gap: 12px;
+}
+.clusterList .clusterNode { position: static; transform: none; }
+.clusterInfo, .groupLabelRow { padding: 13px var(--map-inset); border-top: 1px solid var(--border); }
+.clusterInfo h3 { display: flex; align-items: center; gap: 7px; font-size: 13px; margin-bottom: 10px; overflow-wrap: anywhere; }
+.clusterInfo h3 span { font-weight: 500; color: var(--muted); }
+.clusterMembers { display: flex; flex-wrap: wrap; gap: 8px; }
+.clusterMembers button, .clusterLinks button {
+  text-align: left;
+  color: var(--text);
+  background: var(--surface);
+  border-color: var(--border);
+  border-radius: 8px;
+  padding: 6px 10px;
+  min-height: 33px;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.clusterMembers button b { color: var(--accent); font-weight: 600; }
+.clusterLinks {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(350px,100%), 1fr));
+  gap: 7px;
+}
+.clusterLinks button { display: grid; grid-template-columns: minmax(0,1fr) 15px minmax(0,1fr) auto; }
+.clusterLinks button > :is(span:nth-child(1),span:nth-child(3)) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.clusterLinks button:hover, .clusterMembers button:hover { color: var(--accent); background: var(--accent-soft); border-color: var(--accent-line); }
+.groupLabelEditor { display: flex; min-height: 0; flex: 1; flex-direction: column; }
+.groupLabelRow { display: grid; grid-template-columns: minmax(0,1fr) 1fr 1fr; gap: 12px; align-items: center; font-size: 13px; }
+.groupLabelRow strong { overflow-wrap: anywhere; }
+.groupNotice { padding: 10px var(--map-inset); background: var(--warning-soft); color: var(--warning); }
+
+.issueColumns, .issueRow {
+  display: grid;
+  grid-template-columns: minmax(0,1.6fr) 18px minmax(0,1.6fr) minmax(72px, .8fr) minmax(66px, .65fr) minmax(66px, .65fr) 18px;
+  gap: 12px;
+  align-items: center;
+  padding: 10px var(--map-inset);
+  font-size: 13px;
+  text-align: left;
+  border-radius: 0;
+  border: none;
+  border-bottom: 1px solid var(--border);
+  width: 100%;
+  background: var(--surface);
+  color: var(--text-strong);
+}
+.issueColumns {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--surface-muted);
+  font-size: 12px;
+  color: var(--muted-strong);
+}
+.issueRow:last-child { border: none; }
+.issueEnd { display: grid; color: var(--text-strong); overflow-wrap: anywhere; gap: 2px; }
+.issueEnd strong { font-weight: 600; }
+.issueEnd small { font: 12px var(--mono); color: var(--muted); }
+.issueRow > svg { color: var(--muted); }
+.issueRow:is(:hover,:focus-visible) { background: var(--accent-soft); outline-offset: -2px; }
+.issueRow:hover > svg:last-child { color: var(--accent); }
+.issueColumns span:is(:nth-child(5),:nth-child(6)), .issueDelay, .issueLoss { text-align: right; font-variant-numeric: tabular-nums; }
+.issueLoss { color: var(--tone); font-weight: 650; }
+.noIssues {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  min-height: 245px;
+  gap: 8px;
+  padding: var(--map-inset);
+  text-align: center;
+  font-size: 14px;
+  color: var(--text-strong);
+}
+.noIssues svg { color: var(--success); }
+.noIssues span { color: var(--muted); font-size: 12px; }
+
+.matrixAxes { display: flex; align-items: center; gap: 7px; min-width: 0; width: min(375px, 100%); }
+.matrixAxes svg { flex: none; }
+.matrixAxes .topologyPicker { flex: 1; width: 0; max-width: none; }
+.matrixBar .topologyActions .topologyPicker { max-width: none; }
+.matrixSelection { display: flex; align-items: center; overflow-wrap: anywhere; }
+.matrixBar .mapAction:last-child { margin-left: 0; }
+.matrixScroll {
+  margin-bottom: auto;
+  --cell: 35px;
+  scroll-padding: 38px 0 0 clamp(105px, calc(18cqw + 4px), 185px);
+}
+.pairMatrix { border-spacing: 0; border-collapse: separate; width: max-content; margin-inline: auto; font-variant-numeric: tabular-nums; }
+.pairMatrix th, .pairMatrix td { background: var(--surface); padding: 2px; text-align: center; }
+.pairMatrix th {
+  position: sticky;
+  z-index: 2;
+  background: var(--surface-muted);
+  color: var(--muted-strong);
+  font-size: 12px;
+  font-weight: 550;
+  white-space: nowrap;
+}
+.pairMatrix thead th { top: 0; height: 36px; }
+.pairMatrix th:first-child { left: 0; text-align: left; }
+.pairMatrix thead th:first-child { padding-left: 11px; z-index: 3; }
+.pairMatrix th button {
+  justify-content: flex-start;
+  width: clamp(101px, 18cqw, 181px);
+  color: inherit;
+  padding: 5px 8px;
+  background: transparent;
+  min-height: var(--cell);
+}
+.pairMatrix th button small { font-size: 11px; }
+.pairMatrix th button span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.pairMatrix th button:hover { color: var(--accent); }
+.pairMatrix :is(th,td)[data-mark=true], .pairMatrix tr[data-mark=true] > * { background: var(--accent-soft); }
+.pairMatrix th[data-mark=true], .pairMatrix tr[data-mark=true] > th { color: var(--accent); }
+.matrixCell {
+  width: var(--cell);
+  height: var(--cell);
+  min-height: 0;
+  padding: 0;
+  border-radius: 6px;
+  border-color: transparent;
+  background: var(--tint);
+  color: var(--tone);
+  font-size: 12px;
+  font-weight: 650;
+}
+.matrixCell.none { color: var(--muted); background: var(--surface-muted); cursor: default; }
+.matrixCell[data-selected=true], .matrixCell:hover { box-shadow: inset 0 0 0 1.5px var(--accent); background: var(--tint); }
+.matrixCell i { width: 11px; height: 11px; }
+.pickerReading { display: grid; gap: 5px; justify-items: start; color: var(--text); }
+.pickerReading small { font-size: 12px; }
+
+@container topology (max-width: 675px) {
+  .directTree:not([data-list=true]) {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto;
+    gap: 11px;
+    padding: 16px;
+  }
+  .directTree:not([data-list=true]) .directCenter {
+    grid-area: 1 / 1;
+    flex-direction: row;
+    flex-wrap: wrap;
+    gap: 6px 12px;
+    min-height: 56px;
+  }
+  .directTree:not([data-list=true]) .directCenter .nodeIcon { display: none; }
+  .directWires { display: none; }
+  .directPeers { grid-area: auto / 1 !important; padding-left: 22px; gap: 9px; margin: 0; }
+  .directPeers .peerTile { height: auto; min-height: 52px; }
+  .directPeers .peerTile::before {
+    content: "";
+    position: absolute;
+    left: -17px;
+    width: 17px;
+    height: calc(50% + 13px);
+    bottom: 50%;
+    border-left: 1.5px solid var(--neutral);
+    border-bottom: 1.5px solid var(--mark);
+    border-radius: 0 0 0 8px;
+  }
+  .directPeers .peerTile::after {
+    content: "";
+    position: absolute;
+    left: -17px;
+    height: calc(50% + 9px);
+    top: calc(50% - 8px);
+    border-left: 1.5px solid var(--neutral);
+  }
+  .directPeers.right .peerTile:last-child::after, [data-single=true] .peerTile:last-child::after { display: none; }
+  .directPeers .peerSelect { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 3px; }
+  .peerSelect > span { padding-left: 0; font-size: 11.5px; }
+  .directBar .topologyPicker { flex: 1; max-width: none; width: 80px; }
+  .directBar .pairCount { display: none; }
+  .clusterNode { padding: 9px 3px; font-size: 12px; }
+  .clusterNode > span:not(.routeStatus), .clusterNode .routeStatus { font-size: 11px; }
+  .clusterCount { font-size: 11.5px; padding: 1px 4px; }
+  .groupBar > span { order: 3; width: 100%; }
+  .groupLabelRow { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .groupLabelRow strong { grid-column: span 2; }
+  .issueColumns { display: none; }
+  .issueRow {
+    grid-template-columns: minmax(0,1fr) 16px minmax(0,1fr);
+    font-size: 12px;
+    gap: 9px 4px;
+  }
+  .issueRow > svg:last-child { display: none; }
+  .issueRow .issueEnd:nth-child(3) { text-align: right; }
+  .issueRow .routeStatus { grid-column: 1; grid-row: 2; }
+  .issueDelay { grid-column: 2 / 4; grid-row: 2; padding-right: 72px; color: var(--muted-strong); }
+  .issueLoss { grid-column: 3; grid-row: 2; justify-self: end; }
+  .issuesBar > span:last-child { display: none; }
+  .matrixAxes { width: 100%; }
+  .matrixBar .topologyActions { margin-left: 0; }
+}
+@container topology (max-width: 420px) {
+  .matrixAxes { display: grid; grid-template-columns: minmax(0,1fr) auto; gap: 5px 9px; }
+  .matrixAxes .topologyPicker { width: 100%; }
+  .matrixAxes svg { grid-area: 1 / 2 / 3 / 3; transform: rotate(90deg); }
+}
+@media (pointer: coarse) {
+  .matrixScroll { --cell: 42px; }
+  .peerDetail, .clusterMembers button, .clusterLinks button { min-height: 42px; }
+}
+@media (max-width: 520px) {
+  .pickerOptions button { grid-template-columns: minmax(0,1fr) 16px; }
+  .pickerReading { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; grid-column: 1; }
+  .pickerOptions button > svg { grid-area: 1 / 2 / 3 / 3; }
+}

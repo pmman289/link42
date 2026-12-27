@@ -5,6 +5,7 @@
 @import "./styles/dashboard.css";
 @import "./styles/stats.css";
 @import "./styles/topology.css";
+@import "./styles/topologyPanels.css";
 @import "./styles/dialogs.css";
 @import "./styles/monitor.css";
 @import "./styles/plugins.css";

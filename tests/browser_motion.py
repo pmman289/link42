@@ -15,35 +15,43 @@ def test_animated_routes_focus_and_pause(network):
     page.set_viewport_size({"width": 1440, "height": 920})
     page.emulate_media(reduced_motion="no-preference")
     heads = page.locator(".signalHead")
-    expect(heads).to_have_count(5)
+    expect(heads).to_have_count(0)
+    hub = page.locator(".topologyFlowNode", has_text="杭州")
+    hub.click()
+    expect(heads).to_have_count(4)
     expect(heads.first).to_be_visible()
-    # 用第二个周期避开错峰启动的负延时，防止光点只在两个端点之间离散跳跃。
+    # 从选中的节点沿相邻链路只扩散一次，检查途中位置和结束状态。
     positions = heads.first.evaluate("""async head => {
         const animation = head.getAnimations()[0]
         await animation.ready
-        const { delay, duration } = animation.effect.getTiming()
+        const { iterations, duration } = animation.effect.getTiming()
         animation.pause()
         const positions = [.2, .5, .8].map(t => {
-            animation.currentTime = delay + (1 + t) * duration
+            animation.currentTime = t * duration
             return parseFloat(getComputedStyle(head).strokeDashoffset)
         })
-        animation.play()
-        return positions
+        animation.finish()
+        return [iterations, ...positions]
     }""")
-    assert positions == pytest.approx([-20, -50, -80], abs=.1)
+    assert positions == pytest.approx([1, -20, -50, -80], abs=.1)
+    expect(page.locator(".edgeSignal").first).to_have_css("opacity", "0")
     page.get_by_role("button", name="暂停动效").click()
     expect(heads.first).to_be_hidden()
     assert page.evaluate("document.getAnimations().length") == 0
     page.reload()
     expect(page.get_by_role("button", name="开启动效")).to_be_visible()
+    hub.click()
     expect(heads.first).to_be_hidden()
     page.get_by_role("button", name="开启动效").click()
     expect(heads.first).to_be_visible()
+    page.keyboard.press("Escape")
+    expect(heads).to_have_count(0)
     label = page.locator(".topologyEdgeLabel").first.element_handle()
     page.locator(".topologyFlowNode", has_text="上海").hover()
     assert label.evaluate("el => el.isConnected")
     expect(page.locator(".topologyNode.related")).to_have_count(2)
     expect(page.locator(".topologyEdgeLabel.related")).to_have_count(1)
+    expect(heads).to_have_count(1)
     expect(page.locator(".mapHelp")).to_contain_text("上海")
     check_layout(page, "trace", 1440, 920)
     page.get_by_role("button", name="收起节点列表").click()
@@ -143,7 +151,13 @@ def test_mixed_route_states_and_keyboard_navigation(panel):
     for tone in ("healthy", "warning", "critical", "inactive", "unknown"):
         edge = page.locator(".react-flow__edge." + tone)
         expect(edge).to_have_count(1)
+        expect(edge.locator(".signalHead")).to_have_count(0)
+    # 广州同时连接波动线路（杭州）和正常线路（深圳）。
+    page.locator(".topologyFlowNode", has_text="广州").click()
+    for tone in ("healthy", "warning", "critical", "inactive", "unknown"):
+        edge = page.locator(".react-flow__edge." + tone)
         expect(edge.locator(".signalHead")).to_have_count(int(tone in ("healthy", "warning")))
+    page.keyboard.press("Escape")
     expect(page.locator(".edgeBreak").first).to_be_visible()
     for tone, status in {
         "healthy": "正常，延迟", "warning": "波动，延迟", "critical": "不可达，无延迟读数，丢包率 100.0%",
@@ -178,6 +192,7 @@ def test_hidden_map_stops_and_resumes_without_pausing_fullscreen(network):
     page.set_viewport_size({"width": 1366, "height": 840})
     page.emulate_media(reduced_motion="no-preference")
     workspace = page.locator(".workspaceContent")
+    workspace.locator(".topologyFlowNode", has_text="杭州").click()
     head = workspace.locator(".signalHead").first
     expect(head).to_have_css("animation-play-state", "running")
 
@@ -186,7 +201,7 @@ def test_hidden_map_stops_and_resumes_without_pausing_fullscreen(network):
     dialog = page.get_by_role("dialog")
     expect(dialog.locator(".signalHead").first).to_have_css("animation-play-state", "running")
     expect(head).to_have_css("animation-play-state", "paused")
-    page.keyboard.press("Escape")
+    dialog.get_by_role("button", name="关闭", exact=True).click()
     expect(dialog).to_have_count(0)
     expect(head).to_have_css("animation-play-state", "running")
 

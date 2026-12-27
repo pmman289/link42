@@ -1,22 +1,139 @@
-/* 拓扑画布与图例 */
-.topologyPanel { overflow: hidden; }
-.topologyPanel .cardHeader { border-bottom: 1px solid var(--border); }
-.mapLegend, .mapLegend span, .topologyToolbar { display: flex; gap: 7px; align-items: center; }
-.mapLegend { margin-left: auto; font-size: 12px; gap: 17px; color: var(--muted-strong); }
-.topologyToolbar { flex: 0 0 auto; gap: 3px; }
-.topologyPanel .topologyToolbar::before { content: ""; width: 1px; height: 17px; background: var(--border); margin: 0 4px; }
-.topologyToolbar .toolButton { height: 31px; width: 31px; flex-basis: 31px; }
-.topologyCanvas {
-  position: relative;
-  height: clamp(355px, 44dvh, 580px);
+/* 普通面板和全屏使用同一个宽度基准，避免收起节点目录时切错布局。 */
+.topologyPanel, .topologyFullscreenModal {
+  container: topology / inline-size;
   overflow: hidden;
-  isolation: isolate;
   --sky: #f7faff;
   --grid: #c6d5f5;
+  --map-inset: var(--panel-inset);
+}
+[data-theme=dark] :is(.topologyPanel,.topologyFullscreenModal) { --sky: #0e172e; --grid: #425580; }
+.topologyHeader {
+  border-bottom: 1px solid var(--border);
+  flex: none;
+  padding: 11px var(--map-inset);
+}
+.topologyTitle, .mapLegend, .mapLegend span, .topologyToolbar, .topologyModes, .topologyActions,
+.topologyBar, .topologyFoot, .selectionSummary, .selectedEnds {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+.topologyTitle { gap: 14px; }
+.topologyTitle > span { color: var(--muted); font-size: 12px; }
+.topologyModes {
+  margin-left: auto;
+  padding: 3px;
+  background: var(--surface-muted);
+  border: 1px solid var(--border);
+  border-radius: 11px;
+  gap: 3px;
+}
+.topologyModes button {
+  min-height: 30px;
+  padding: 5px 13px;
+  font-size: 13px;
+  font-weight: 550;
+  gap: 6px;
+  white-space: nowrap;
+  color: var(--muted-strong);
+  background: transparent;
+  border-radius: 8px;
+}
+.topologyModes button:is(:hover,[aria-pressed=true]) { color: var(--accent); }
+.topologyModes button[aria-pressed=true] {
+  border-color: var(--accent-line);
+  background: var(--surface);
+  box-shadow: 0 2px 4px var(--shadow);
+}
+.topologyModes b { color: var(--danger); font-size: 12px; font-variant-numeric: tabular-nums; }
+.topologyToolbar { flex: 0 0 auto; gap: 3px; }
+.topologyToolbar::before { content: ""; width: 1px; height: 17px; background: var(--border); margin-right: 5px; }
+.topologyToolbar .toolButton { height: 32px; width: 32px; flex-basis: 32px; }
+.topologyBar, .topologyFoot {
+  flex: none;
+  min-width: 0;
+  min-height: 49px;
+  padding: 7px var(--map-inset);
+  border-bottom: 1px solid var(--border);
+  color: var(--muted-strong);
+  background: var(--surface);
+  font-size: 12px;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+.topologyFoot {
+  min-height: 42px;
+  border: 0;
+  border-top: 1px solid var(--border);
+  justify-content: space-between;
+}
+.topologyActions { flex: none; gap: 12px; margin-left: auto; }
+.topologyBar .topologyPicker {
+  width: auto;
+  min-height: 32px;
+  font-weight: 550;
+  padding: 4px 25px 4px 9px;
+  max-width: min(280px, 36%);
+  color: var(--text-strong);
+  font-size: 13px;
+  text-overflow: ellipsis;
+}
+.topologyBar .mapAction {
+  min-height: 32px;
+  padding: 5px 10px;
+  border-radius: 7px;
+  font-size: 12px;
+  color: var(--accent);
+  background: var(--accent-soft);
+  white-space: nowrap;
+}
+.topologyBar .mapAction:hover { border-color: var(--accent-line); }
+.selectedBar { background: linear-gradient(102deg, var(--accent-soft), var(--surface) 68%); }
+.selectionSummary { overflow: hidden; min-width: 0; flex: 1; gap: 12px; }
+.selectionSummary > * { white-space: nowrap; }
+.selectionSummary strong { color: var(--text-strong); font-size: 14px; }
+.selectionSummary strong, .selectedEnds button, .selectedInterface, .selectionAddress {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.selectionSummary > span:not(.selectedEnds, .selectedInterface, .selectionAddress) { flex: none; }
+.selectionAddress, .selectedInterface { color: var(--muted-strong); font: 12px var(--mono); }
+.selectedEnds { min-width: 0; }
+.selectedEnds button { display: block; text-align: left; }
+.mapLegend { margin-left: auto; font-size: 12px; gap: 16px; color: var(--muted-strong); }
+.mapLegend span { gap: 6px; }
+.topologyFoot .mapLegend { margin-left: 0; }
+.mapLegend i:is(.healthy,.warning,.critical,.unknown) {
+  width: 17px;
+  height: 0;
+  border-radius: 0;
+  border-top: 2px solid var(--green);
+  background: none;
+}
+.mapLegend i.warning { border-top: 2px dashed var(--orange); }
+.mapLegend i.critical { border-top: 3px dotted var(--red); }
+.mapLegend i.unknown { border-top: 2px dashed var(--neutral); }
+
+/* 地图内容 */
+.topologyCanvas, .topologyPanels {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+  isolation: isolate;
+  --label-scale: 1;
+  --map-zoom: 1;
+}
+.topologyCanvas:not(.topologyCanvasFullscreen) { height: clamp(406px, 49dvh, 630px); }
+.topologyCanvas[data-many=true]:not(.topologyCanvasFullscreen) { height: clamp(512px, 63dvh, 812px); }
+.topologyPlane {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
   background: radial-gradient(ellipse at 52% 40%, var(--surface) 2%, transparent 81%), var(--sky);
 }
-[data-theme=dark] .topologyCanvas { --sky: #0e172e; --grid: #425580; }
-.topologyCanvas[data-many=true]:not(.topologyCanvasFullscreen) { height: clamp(450px, 57dvh, 760px); }
 .worldGrid {
   position: absolute;
   inset: 0;
@@ -27,19 +144,15 @@
   opacity: .45;
   pointer-events: none;
 }
+.topologyCanvas[data-many=true] .worldGrid { opacity: .25; }
 .topologyCanvas .react-flow { width: 100%; height: 100%; background-color: transparent; }
-.topologyCanvas .react-flow__node, .topologyEdge { transition: opacity .23s var(--ease-out); }
-.topologyCanvas[data-highlight=true] :is(.react-flow__node, g.topologyEdge:not(.react-flow__edge), .topologyEdgeLabel):not(.related, :has(.topologyNode.related), :focus-visible) {
-  opacity: .25;
+.topologyCanvas .react-flow__node, .topologyEdge { transition: opacity .2s var(--ease-out); }
+.topologyCanvas[data-highlight=true] :is(.react-flow__node, g.topologyEdge:not(.react-flow__edge), .topologyEdgeLabel):not(.related, :has(.topologyNode.related), :focus-visible, :hover) {
+  opacity: .21;
 }
 .topologyCanvas[data-highlight=true] .topologyEdgeLabel.related { z-index: 2; }
 .topologyCanvas .react-flow__attribution { display: none; }
 .topologyCanvas .react-flow__node { cursor: grab; }
-.topologyCanvas[data-many=true] .topologyFlowNode .nodeText strong { font-size: 17px; }
-.topologyCanvas[data-many=true] .topologyEdgeLabel { font-size: 13px; }
-.topologyCanvas[data-many=true] .worldGrid { opacity: .28; }
-.topologyCanvas[data-many=true][data-compact=true] .topologyNode { gap: 5px; padding: 6px 8px; }
-.topologyCanvas[data-many=true][data-compact=true] .topologyNode .nodeText strong { font-size: 20px; }
 .topologyCanvas .react-flow__node.dragging { cursor: grabbing; }
 .topologyFlowNode .topologyCenterHandle {
   top: 50%;
@@ -57,7 +170,7 @@
   width: 100%;
   height: 100%;
   display: flex;
-  gap: 11px;
+  gap: 10px;
   align-items: center;
   padding: 10px 12px;
   background: var(--surface);
@@ -67,27 +180,38 @@
   transition: border-color .16s, box-shadow .16s, scale .25s var(--ease-out);
 }
 .topologyNode .nodeText { text-align: left; }
-.topologyNode .nodeIcon {
-  flex-basis: 39px;
-  width: 39px;
-  height: 39px;
-  background: transparent;
-}
-.topologyNode .nodeIcon[data-server=true] {
-  background: url("../artwork/server.svg") center/contain no-repeat;
-}
+.topologyNode .nodeIcon { flex-basis: 39px; width: 39px; height: 39px; background: transparent; }
+.topologyNode .nodeIcon[data-server=true] { background: url("../artwork/server.svg") center/contain no-repeat; }
 .topologyNode .nodeIcon[data-server=true] svg { display: none; }
 .topologyNode .nodeIcon i { width: 12px; height: 12px; bottom: 0; right: -1px; }
-.topologyNode .nodeText strong { font-size: 15px; }
-.topologyNode .nodeText small { font-size: 11.5px; }
-.topologyNode.related { border-color: var(--accent-line); }
-.topologyFlowNode:not(.dragging):hover .topologyNode { scale: 1.035; }
-.topologyCanvas[data-compact=true] .topologyNode { gap: 9px; padding: 8px 10px; }
-.topologyCanvas[data-compact=true] .nodeIcon { width: 30px; height: 30px; flex-basis: 30px; }
+.topologyNode .nodeText strong { font-size: max(15px, calc(13px / var(--map-zoom))); }
+.topologyNode .nodeText strong:has(span) { display: flex; }
+.topologyNode .nodeText strong span { overflow: hidden; text-overflow: ellipsis; white-space: pre; }
+.topologyNode .nodeText small { font-size: max(11.5px, calc(11px / var(--map-zoom))); }
+.topologyNode.related { border-color: var(--accent); box-shadow: var(--focus); }
+.topologyNode.chosen { background: var(--accent-soft); border-width: 2px; }
+.topologyNode.chosen .nodeText strong { color: var(--accent); }
+.topologyFlowNode:not(.dragging):hover .topologyNode { scale: 1.025; }
+.topologyCanvas[data-compact=true] .topologyNode { gap: 7px; padding: 5px 8px; }
+.topologyCanvas[data-compact=true] .nodeIcon { width: 27px; height: 27px; flex-basis: 27px; }
 .topologyCanvas[data-compact=true] .nodeIcon i { width: 10px; height: 10px; }
-.topologyCanvas[data-compact=true] .nodeText strong { font-size: 15px; }
-.topologyCanvas[data-compact=true] .nodeText small { display: none; }
-.topologyCanvas[data-compact=true] .topologyEdgeLabel { font-size: 13px; padding-inline: 6px; }
+.mapDegree::after { content: attr(data-degree); }
+.mapDegree {
+  display: none;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: calc(11px * var(--label-scale));
+  font-weight: 650;
+  padding: 1px 5px;
+  border-radius: 6px;
+}
+.topologyCanvas[data-scale=brief] .topologyNode { gap: 8px; padding: 5px 10px; }
+.topologyCanvas[data-scale=brief][data-compact=true] .topologyNode { gap: 5px; padding-inline: 6px; }
+.topologyCanvas[data-scale=brief] .nodeIcon { background: none; width: 13px; height: 13px; flex-basis: 13px; }
+.topologyCanvas[data-scale=brief] .nodeIcon i { inset: 0; width: 100%; height: 100%; border: 0; }
+.topologyCanvas[data-scale=brief] :is(.nodeText small, .nodeIcon svg) { display: none; }
+.topologyCanvas[data-scale=brief] .nodeText strong { font-size: clamp(16px, calc(12.5px / var(--map-zoom)), 28px); }
+.topologyCanvas[data-scale=brief]:not([data-compact=true]) .mapDegree { display: inline; margin-left: auto; font-size: min(22px, calc(11px * var(--label-scale))); }
 .topologyFlowNode:not(.online) .topologyNode { border-style: dashed; }
 .topologyFlowNode:not(.online) .nodeText strong { color: var(--muted); }
 .topologyFlowNode:hover .topologyNode,
@@ -97,31 +221,33 @@
   box-shadow: var(--focus), 0 6px 15px var(--shadow);
 }
 .topologyEdge { --edge: var(--neutral); }
-.topologyEdge.healthy { --edge: var(--green); }
+.topologyEdge.healthy { --edge: color-mix(in srgb, var(--green) 70%, var(--success)); }
 .topologyEdge.warning { --edge: var(--orange); }
 .topologyEdge.critical { --edge: var(--red); }
 .topologyEdge .react-flow__edge-path {
-  stroke-width: 2;
+  stroke-width: 1.8;
   stroke: var(--edge);
   fill: none;
+  stroke-linecap: round;
   vector-effect: non-scaling-stroke;
 }
-.topologyEdge.critical .react-flow__edge-path { opacity: .32; }
+.topologyEdge.warning .react-flow__edge-path { stroke-dasharray: 7 5; stroke-width: 2.2; }
+.topologyEdge.critical .react-flow__edge-path { stroke-dasharray: 2 5; stroke-width: 2.7; }
 .topologyEdge.inactive .react-flow__edge-path, .topologyEdge.unknown .react-flow__edge-path { stroke-dasharray: 5 5; }
+.topologyEdge.related .topologyEdgePath { stroke-width: 3; }
 .topologyEdge:is(:hover, :focus-visible) .react-flow__edge-path { stroke-width: 3.5; }
-.topologyEdgeInteraction { stroke: transparent; stroke-width: 21px; fill: none; pointer-events: stroke; cursor: pointer; }
+.topologyEdgeInteraction { stroke: transparent; stroke-width: 15; fill: none; pointer-events: stroke; cursor: pointer; vector-effect: non-scaling-stroke; }
 .edgePort { fill: var(--surface); stroke: var(--edge); stroke-width: 2; }
-.edgeBreak { stroke: var(--red); stroke-width: 1.8; stroke-linecap: round; fill: none; pointer-events: none; }
+.edgeBreak { stroke: var(--red); stroke-width: 2; stroke-linecap: round; fill: none; pointer-events: none; }
 .edgeSignal { display: none; fill: none; stroke-linecap: round; pointer-events: none; }
-.topologyEdge.related .topologyEdgePath { stroke-width: 2.75; }
 .topologyEdgeLabel {
   position: absolute;
-  padding: 5px 9px;
+  padding: 3px 7px;
   border: 1px solid color-mix(in srgb, var(--edge) 36%, var(--border));
-  border-radius: 16px;
+  border-radius: 9px;
   background: color-mix(in srgb, var(--surface) 96%, var(--edge));
   color: var(--muted-strong);
-  font: 600 12px/1.3 var(--sans);
+  font: 600 12px/1.25 var(--sans);
   font-variant-numeric: tabular-nums;
   pointer-events: auto;
   white-space: nowrap;
@@ -133,6 +259,7 @@
 .topologyEdgeLabel.critical { color: var(--danger); }
 .topologyEdgeLabel:is(:hover, .related) { border-color: var(--edge); }
 .topologyCanvas .react-flow__edge:focus-visible .topologyEdgePath { stroke-width: 4; }
+
 .mapTools {
   position: absolute;
   z-index: 5;
@@ -158,20 +285,33 @@
   z-index: 1;
   right: 18px;
   bottom: 18px;
-  display: flex;
-  max-width: calc(100% - 290px);
-  align-items: center;
-  gap: 6px;
+  max-width: calc(100% - 286px);
   padding: 6px 10px;
   border-radius: 8px;
-  background: color-mix(in srgb, var(--sky) 80%, transparent);
+  background: color-mix(in srgb, var(--sky) 88%, transparent);
   user-select: none;
   pointer-events: none;
-  overflow-wrap: anywhere;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
   font-size: 12px;
   color: var(--muted);
 }
+.mapHelp svg { vertical-align: -2px; margin-right: 6px; }
 .topologyCanvas[data-highlight=true] .mapHelp { color: var(--accent); background: var(--accent-soft); }
+/* React Flow 会在测量过的节点上写入行内 visibility。聚合层应将原图整体隐藏。 */
+.topologyCanvas[data-scale=groups] .react-flow__viewport,
+.topologyCanvas[data-scale=groups] .react-flow__node { visibility: hidden !important; }
+.zoomGroups {
+  position: absolute;
+  z-index: 2;
+  display: grid;
+  align-items: center;
+  inset: 0 0 61px;
+  overflow: auto;
+  pointer-events: none;
+}
+.zoomGroups :is(.clusterNode,.clusterList) { pointer-events: auto; }
 .modalBackdrop.topologyFullscreenBackdrop { padding: 0; place-items: stretch; background: var(--surface); backdrop-filter: none; }
 .modalPanel.topologyFullscreenModal {
   position: relative;
@@ -186,24 +326,43 @@
   box-shadow: none;
   overflow: hidden;
 }
-.modalHeader.topologyFullscreenHeader { flex: 0 0 auto; margin: 0; padding: 14px 24px; align-items: center; }
-.topologyCanvasFullscreen { flex: 1 1 auto; height: auto; min-height: 0; }
-@media (max-width: 940px) {
+.topologyCanvasFullscreen, .topologyFullscreenModal .topologyPanels { flex: 1; height: auto; min-height: 0; }
+@container topology (max-width: 846px) {
+  .topologyTitle { display: grid; gap: 2px; }
+  .topologyModes button { padding-inline: 9px; }
+  .topologyModes svg, .selectionAddress, .selectedInterface { display: none; }
   .mapLegend { gap: 10px; }
 }
-@media (max-width: 650px) {
-  .topologyCanvas:not(.topologyCanvasFullscreen) { height: clamp(260px, 40svh, 400px); }
-  .topologyCanvas[data-dense=true]:not(.topologyCanvasFullscreen) { height: clamp(360px, 51svh, 480px); }
+@container topology (max-width: 630px) {
+  .topologyCanvas:not(.topologyCanvasFullscreen) { height: clamp(330px, 48svh, 444px); }
+  .topologyCanvas[data-dense=true]:not(.topologyCanvasFullscreen) { height: clamp(416px, 56svh, 540px); }
+  .topologyCanvas[data-many=true]:not(.topologyCanvasFullscreen) { height: clamp(512px, 69svh, 745px); }
   .topologyCanvas:not(.topologyCanvasFullscreen) .react-flow__pane { touch-action: pan-y; }
-  .topologyCanvas[data-many=true]:not(.topologyCanvasFullscreen) { height: clamp(485px, 64svh, 725px); }
-  .worldGrid { width: 190%; left: -49%; opacity: .45; }
+  .topologyCanvas,.topologyPanels,.topologyHeader { --map-inset: 12px; }
+  .worldGrid { width: 190%; left: -49%; }
   .mapHelp { display: none; }
-  .topologyPanel .cardHeader { display: grid; grid-template-columns: 1fr auto; gap: 6px 8px; padding-block: 10px 12px; }
-  .mapLegend { grid-area: 2 / 1 / 3 / -1; gap: 14px; margin-left: 0; }
-  .mapLegend span { font-size: 11px; gap: 5px; }
-  .topologyPanel .topologyToolbar::before { display: none; }
-  .mapTools { bottom: 11px; left: 50%; transform: translateX(-50%); }
-  .mapTools button { width: 32px; min-height: 31px; }
-  .modalHeader.topologyFullscreenHeader { display: grid; grid-template-columns: minmax(0, 1fr) auto; padding: 12px; gap: 8px; }
-  .topologyFullscreenHeader .muted { display: none; }
+  .topologyHeader { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 7px 4px; padding: 9px 12px 11px; }
+  .topologyTitle { display: flex; gap: 8px; flex-wrap: wrap; row-gap: 2px; }
+  .topologyTitle > span { font-size: 11px; }
+  .topologyModes { grid-area: 2 / 1 / 3 / -1; width: 100%; }
+  .topologyModes button { flex: 1 0 auto; gap: 4px; padding: 6px 5px; font-size: 12.5px; }
+  .topologyToolbar::before { display: none; }
+  .topologyBar, .topologyFoot { gap: 6px 9px; padding-block: 8px; }
+  .topologyBar .topologyPicker { max-width: 52%; padding-right: 5px; }
+  .idleBar { justify-content: space-between; }
+  .mapLegend { margin: 0; flex-wrap: wrap; gap: 8px 12px; }
+  .mapLegend span { gap: 5px; font-size: 11px; }
+  .mapLegend i:is(.healthy,.warning,.critical,.unknown) { width: 12px; }
+  .selectionSummary { flex: 1 1 100%; gap: 6px 9px; flex-wrap: wrap; }
+  .selectionSummary strong { font-size: 13px; }
+  .selectionSummary .selectedEnds { width: 100%; }
+  .selectionSummary .selectedInterface { display: block; }
+  .topologyActions { gap: 10px; }
+  .selectedBar { gap: 3px; }
+  .selectedBar .topologyActions { margin-left: 0; width: 100%; }
+  .selectedBar .clearFocus { margin-left: auto; }
+}
+@media (pointer:coarse) {
+  .topologyModes button, .topologyBar button { min-height: 40px; }
+  .mapTools button, .mapTools .motionButton { width: 37px; flex-basis: 37px; min-height: 37px; }
 }

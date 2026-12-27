@@ -1,4 +1,5 @@
 import type { TopologyEdge, TopologyNode } from "./types";
+import { arrange } from "./topology/arrange";
 
 export type Position = { x: number; y: number };
 type Point = [number, number];
@@ -91,12 +92,18 @@ export function layoutTopology(nodes: Node[], edges: Edge[], portrait = false): 
   const degree = (node: Node) => adjacent.get(node.id)!.size;
   const ordered = [...nodes].sort((a, b) => degree(b) - degree(a) || a.id - b.id);
   const hub = Boolean(ordered.length && degree(ordered[0]) >= Math.max(3, (ordered.length - 1) / 2));
-  const slots = automaticPositions(nodes.length, hub, portrait).map(([x, y]) => ({ x: 420 + x, y: 260 + y }));
   const result: Record<number, Position> = {};
   const reserved: Position[] = [];
   const compact = portrait && nodes.length > 2;
   const width = compact ? COMPACT_WIDTH : NODE_WIDTH;
   const height = compact ? COMPACT_HEIGHT : NODE_HEIGHT;
+  const pairCount = ordered.reduce((count, node) => count + degree(node), 0) / 2;
+  const mixed = nodes.length >= 5 && pairCount > 1 && (!hub || pairCount > degree(ordered[0]) + 1);
+  const index = new Map(ordered.map(({ id }, i) => [id, i]));
+  const base = mixed ? arrange(ordered.map(({ id }) =>
+    Array.from(adjacent.get(id)!, (peer) => index.get(peer)!).sort((a, b) => a - b)), width, height, portrait)
+    : automaticPositions(nodes.length, hub, portrait).map(([x, y]) => ({ x, y }));
+  const slots = base.map(({ x, y }) => ({ x: 420 + x, y: 260 + y }));
   const occupied = (slot: Position) => reserved.some((pin) =>
     Math.abs(pin.x - slot.x) < width + 8 && Math.abs(pin.y - slot.y) < height + 8);
 

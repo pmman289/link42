@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import {
-  Activity, ArrowLeftRight, ArrowRight, ChevronRight, Expand, Info,
-  Link2, Plus, RotateCcw, Search, Settings2, Shield, Unplug, Waypoints, X,
+  Activity, ArrowLeftRight, ArrowRight, ChevronRight, Info,
+  Link2, Plus, Search, Settings2, Shield, Unplug, Waypoints, X,
 } from "lucide-react";
 import {
   filterLinks, isNodeSelectable, linkEndpoints, linkQuality, needsAttention,
@@ -23,9 +23,6 @@ type Props = LinkActions & {
   topology: TopologyResponse;
   showMonitoring: boolean;
   canvas: ReactNode;
-  canResetLayout: boolean;
-  onFullscreen: () => void;
-  onReset: () => void;
   onMonitorView: () => void;
   onAdd: () => void;
   onNodes: () => void;
@@ -171,11 +168,21 @@ export function LinkPicker({ nodes, edges, configure, close }: Omit<LinkListProp
           <button data-close-dialog aria-label="关闭" type="button" className="iconButton" onClick={close}><X size={18} /></button>
         </header>
         <div className="pickerOptions">
-          {edges.map((edge) => (
-            <button type="button" key={edge.id} onClick={() => configure(edge)}>
-              <Pair points={linkEndpoints(edge, nodes)} /><ProtocolTag protocol={edge.protocol_type} /><ChevronRight size={16} />
-            </button>
-          ))}
+          {edges.map((edge) => {
+            const { tone, label } = linkQuality(edge);
+            const { latency, loss } = summarizeMonitors([edge.local_monitor, edge.peer_monitor]);
+            return (
+              <button type="button" key={edge.id} onClick={() => configure(edge)}>
+                <Pair points={linkEndpoints(edge, nodes)} />
+                <span className="pickerReading">
+                  <ProtocolTag protocol={edge.protocol_type} />
+                  <span className={`qualityTag ${tone}`}><i />{label}</span>
+                  {loss != null && <small>{tone === "critical" ? "无响应" : formatLatency(latency)} / {formatLoss(loss)}</small>}
+                </span>
+                <ChevronRight size={16} />
+              </button>
+            );
+          })}
         </div>
       </section>
     </div>
@@ -217,7 +224,7 @@ function MonitoringList({ edges, nodes, configure, monitor, filter, setFilter }:
 }
 
 export function NetworkOverview({
-  topology, nodes, canvas, showMonitoring, canResetLayout, onReset, onFullscreen,
+  topology, nodes, canvas, showMonitoring,
   onMonitorView, onNodes, onAdd, onSelectNode, configure, monitor,
 }: Props) {
   const [filter, setFilter] = useState<LinkFilter>("all");
@@ -251,20 +258,7 @@ export function NetworkOverview({
         setFilter("attention");
         onMonitorView();
       }} />
-      {!showMonitoring && (
-        <section className="dashboardCard topologyPanel">
-          <div className="cardHeader">
-            <h2><Waypoints size={19} />网络拓扑</h2>
-            <TopologyLegend />
-            <div className="topologyToolbar">
-              <button type="button" className="toolButton" disabled={!canResetLayout} onClick={onReset}
-                aria-label="还原拓扑" title={canResetLayout ? "还原自动布局" : "当前为自动布局"}><RotateCcw size={16} /></button>
-              <button type="button" className="toolButton" onClick={onFullscreen} title="全屏" aria-label="全屏"><Expand size={16} /></button>
-            </div>
-          </div>
-          {canvas}
-        </section>
-      )}
+      {!showMonitoring && <section className="dashboardCard topologyPanel">{canvas}</section>}
       {showMonitoring && edges.length > 0
         ? <MonitoringList edges={edges} nodes={map} filter={filter} setFilter={setFilter} configure={configure} monitor={monitor} />
         : (

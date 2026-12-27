@@ -73,13 +73,19 @@ def _gre(db: Session, number: int, nodes: tuple[models.Node, models.Node]):
     return ends
 
 
-def sample_links(db: Session, nodes: list[models.Node], samples: int = 120) -> None:
-    """星形网络加一条互联链路，其中一个方向含少量丢包。"""
+def sample_links(
+    db: Session, nodes: list[models.Node], samples: int = 120, *, endpoints: list[tuple[int, int]] | None = None,
+) -> None:
+    """默认星形网络加一条互联链路。指定端点时按节点编号建立多中心或并行线路。"""
 
     now = utc_now()
-    pairs = [(nodes[0], peer) for peer in nodes[1:]]
-    if len(nodes) >= 5:
-        pairs.append((nodes[3], nodes[4]))
+    if endpoints is None:
+        pairs = [(nodes[0], peer) for peer in nodes[1:]]
+        if len(nodes) >= 5:
+            pairs.append((nodes[3], nodes[4]))
+    else:
+        by_id = {node.id: node for node in nodes}
+        pairs = [(by_id[a], by_id[b]) for a, b in endpoints]
     for number, pair in enumerate(pairs, 1):
         gre = number % 3 == 0
         ends = (_gre if gre else _wireguard)(db, number, pair)

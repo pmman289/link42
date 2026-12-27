@@ -1,20 +1,26 @@
-import { lazy, useMemo, useState } from "react";
+import { lazy, useEffect, useMemo, useRef, useState } from "react";
 import type { OnNodeDrag } from "@xyflow/react";
-import { GitBranch, RefreshCw, X } from "lucide-react";
+import { Expand, Grid3X3, Layers3, Network, Radar, RotateCcw, TriangleAlert, Waypoints, X } from "lucide-react";
 import { api, authRequests } from "../api";
 import { AsyncPanel } from "../AsyncPanel";
 import { LatestWrites } from "../latestWrites";
-import { TopologyLegend } from "../NetworkOverview";
+import { useExplorer } from "../topology/useExplorer";
 import type { NodeItem, TopologyDisplayEdge, TopologyResponse } from "../types";
 import type { Position } from "../topologyLayout";
 import { useNetwork } from "./useNetwork";
 import { useNotify, useOperations } from "./useOperations";
 
 const TopologyCanvas = lazy(() => import("../TopologyCanvas"));
+const TopologyPanels = lazy(() => import("../topology/Panels"));
+const modes = [
+  ["all", "全网", Network], ["direct", "直连", Radar], ["groups", "分组", Layers3],
+  ["matrix", "矩阵", Grid3X3], ["issues", "异常", TriangleAlert],
+] as const;
 
 /** 仅本地草稿参与拖动预览。同一节点顺序保存，还原前先等待已发出的写入。 */
-export function useTopologyEditor() {
+export function useTopologyEditor(username: string) {
   const { directory, graph, topology } = useNetwork();
+  const explorer = useExplorer(topology, username);
   const notify = useNotify();
   const { run, busy } = useOperations<"reset">();
   const writes = useMemo(() => new LatestWrites(), []);
@@ -65,6 +71,7 @@ export function useTopologyEditor() {
         ...item, topology_x: null, topology_y: null, topology_locked: false,
       })));
       setDrafts({});
+      explorer.show("all");
       setResetVersion((n) => n + 1);
       close();
       notify("success", "拓扑位置已还原为自动布局。");
@@ -72,7 +79,7 @@ export function useTopologyEditor() {
   }
 
   return {
-    busy, reset,
+    busy, reset, explorer,
     canReset: !busy && (Object.keys(drafts).length > 0 ||
       topology.nodes.some((item) => item.topology_locked || item.topology_x !== null || item.topology_y !== null)),
     canvas: { topologyDraftPositions: drafts, resetVersion, handleTopologyNodeDrag: drag, handleTopologyNodeDragStop: drop },
@@ -84,38 +91,71 @@ type Props = {
   layout: ReturnType<typeof useTopologyEditor>;
   openTopologyNode: (nodeId: number) => void;
   openTopologyEdge: (edge: TopologyDisplayEdge) => void;
-  fullscreen?: { close: () => void; reset: () => void };
+  fullscreen?: boolean;
+  expand: (value: boolean) => void;
+  onReset: () => void;
 };
 
-export function Topology({ layout, fullscreen, theme, openTopologyNode, openTopologyEdge }: Props) {
+export function Topology({ layout, fullscreen, expand, onReset, theme, openTopologyNode, openTopologyEdge }: Props) {
   const { topology } = useNetwork();
-  const canvas = topology.nodes.length ? (
-    <AsyncPanel name="网络拓扑">
-      <TopologyCanvas {...layout.canvas} topology={topology} theme={theme}
-        extraClassName={fullscreen ? "topologyCanvasFullscreen" : ""}
-        openTopologyNode={openTopologyNode} openTopologyEdge={openTopologyEdge} />
-    </AsyncPanel>
-  ) : <div className="empty">创建节点和受管连接后会显示拓扑。</div>;
-  if (!fullscreen) return canvas;
+  const { explorer } = layout;
+  const { graph, mode, focus, show } = explorer;
+  const header = useRef<HTMLElement>(null);
+  const shared = { explorer, openTopologyNode, openTopologyEdge };
+
+  // 全屏和独立对话框可以叠放。只有最上层的拓扑能接管 Esc，先取消聚焦，再退出全屏。
+  useEffect(() => {
+    if (mode === "all" && !focus) return;
+    function escape(event: KeyboardEvent) {
+      if (event.key !== "Escape" || event.defaultPrevented || event.isComposing || !header.current ||
+          header.current.closest("[inert]") || (event.target instanceof Element &&
+            event.target.closest("input, textarea, [contenteditable=true], .groupLabelEditor"))) return;
+      event.preventDefault();
+      event.stopPropagation();
+      show("all");
+      header.current.querySelector<HTMLButtonElement>('[data-mode="all"]')?.focus({ preventScroll: true });
+    }
+    document.addEventListener("keydown", escape, true);
+    return () => document.removeEventListener("keydown", escape, true);
+  }, [mode, focus, show]);
+
+  const content = <>
+    <header ref={header} className="cardHeader topologyHeader">
+      <div className="topologyTitle">
+        <h2 id={fullscreen ? "topology-fullscreen-title" : undefined}><Waypoints size={19} />网络拓扑</h2>
+        <span>{graph.nodes.length} 个节点 · {topology.edges.length} 条链路</span>
+      </div>
+      {!!graph.nodes.length && <div className="topologyModes" role="group" aria-label="拓扑视图">
+        {modes.map(([key, name, Icon]) => (
+          <button key={key} data-mode={key} type="button" aria-pressed={mode === key} onClick={() => show(key)}>
+            <Icon size={15} aria-hidden="true" />{name}
+            {key === "issues" && graph.issues.length > 0 && <b>{graph.issues.length}</b>}
+          </button>
+        ))}
+      </div>}
+      <div className="topologyToolbar">
+        {mode === "all" && <button className="toolButton" type="button" disabled={!layout.canReset} onClick={onReset}
+          aria-label="还原拓扑" title={layout.canReset ? "还原自动布局" : "当前为自动布局"}>
+          <RotateCcw size={16} className={layout.busy ? "spinning" : ""} />
+        </button>}
+        {fullscreen
+          ? <button data-close-dialog aria-label="关闭" title="退出全屏" type="button" className="iconButton" onClick={() => expand(false)}><X size={19} /></button>
+          : <button type="button" className="toolButton" onClick={() => expand(true)} title="全屏" aria-label="全屏"><Expand size={16} /></button>}
+      </div>
+    </header>
+    {graph.nodes.length ? (
+      <AsyncPanel name="网络拓扑">
+        {mode === "all"
+          ? <TopologyCanvas {...layout.canvas} {...shared} theme={theme} fullscreen={!!fullscreen} />
+          : <TopologyPanels {...shared} />}
+      </AsyncPanel>
+    ) : <div className="empty">创建节点和受管连接后会显示拓扑。</div>}
+  </>;
+  if (!fullscreen) return content;
   return (
     <div className="modalBackdrop topologyFullscreenBackdrop" role="presentation">
       <section className="modalPanel topologyFullscreenModal" role="dialog" aria-modal="true" aria-labelledby="topology-fullscreen-title">
-        <header className="modalHeader topologyFullscreenHeader">
-          <div>
-            <h2 id="topology-fullscreen-title"><GitBranch size={18} />拓扑图</h2>
-            <p className="muted">{topology.nodes.length} 个节点 / {topology.edges.length} 条链路，拖动节点可保存位置。</p>
-          </div>
-          <TopologyLegend />
-          <div className="topologyToolbar">
-            <button className="secondary" type="button" disabled={!layout.canReset} onClick={fullscreen.reset}>
-              <RefreshCw size={16} />{layout.busy ? "还原中" : "还原拓扑"}
-            </button>
-            <button data-close-dialog aria-label="关闭" type="button" className="iconButton" onClick={fullscreen.close}>
-              <X size={18} />
-            </button>
-          </div>
-        </header>
-        {canvas}
+        {content}
       </section>
     </div>
   );

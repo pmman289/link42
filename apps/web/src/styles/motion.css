@@ -18,6 +18,8 @@
 /* 同一单位的明确端点可在 SVG pathLength 上连续插值。混合 number 和 calc 会让部分引擎直接跳到终点。 */
 @keyframes packet { from { stroke-dashoffset: 0; } to { stroke-dashoffset: -100; } }
 @keyframes trail { from { stroke-dashoffset: 9; } to { stroke-dashoffset: -91; } }
+@keyframes traceOnce { 0%, 100% { opacity: 0; } 12%, 84% { opacity: 1; } }
+@keyframes brokenLine { 50% { opacity: .48; } }
 @keyframes switchTheme {
   from { clip-path: circle(0 at var(--switch-origin)); }
   to { clip-path: circle(145vmax at var(--switch-origin)); }
@@ -67,13 +69,14 @@
   .topologyNode { animation: pop .44s .09s var(--ease-out) backwards; }
   .topologyEdgePath { transition: stroke-width .2s, stroke .23s; }
   .topologyEdgeLabel { animation: fadeIn .32s .15s ease-out backwards; }
-  .edgeSignal { display: block; }
+  .edgeSignal { display: block; animation: traceOnce 1.16s linear both; }
   .edgeSignal path {
-    animation: packet linear infinite;
-    animation-duration: inherit;
-    animation-delay: inherit;
+    animation: packet 1.16s linear both;
     stroke: var(--edge);
   }
+  .edgeSignal[data-reverse=true] path { animation-direction: reverse; }
+  .topologyEdge.critical .topologyEdgePath { animation: brokenLine 2.8s ease-in-out infinite; }
+  .topologyPanels, .directTree, .selectedBar { animation: fadeIn .2s var(--ease-out); }
   .edgeSignal .signalTail { animation-name: trail; stroke-dasharray: 9 91; stroke-width: 4; opacity: .38; }
   .signalHead, .signalHalo { stroke-dasharray: .35 99.65; stroke-width: 6; }
   .signalHalo { stroke-width: 13; opacity: .18; }
@@ -91,6 +94,7 @@
   .topologyCanvas[data-many=true] .online i::after,
   .topologyCanvas[data-many=true] .signalHalo { display: none; }
   [inert] .setupSignal,
+  :is([data-offscreen], [inert]) :is(.edgeSignal, .topologyEdgePath),
   :is([data-offscreen], [inert]) .edgeSignal path,
   :is([data-offscreen], [inert]) :is(.online i, .liveDot)::after {
     animation-play-state: paused;

@@ -54,7 +54,7 @@ function Workspace({ account, theme, toggleTheme, notifications, navigation, dia
   const { route, navigate } = navigation;
   const { view, nodeId } = route;
   const { nodes, directory, topology, lastSync, syncFailed, refresh } = useNetwork();
-  const layout = useTopologyEditor();
+  const layout = useTopologyEditor(account.username);
   const notify = useNotify();
   const { run, busy } = useOperations<"refresh">();
   const [collapsed, setCollapsed] = useState(false);
@@ -117,7 +117,7 @@ function Workspace({ account, theme, toggleTheme, notifications, navigation, dia
   }
 
   const canvas = {
-    layout, theme,
+    layout, theme, expand, onReset: () => open({ kind: "reset" }),
     openTopologyNode: (id: number) => {
       const node = nodes.find((item) => item.id === id);
       if (node) selectNode(node);
@@ -128,7 +128,6 @@ function Workspace({ account, theme, toggleTheme, notifications, navigation, dia
     },
   };
   const add = () => open({ kind: "newNode" });
-  const reset = () => open({ kind: "reset" });
   const reload = () => void run("refresh", async () => {
     bumpRefreshKey((key) => key + 1);
     await refresh();
@@ -154,8 +153,7 @@ function Workspace({ account, theme, toggleTheme, notifications, navigation, dia
     );
     return (
       <NetworkOverview nodes={nodes} topology={topology} showMonitoring={view === "links"}
-        canvas={<Topology {...canvas} />} canResetLayout={layout.canReset} onReset={reset}
-        onFullscreen={() => expand(true)} onMonitorView={() => navigate("links")}
+        canvas={<Topology {...canvas} />} onMonitorView={() => navigate("links")}
         onAdd={add} onSelectNode={selectNode} configure={configure} monitor={monitor}
         onNodes={() => {
           if (window.matchMedia("(max-width: 850px)").matches) navigate("nodes");
@@ -183,7 +181,7 @@ function Workspace({ account, theme, toggleTheme, notifications, navigation, dia
           </div>
         </section>
       </main>
-      {fullscreen && <Topology {...canvas} fullscreen={{ close: () => expand(false), reset }} />}
+      {fullscreen && <Topology {...canvas} fullscreen />}
       {dialog && <DialogOutlet target={dialog} open={open} account={account} theme={theme}
         navigation={navigation} layout={layout} configure={configure} />}
     </div>

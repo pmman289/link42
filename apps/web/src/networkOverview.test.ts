@@ -105,8 +105,8 @@ describe("链路概览及监测", () => {
     };
     const noop = () => {};
     const overview = renderToStaticMarkup(createElement(NetworkOverview, {
-      nodes, topology: { nodes, edges: [edge] }, showMonitoring: true, canvas: null, canResetLayout: false,
-      onReset: noop, onFullscreen: noop, onMonitorView: noop, onAdd: noop, onNodes: noop, configure: noop, monitor: noop,
+      nodes, topology: { nodes, edges: [edge] }, showMonitoring: true, canvas: null,
+      onMonitorView: noop, onAdd: noop, onNodes: noop, configure: noop, monitor: noop,
     }));
     expect(overview).toContain("已暂停");
     expect(overview).toContain("可达");
